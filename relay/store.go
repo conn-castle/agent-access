@@ -38,6 +38,7 @@ type AuthPrincipal struct {
 // AccountRecord tracks relay-side account state (no plaintext credentials).
 type AccountRecord struct {
 	UserID        string
+	AppleSubject  string
 	KeyID         string
 	EntitledUntil time.Time
 	CreatedAt     time.Time
@@ -81,14 +82,19 @@ type PairingSession struct {
 type Store interface {
 	EnsureAccount(ctx context.Context, userID string, entitledUntil time.Time, now time.Time) error
 	GetAccount(ctx context.Context, userID string) (*AccountRecord, error)
+	GetAccountAppleSubject(ctx context.Context, userID string) (string, error)
 	SetAccountEntitlement(ctx context.Context, userID string, entitledUntil time.Time) error
 	RegisterAccountKey(ctx context.Context, userID, keyID string) (existingKeyID string, created bool, err error)
 	DeleteAccount(ctx context.Context, userID string) error
+	SignInWithApple(ctx context.Context, appleSubject, deviceName string, platform pb.DevicePlatform, token string, tokenHash []byte, now time.Time) (userID string, dev *pb.DeviceRecord, deviceToken string, ent *pb.EntitlementStatus, err error)
+	VerifyOrRestoreEntitlement(ctx context.Context, userID, originalTxID, appAccountToken string, entitledUntil time.Time, allowTransfer bool, now time.Time) (*pb.EntitlementStatus, error)
+	GetEntitlementStatus(ctx context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error)
 
 	CreateUserSession(ctx context.Context, userID string, tokenHash []byte) error
 	LookupToken(ctx context.Context, tokenHash []byte) (*AuthPrincipal, error)
 
 	CreateDevice(ctx context.Context, dev *StoredDevice, tokenHash []byte) error
+	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string) error
 	ListDevicesAndHosts(ctx context.Context, userID string) ([]*StoredDevice, []*StoredHost, error)
 	RevokeDeviceOrHost(ctx context.Context, userID, targetID string) (PrincipalKind, error)
 	IsHostActive(ctx context.Context, userID, hostID string) (bool, error)

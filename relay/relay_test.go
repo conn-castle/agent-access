@@ -2519,3 +2519,729 @@ func TestTryReleaseStaleAttemptMutualExclusionAndForwardingGuards(t *testing.T) 
 		t.Fatalf("expected CloseCodeAttemptAborted on stale attempt forward, got %v (err=%v)", websocket.CloseStatus(readErr), readErr)
 	}
 }
+
+func isCanonicalUUIDv4(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		case 14:
+			if c != '4' {
+				return false
+			}
+		case 19:
+			if c != '8' && c != '9' && c != 'a' && c != 'b' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type revokedCodeCall struct {
+	expectedSubject string
+	code            string
+}
+
+type mockAppleVerifier struct {
+	mu           sync.Mutex
+	subjects     map[string]string
+	revokeErr    error
+	revokedCodes []revokedCodeCall
+}
+
+func (m *mockAppleVerifier) VerifyIdentityToken(_ context.Context, token string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sub, ok := m.subjects[token]; ok {
+		return sub, nil
+	}
+	return "", ErrUnauthorized
+}
+
+func (m *mockAppleVerifier) RevokeAuthorizationCode(_ context.Context, expectedAppleSubject, code string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revokedCodes = append(m.revokedCodes, revokedCodeCall{
+		expectedSubject: expectedAppleSubject,
+		code:            code,
+	})
+	return m.revokeErr
+}
+
+func TestSignInWithAppleAndUnconfiguredVerifier503(t *testing.T) {
+	t.Run("unconfigured_prod_returns_503_and_gates_dev_delete", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig() // EnableDevAuth=false, verifiers nil
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		var errResp pb.ErrorResponse
+		code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:apple-sub-1",
+			DeviceName:    "iPhone 16",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &errResp)
+		if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+			t.Fatalf("expected 503 SERVICE_UNREACHABLE on unconfigured POST /v1/auth/apple, got code=%d err=%+v", code, &errResp)
+		}
+
+		// DELETE /v1/account must be 404 when !EnableDevAuth.
+		if err := store.EnsureAccount(context.Background(), "user-prod", clk.Now().Add(time.Hour), clk.Now()); err != nil {
+			t.Fatalf("EnsureAccount: %v", err)
+		}
+		tok, hash, err := e2ee.GenerateOpaqueToken()
+		if err != nil {
+			t.Fatalf("GenerateOpaqueToken: %v", err)
+		}
+		if err := store.CreateUserSession(context.Background(), "user-prod", hash); err != nil {
+			t.Fatalf("CreateUserSession: %v", err)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", tok, nil, nil); code != http.StatusNotFound {
+			t.Fatalf("expected 404 for DELETE /v1/account when !EnableDevAuth, got %d", code)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
+			UserId:             "user-prod",
+			ActiveSubscription: true,
+		}, nil); code != http.StatusNotFound {
+			t.Fatalf("expected 404 for POST /v1/dev/session when !EnableDevAuth, got %d", code)
+		}
+	})
+
+	t.Run("dev_auth_subject_uuid_and_distinct_devices_on_signin", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig()
+		cfg.EnableDevAuth = true
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		// Invalid token fails with 401.
+		var errResp pb.ErrorResponse
+		code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "not-a-valid-dev-token",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &errResp)
+		if code != http.StatusUnauthorized || errResp.Code != pb.ErrorCode_ERROR_CODE_UNAUTHORIZED {
+			t.Fatalf("expected 401 UNAUTHORIZED for invalid dev token, got code=%d err=%+v", code, &errResp)
+		}
+
+		// First sign-in mints canonical UUID v4 user_id and registers device.
+		var resp1 pb.AppleAuthResponse
+		code = doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:apple-subject-001",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &resp1)
+		if code != http.StatusOK {
+			t.Fatalf("first apple sign-in status %d", code)
+		}
+		if !isCanonicalUUIDv4(resp1.UserId) {
+			t.Fatalf("expected canonical UUID v4 user_id, got %q", resp1.UserId)
+		}
+		if resp1.Device == nil || resp1.Device.Id == "" || resp1.DeviceToken == "" {
+			t.Fatalf("unexpected device response: %+v", &resp1)
+		}
+		if resp1.Entitlement == nil || resp1.Entitlement.Active || resp1.Entitlement.EntitledUntil != 0 {
+			t.Fatalf("expected inactive zero entitlement on new account, got %+v", resp1.Entitlement)
+		}
+
+		// Second sign-in with the same name ("iPhone") and platform under the same Apple subject
+		// mints a distinct device_id and device_token so both devices remain active!
+		var resp2 pb.AppleAuthResponse
+		code = doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:apple-subject-001",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &resp2)
+		if code != http.StatusOK {
+			t.Fatalf("second iPhone apple sign-in status %d", code)
+		}
+		if resp2.UserId != resp1.UserId {
+			t.Fatalf("expected same user_id=%s, got %s", resp1.UserId, resp2.UserId)
+		}
+		if resp2.Device == nil || resp2.Device.Id == "" || resp2.Device.Id == resp1.Device.Id {
+			t.Fatalf("expected distinct device_id for second iPhone, got resp1=%s resp2=%+v", resp1.Device.Id, resp2.Device)
+		}
+		if resp2.DeviceToken == "" || resp2.DeviceToken == resp1.DeviceToken {
+			t.Fatal("expected distinct device_token for second iPhone")
+		}
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", resp1.DeviceToken, nil, nil); code != http.StatusOK {
+			t.Fatalf("expected first iPhone token to stay active (200), got %d", code)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", resp2.DeviceToken, nil, nil); code != http.StatusOK {
+			t.Fatalf("expected second iPhone token to be active (200), got %d", code)
+		}
+
+		// Sign-in on third device (Mac) under same Apple subject keeps same user_id and adds third device.
+		var resp3 pb.AppleAuthResponse
+		code = doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:apple-subject-001",
+			DeviceName:    "Nick MacBook",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+		}, &resp3)
+		if code != http.StatusOK {
+			t.Fatalf("third device sign-in status %d", code)
+		}
+		if resp3.UserId != resp1.UserId || resp3.Device.Id == resp1.Device.Id || resp3.Device.Id == resp2.Device.Id {
+			t.Fatalf("expected same user_id and distinct mac device_id, got resp3=%+v", &resp3)
+		}
+		var listResp pb.ListDevicesResponse
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", resp3.DeviceToken, nil, &listResp); code != http.StatusOK {
+			t.Fatalf("list devices status %d", code)
+		}
+		if len(listResp.Devices) != 3 {
+			t.Fatalf("expected 3 active devices on account (two iPhones + Mac), got %d", len(listResp.Devices))
+		}
+	})
+}
+
+func TestUpdateDeviceAPNsTokenUniqueness(t *testing.T) {
+	srv, store, _, _, userToken, macID, macToken, iosID, iosToken, _, hostToken, _ := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Host token rejected.
+	if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+iosID+"/apns-token", hostToken, &pb.UpdateAPNsTokenRequest{
+		ApnsToken: "apns-tok-1",
+	}, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for host token updating APNs token, got %d", code)
+	}
+
+	// Mismatched device ID rejected.
+	if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+macID+"/apns-token", iosToken, &pb.UpdateAPNsTokenRequest{
+		ApnsToken: "apns-tok-1",
+	}, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched device ID, got %d", code)
+	}
+
+	// User token (not PrincipalDevice) rejected.
+	if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+iosID+"/apns-token", userToken, &pb.UpdateAPNsTokenRequest{
+		ApnsToken: "apns-tok-1",
+	}, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for user token updating APNs token, got %d", code)
+	}
+
+	// Register a second iOS device on user-1 and verify APNs token uniqueness per account.
+	var ios2Resp pb.RegisterDeviceResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", userToken, &pb.RegisterDeviceRequest{
+		Name:     "Nick iPad",
+		Platform: pb.DevicePlatform_DEVICE_PLATFORM_IPADOS,
+	}, &ios2Resp); code != http.StatusCreated {
+		t.Fatalf("register ipad status %d", code)
+	}
+
+	const rotatedToken = "apns-rotated-token-xyz"
+	if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+iosID+"/apns-token", iosToken, &pb.UpdateAPNsTokenRequest{
+		ApnsToken: rotatedToken,
+	}, nil); code != http.StatusNoContent {
+		t.Fatalf("update ios1 apns token status %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+ios2Resp.Device.Id+"/apns-token", ios2Resp.DeviceToken, &pb.UpdateAPNsTokenRequest{
+		ApnsToken: rotatedToken,
+	}, nil); code != http.StatusNoContent {
+		t.Fatalf("update ipad apns token status %d", code)
+	}
+
+	devs, _, err := store.ListDevicesAndHosts(ctx, "user-1")
+	if err != nil {
+		t.Fatalf("ListDevicesAndHosts: %v", err)
+	}
+	byID := make(map[string]*StoredDevice, len(devs))
+	for _, d := range devs {
+		byID[d.ID] = d
+	}
+	if byID[iosID].APNSToken != "" {
+		t.Fatalf("expected duplicate APNs token cleared on older device %s, got %q", iosID, byID[iosID].APNSToken)
+	}
+	if byID[ios2Resp.Device.Id].APNSToken != rotatedToken {
+		t.Fatalf("expected new device %s to hold %q, got %q", ios2Resp.Device.Id, rotatedToken, byID[ios2Resp.Device.Id].APNSToken)
+	}
+	_ = macToken
+}
+
+func TestAppStoreVerifyRestoreAndBillingStatus(t *testing.T) {
+	t.Run("unconfigured_appstore_verifier_returns_503", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig()
+		cfg.AppleAuthVerifier = &mockAppleVerifier{subjects: map[string]string{"tok-a": "sub-a"}}
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		var authResp pb.AppleAuthResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "tok-a",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &authResp); code != http.StatusOK {
+			t.Fatalf("apple sign-in status %d", code)
+		}
+
+		for _, path := range []string{"/v1/billing/appstore/verify", "/v1/billing/appstore/restore"} {
+			var errResp pb.ErrorResponse
+			code := doProto(t, srv.Handler(), http.MethodPost, path, authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+				SignedTransactionJws: "dev-jws:tx-1",
+			}, &errResp)
+			if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+				t.Fatalf("expected 503 SERVICE_UNREACHABLE on %s, got code=%d err=%+v", path, code, &errResp)
+			}
+		}
+	})
+
+	t.Run("verify_rejects_cross_account_and_restore_transfers_atomically", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig()
+		cfg.EnableDevAuth = true
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		var authA, authB pb.AppleAuthResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:sub-a",
+			DeviceName:    "A-Phone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &authA); code != http.StatusOK {
+			t.Fatalf("authA status %d", code)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:sub-b",
+			DeviceName:    "B-Phone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &authB); code != http.StatusOK {
+			t.Fatalf("authB status %d", code)
+		}
+
+		// Initial billing status is inactive.
+		var statusA pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusA); code != http.StatusOK {
+			t.Fatalf("billing status A: %d", code)
+		}
+		if statusA.Active || statusA.EntitledUntil != 0 {
+			t.Fatalf("expected inactive initial entitlement, got %+v", &statusA)
+		}
+
+		// Mismatched ProductID is rejected with 400 Bad Request (ERROR_CODE_INVALID_REQUEST).
+		futureSec := clk.Now().Add(365 * 24 * time.Hour).Unix()
+		var errResp pb.ErrorResponse
+		for _, path := range []string{"/v1/billing/appstore/verify", "/v1/billing/appstore/restore"} {
+			errResp.Reset()
+			if code := doProto(t, srv.Handler(), http.MethodPost, path, authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+				SignedTransactionJws: "dev-jws:tx-bad-prod:" + authA.UserId + ":" + formatInt64(futureSec) + ":com.wrong.product",
+			}, &errResp); code != http.StatusBadRequest || errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+				t.Fatalf("expected 400 INVALID_REQUEST on product_id mismatch for %s, got code=%d err=%+v", path, code, &errResp)
+			}
+		}
+
+		// Transaction carrying a different AppAccountToken (authB.UserId) on verify is rejected with 409 Conflict.
+		errResp.Reset()
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: "dev-jws:tx-mismatch:" + authB.UserId + ":" + formatInt64(futureSec),
+		}, &errResp); code != http.StatusConflict || errResp.Code != pb.ErrorCode_ERROR_CODE_CONFLICT {
+			t.Fatalf("expected 409 CONFLICT on appAccountToken mismatch, got code=%d err=%+v", code, &errResp)
+		}
+
+		// User A verifies tx-bound (with appAccountToken == authA.UserId) -> succeeds and activates User A.
+		var verifyA pb.EntitlementStatus
+		jwsBoundToA := "dev-jws:tx-bound:" + authA.UserId + ":" + formatInt64(futureSec)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: jwsBoundToA,
+		}, &verifyA); code != http.StatusOK {
+			t.Fatalf("verifyA status %d", code)
+		}
+		if !verifyA.Active || verifyA.EntitledUntil != futureSec {
+			t.Fatalf("expected active entitlement until %d, got %+v", futureSec, &verifyA)
+		}
+
+		// User B calling verify on tx-bound (appAccountToken == userA) MUST fail with 409 Conflict, leaving User A active.
+		errResp.Reset()
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authB.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: jwsBoundToA,
+		}, &errResp); code != http.StatusConflict || errResp.Code != pb.ErrorCode_ERROR_CODE_CONFLICT {
+			t.Fatalf("expected 409 CONFLICT on cross-account verify, got code=%d err=%+v", code, &errResp)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusA); code != http.StatusOK || !statusA.Active {
+			t.Fatalf("expected User A to remain active after failed verify, got code=%d status=%+v", code, &statusA)
+		}
+
+		// User B calling restore on tx-bound (appAccountToken == userA) atomically transfers entitlement to B and zeros A!
+		var restoreB pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/restore", authB.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: jwsBoundToA,
+		}, &restoreB); code != http.StatusOK {
+			t.Fatalf("restoreB status %d", code)
+		}
+		if !restoreB.Active || restoreB.EntitledUntil != futureSec {
+			t.Fatalf("expected User B active until %d, got %+v", futureSec, &restoreB)
+		}
+
+		var statusAAfter pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusAAfter); code != http.StatusOK {
+			t.Fatalf("billing status A after restore: %d", code)
+		}
+		if statusAAfter.Active || statusAAfter.EntitledUntil != 0 {
+			t.Fatalf("expected User A entitlement zeroed after restore transfer, got %+v", &statusAAfter)
+		}
+
+		// Subsequent yearly renewal verify on User B (still carrying userA's appAccountToken) MUST succeed!
+		renewalSec := clk.Now().Add(730 * 24 * time.Hour).Unix()
+		var renewB pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authB.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: "dev-jws:tx-bound:" + authA.UserId + ":" + formatInt64(renewalSec),
+		}, &renewB); code != http.StatusOK {
+			t.Fatalf("subsequent renewal verify on transferred account failed with status %d", code)
+		}
+		if !renewB.Active || renewB.EntitledUntil != renewalSec {
+			t.Fatalf("expected User B entitlement extended to %d, got %+v", renewalSec, &renewB)
+		}
+
+		// Older transaction for the same account must NOT shorten active entitlement (max(existing, new)).
+		olderSec := clk.Now().Add(30 * 24 * time.Hour).Unix()
+		var olderVerifyB pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authB.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: "dev-jws:tx-bound:" + authA.UserId + ":" + formatInt64(olderSec),
+		}, &olderVerifyB); code != http.StatusOK {
+			t.Fatalf("older tx verify status %d", code)
+		}
+		if !olderVerifyB.Active || olderVerifyB.EntitledUntil != renewalSec {
+			t.Fatalf("expected existing entitlement %d preserved over older %d, got %+v", renewalSec, olderSec, &olderVerifyB)
+		}
+		var statusB pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authB.DeviceToken, nil, &statusB); code != http.StatusOK {
+			t.Fatalf("billing status B: %d", code)
+		}
+		if !statusB.Active || statusB.EntitledUntil != renewalSec {
+			t.Fatalf("expected stored entitlement %d preserved, got %+v", renewalSec, &statusB)
+		}
+	})
+}
+
+func formatInt64(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
+	t.Run("unconfigured_verifier_fails_503_without_deleting", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig() // EnableDevAuth=false, AppleAuthVerifier=nil
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		if err := store.EnsureAccount(context.Background(), "user-keep", clk.Now().Add(time.Hour), clk.Now()); err != nil {
+			t.Fatalf("EnsureAccount: %v", err)
+		}
+		tok, hash, _ := e2ee.GenerateOpaqueToken()
+		if err := store.CreateUserSession(context.Background(), "user-keep", hash); err != nil {
+			t.Fatalf("CreateUserSession: %v", err)
+		}
+		var errResp pb.ErrorResponse
+		code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", tok, &pb.DeleteAccountRequest{
+			AuthorizationCode: "auth-code-1",
+		}, &errResp)
+		if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+			t.Fatalf("expected 503 SERVICE_UNREACHABLE, got code=%d err=%+v", code, &errResp)
+		}
+		if _, err := store.GetAccount(context.Background(), "user-keep"); err != nil {
+			t.Fatalf("expected account preserved on 503, got %v", err)
+		}
+	})
+
+	t.Run("revocation_failure_preserves_account_and_success_revokes_deletes_closes_ws", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		verifier := &mockAppleVerifier{
+			subjects:  map[string]string{"apple-jwt-1": "apple-sub-del"},
+			revokeErr: errors.New("apple revocation endpoint unreachable"),
+		}
+		cfg := DefaultConfig()
+		cfg.AppleAuthVerifier = verifier
+		cfg.AppStoreVerifier = devAppStoreVerifier{clock: clk}
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		// Sign in with Apple and activate entitlement.
+		var authResp pb.AppleAuthResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "apple-jwt-1",
+			DeviceName:    "MacBook",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+		}, &authResp); code != http.StatusOK {
+			t.Fatalf("apple sign-in status %d", code)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: "dev-jws:tx-del",
+		}, nil); code != http.StatusOK {
+			t.Fatalf("verify billing status %d", code)
+		}
+
+		// Pair a host and open a live host WebSocket.
+		acctKey, _ := e2ee.GenerateAccountKey()
+		hostPair, _ := e2ee.StartHostPairing("del-box")
+		var initResp pb.PairingInitResponse
+		doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
+			LookupId:         hostPair.LookupID,
+			HostEphemeralPub: hostPair.PublicKey,
+			PubMac:           hostPair.PubMAC,
+			HostName:         hostPair.HostName,
+		}, &initResp)
+		var view pb.PairingSessionView
+		doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPair.LookupID, authResp.DeviceToken, nil, &view)
+		hostID := "host-del-box"
+		hostKey, _ := e2ee.DeriveHostKey(acctKey, hostID)
+		rawHostTok, hostTokHash, _ := e2ee.GenerateOpaqueToken()
+		enc, ct, _ := e2ee.SealPairingSecret(hostPair.Code, &view, &pb.PairingSecretPayload{
+			HostId:    hostID,
+			HostKey:   hostKey,
+			HostToken: rawHostTok,
+			UserId:    authResp.UserId,
+		})
+		doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPair.LookupID+"/approve", authResp.DeviceToken, &pb.PairingApproveRequest{
+			HostId:         hostID,
+			HpkeEnc:        enc,
+			HpkeCiphertext: ct,
+			HostName:       view.HostName,
+			HostTokenHash:  hostTokHash,
+		}, nil)
+		pollReq := httptest.NewRequest(http.MethodGet, "/v1/pairings/"+hostPair.LookupID+"/status", nil)
+		pollReq.Header.Set("X-Pairing-Poll-Token", initResp.PollToken)
+		pollRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(pollRec, pollReq)
+		var pollResp pb.PairingPollResponse
+		_ = proto.Unmarshal(pollRec.Body.Bytes(), &pollResp)
+		opened, _ := hostPair.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
+		hostToken := opened.HostToken
+
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      "req-del-ws",
+			Payload: dummyEnvelope(t, hostKey, "req-del-ws", hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create request status %d", code)
+		}
+		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/host", hostToken)
+		defer hostConn.CloseNow()
+
+		// 1. Revocation failure -> must fail loudly and preserve account + tokens + WS!
+		var errResp pb.ErrorResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
+			AuthorizationCode: "auth-code-fail",
+		}, &errResp); code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+			t.Fatalf("expected 503 SERVICE_UNREACHABLE when revocation fails, got code=%d err=%+v", code, &errResp)
+		}
+		if _, err := store.GetAccount(context.Background(), authResp.UserId); err != nil {
+			t.Fatalf("expected account preserved after failed revocation, got %v", err)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", authResp.DeviceToken, nil, nil); code != http.StatusOK {
+			t.Fatalf("expected token still valid after failed revocation, got %d", code)
+		}
+
+		// 2. Revocation succeeds -> revokes code, deletes account, closes live WS, clears scheduler!
+		verifier.mu.Lock()
+		verifier.revokeErr = nil
+		verifier.mu.Unlock()
+
+		wsClosed := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _, err := hostConn.Read(ctx)
+			wsClosed <- err
+		}()
+
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
+			AuthorizationCode: "auth-code-ok",
+		}, nil); code != http.StatusNoContent {
+			t.Fatalf("expected 204 on successful account delete, got %d", code)
+		}
+
+		verifier.mu.Lock()
+		revoked := append([]revokedCodeCall(nil), verifier.revokedCodes...)
+		verifier.mu.Unlock()
+		if len(revoked) != 2 || revoked[1].code != "auth-code-ok" || revoked[1].expectedSubject != "apple-sub-del" {
+			t.Fatalf("expected RevokeAuthorizationCode called with expectedSubject=apple-sub-del code=auth-code-ok, got %+v", revoked)
+		}
+
+		select {
+		case err := <-wsClosed:
+			if websocket.CloseStatus(err) != CloseCodeRequestTerminal {
+				t.Fatalf("expected host WS closed with CloseCodeRequestTerminal, got %v (err=%v)", websocket.CloseStatus(err), err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for live WebSocket close on account deletion")
+		}
+
+		if _, err := store.GetAccount(context.Background(), authResp.UserId); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", authResp.DeviceToken, nil, nil); code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 after delete, got %d", code)
+		}
+	})
+
+	t.Run("dev_verifier_validates_expected_apple_subject", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		cfg := DefaultConfig()
+		cfg.EnableDevAuth = true
+		srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+		var authResp pb.AppleAuthResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:apple-sub-dev",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &authResp); code != http.StatusOK {
+			t.Fatalf("apple sign-in status %d", code)
+		}
+
+		// Mismatched dev-code subject fails with 401 and preserves account.
+		var errResp pb.ErrorResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
+			AuthorizationCode: "dev-code:other-apple-sub",
+		}, &errResp); code != http.StatusUnauthorized || errResp.Code != pb.ErrorCode_ERROR_CODE_UNAUTHORIZED {
+			t.Fatalf("expected 401 UNAUTHORIZED on dev-code subject mismatch, got code=%d err=%+v", code, &errResp)
+		}
+		if _, err := store.GetAccount(context.Background(), authResp.UserId); err != nil {
+			t.Fatalf("expected account preserved on 401, got %v", err)
+		}
+
+		// Matching dev-code subject succeeds with 204 and deletes account.
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
+			AuthorizationCode: "dev-code:apple-sub-dev",
+		}, nil); code != http.StatusNoContent {
+			t.Fatalf("expected 204 on matching dev-code subject, got %d", code)
+		}
+		if _, err := store.GetAccount(context.Background(), authResp.UserId); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+	})
+}
+
+func TestListRequestsLongPollWakesOnCreateAndStateChange(t *testing.T) {
+	srv, _, _, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Invalid wait_seconds returns 400.
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests?wait_seconds=-1", macToken, nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative wait_seconds, got %d", code)
+	}
+
+	// 1. Long-poll with 0 existing requests wakes immediately upon CreateRequest.
+	type listResult struct {
+		status int
+		resp   *pb.ListRequestsResponse
+		err    error
+	}
+	resCh := make(chan listResult, 1)
+	start := time.Now()
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=5", nil)
+		req.Header.Set("Authorization", "Bearer "+macToken)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			resCh <- listResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		out := &pb.ListRequestsResponse{}
+		_ = proto.Unmarshal(buf.Bytes(), out)
+		resCh <- listResult{status: resp.StatusCode, resp: out}
+	}()
+
+	waitUntil(t, 2*time.Second, "user long-poll waiter registered", func() bool {
+		srv.userWaitersMu.Lock()
+		defer srv.userWaitersMu.Unlock()
+		return len(srv.userWaiters["user-1"]) == 1
+	})
+
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-longpoll-1",
+		Payload: dummyEnvelope(t, hostKey, "req-longpoll-1", hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create request status %d", code)
+	}
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("long-poll request error: %v", res.err)
+		}
+		if res.status != http.StatusOK || len(res.resp.Requests) != 1 || res.resp.Requests[0].Id != "req-longpoll-1" {
+			t.Fatalf("unexpected long-poll response: status=%d requests=%+v", res.status, res.resp.Requests)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("expected immediate wakeup (<2s), took %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GET /v1/requests?wait_seconds=5 to wake on CreateRequest")
+	}
+
+	// 2. Long-poll with 1 existing request blocks until state change (Deny) and wakes immediately.
+	resCh2 := make(chan listResult, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=5", nil)
+		req.Header.Set("Authorization", "Bearer "+macToken)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			resCh2 <- listResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		out := &pb.ListRequestsResponse{}
+		_ = proto.Unmarshal(buf.Bytes(), out)
+		resCh2 <- listResult{status: resp.StatusCode, resp: out}
+	}()
+
+	waitUntil(t, 2*time.Second, "second user long-poll waiter registered", func() bool {
+		srv.userWaitersMu.Lock()
+		defer srv.userWaitersMu.Unlock()
+		return len(srv.userWaiters["user-1"]) == 1
+	})
+
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-longpoll-1/deny", macToken, nil, nil); code != http.StatusOK {
+		t.Fatalf("deny request status %d", code)
+	}
+
+	select {
+	case res := <-resCh2:
+		if res.err != nil {
+			t.Fatalf("second long-poll error: %v", res.err)
+		}
+		if res.status != http.StatusOK || len(res.resp.Requests) != 0 {
+			t.Fatalf("expected empty active requests after deny, got status=%d requests=%+v", res.status, res.resp.Requests)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GET /v1/requests?wait_seconds=5 to wake on DenyRequest")
+	}
+}

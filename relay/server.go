@@ -3,13 +3,16 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/conn-castle/agent-access/internal/e2ee"
@@ -24,41 +27,71 @@ const (
 	maxWaitSeconds      = 60
 )
 
+// AppleAuthVerifier verifies Sign in with Apple identity tokens and revokes
+// Apple authorization codes during account deletion.
+type AppleAuthVerifier interface {
+	VerifyIdentityToken(ctx context.Context, token string) (subject string, err error)
+	RevokeAuthorizationCode(ctx context.Context, expectedAppleSubject, authorizationCode string) error
+}
+
+// VerifiedTransaction holds the verified fields extracted from an App Store
+// StoreKit 2 signed transaction JWS.
+type VerifiedTransaction struct {
+	OriginalTransactionID string
+	AppAccountToken       string
+	EntitledUntil         time.Time
+	ProductID             string
+}
+
+// AppStoreVerifier verifies StoreKit 2 signed transaction JWS payloads.
+type AppStoreVerifier interface {
+	VerifySignedTransaction(ctx context.Context, signedJWS string) (*VerifiedTransaction, error)
+}
+
 // Config controls relay timings and optional dev-only helpers.
 type Config struct {
-	MacLeaseTTL     time.Duration
-	MacAckTimeout   time.Duration
-	EscalateDelay   time.Duration
-	RequestLifetime time.Duration
-	PairingLifetime time.Duration
-	ReadyLeaseTTL   time.Duration
-	TickInterval    time.Duration
-	EnableDevAuth   bool
+	MacLeaseTTL       time.Duration
+	MacAckTimeout     time.Duration
+	EscalateDelay     time.Duration
+	RequestLifetime   time.Duration
+	PairingLifetime   time.Duration
+	ReadyLeaseTTL     time.Duration
+	TickInterval      time.Duration
+	EnableDevAuth     bool
+	ExpectedProductID string
+	AppleAuthVerifier AppleAuthVerifier
+	AppStoreVerifier  AppStoreVerifier
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MacLeaseTTL:     45 * time.Second,
-		MacAckTimeout:   10 * time.Second,
-		EscalateDelay:   5 * time.Minute,
-		RequestLifetime: 24 * time.Hour,
-		PairingLifetime: 10 * time.Minute,
-		ReadyLeaseTTL:   30 * time.Second,
-		TickInterval:    250 * time.Millisecond,
-		EnableDevAuth:   false,
+		MacLeaseTTL:       45 * time.Second,
+		MacAckTimeout:     10 * time.Second,
+		EscalateDelay:     5 * time.Minute,
+		RequestLifetime:   24 * time.Hour,
+		PairingLifetime:   10 * time.Minute,
+		ReadyLeaseTTL:     30 * time.Second,
+		TickInterval:      250 * time.Millisecond,
+		EnableDevAuth:     false,
+		ExpectedProductID: "dev.agentaccess.pro.yearly",
 	}
 }
 
 // Server serves the Agent Access HTTP (Protobuf) + WebSocket blind relay.
 type Server struct {
-	store     Store
-	clock     Clock
-	notifier  Notifier
-	logger    *slog.Logger
-	cfg       Config
-	hub       *sessionHub
-	scheduler *Scheduler
-	mux       *http.ServeMux
+	store            Store
+	clock            Clock
+	notifier         Notifier
+	logger           *slog.Logger
+	cfg              Config
+	appleVerifier    AppleAuthVerifier
+	appStoreVerifier AppStoreVerifier
+	hub              *sessionHub
+	scheduler        *Scheduler
+	mux              *http.ServeMux
+
+	userWaitersMu sync.Mutex
+	userWaiters   map[string]map[chan struct{}]struct{}
 }
 
 func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger, cfg Config) *Server {
@@ -96,23 +129,42 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaults.TickInterval
 	}
+	if strings.TrimSpace(cfg.ExpectedProductID) == "" {
+		cfg.ExpectedProductID = defaults.ExpectedProductID
+	}
+
+	appleVerifier := cfg.AppleAuthVerifier
+	if appleVerifier == nil && cfg.EnableDevAuth {
+		appleVerifier = devAppleAuthVerifier{}
+	}
+	appStoreVerifier := cfg.AppStoreVerifier
+	if appStoreVerifier == nil && cfg.EnableDevAuth {
+		appStoreVerifier = devAppStoreVerifier{clock: clock}
+	}
 
 	s := &Server{
-		store:    store,
-		clock:    clock,
-		notifier: notifier,
-		logger:   logger,
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
+		store:            store,
+		clock:            clock,
+		notifier:         notifier,
+		logger:           logger,
+		cfg:              cfg,
+		appleVerifier:    appleVerifier,
+		appStoreVerifier: appStoreVerifier,
+		mux:              http.NewServeMux(),
+		userWaiters:      make(map[string]map[chan struct{}]struct{}),
 	}
 	s.hub = newSessionHub(func(reqID string, attempt uint32) {
 		if released, err := store.ReleaseReadyLock(context.Background(), reqID, attempt, clock.Now()); err == nil && released != nil {
 			s.hub.notifyWaiters(reqID)
+			s.notifyUserWaiters(released.UserId)
 			s.scheduler.Step(context.Background())
 		}
 	})
 	s.scheduler = NewScheduler(store, clock, notifier, logger, cfg, s.hub.TryReleaseStaleAttempt, func(reqID string, rec *pb.AuthRequestRecord) {
 		s.hub.notifyWaiters(reqID)
+		if rec != nil {
+			s.notifyUserWaiters(rec.UserId)
+		}
 		if rec != nil && protocol.IsTerminalState(rec.State) {
 			s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, protocol.FormatRequestState(rec.State))
 		}
@@ -149,10 +201,18 @@ func (s *Server) registerRoutes() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	// Local dev-only session helper (never enabled by default).
+	// Local dev-only session and un-revoked delete helpers (never enabled by default).
 	if s.cfg.EnableDevAuth {
 		s.mux.HandleFunc("POST /v1/dev/session", s.handleDevSession)
+		s.mux.HandleFunc("DELETE /v1/account", s.requireAuth(s.handleDeleteAccount))
 	}
+
+	// Sign in with Apple & App Store billing.
+	s.mux.HandleFunc("POST /v1/auth/apple", s.handleAppleAuth)
+	s.mux.HandleFunc("POST /v1/account/delete", s.requireAuth(s.handlePostDeleteAccount))
+	s.mux.HandleFunc("POST /v1/billing/appstore/verify", s.requireAuth(s.handleVerifyAppStoreTransaction))
+	s.mux.HandleFunc("POST /v1/billing/appstore/restore", s.requireAuth(s.handleRestoreAppStoreTransaction))
+	s.mux.HandleFunc("GET /v1/billing/status", s.requireAuth(s.handleBillingStatus))
 
 	// Host pairing (host init + poll, app view + approve).
 	s.mux.HandleFunc("POST /v1/pairings", s.handlePairingInit)
@@ -162,10 +222,10 @@ func (s *Server) registerRoutes() {
 
 	// Account key, devices, presence.
 	s.mux.HandleFunc("POST /v1/account/key", s.requireAuth(s.handleRegisterAccountKey))
-	s.mux.HandleFunc("DELETE /v1/account", s.requireAuth(s.handleDeleteAccount))
 	s.mux.HandleFunc("POST /v1/devices", s.requireAuth(s.handleRegisterDevice))
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.handleListDevices))
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAuth(s.handleRevokeDeviceOrHost))
+	s.mux.HandleFunc("PUT /v1/devices/{id}/apns-token", s.requireAuth(s.handleUpdateAPNsToken))
 	s.mux.HandleFunc("POST /v1/devices/{id}/presence", s.requireAuth(s.handleUpdatePresence))
 
 	// Auth requests.
@@ -334,8 +394,168 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request, pri
 	}
 	s.hub.CloseByUser(principal.UserID)
 	s.scheduler.ClearUser(principal.UserID)
+	s.notifyUserWaiters(principal.UserID)
 	s.logger.Info("account deleted", slog.String("user_id", principal.UserID))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAppleAuth(w http.ResponseWriter, r *http.Request) {
+	var req pb.AppleAuthRequest
+	if err := readProtoBody(r, &req, protocol.ValidateAppleAuthRequest); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if s.appleVerifier == nil {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "apple authentication verifier is not configured")
+		return
+	}
+	subject, err := s.appleVerifier.VerifyIdentityToken(r.Context(), req.IdentityToken)
+	if err != nil || strings.TrimSpace(subject) == "" {
+		s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "invalid apple identity token")
+		return
+	}
+	token, hash, err := e2ee.GenerateOpaqueToken()
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	now := s.clock.Now()
+	userID, dev, devToken, ent, err := s.store.SignInWithApple(r.Context(), subject, req.DeviceName, req.Platform, token, hash, now)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.logger.Info("apple sign-in succeeded",
+		slog.String("user_id", userID),
+		slog.String("device_id", dev.Id),
+		slog.String("platform", dev.Platform.String()),
+	)
+	s.writeProto(w, http.StatusOK, &pb.AppleAuthResponse{
+		UserId:      userID,
+		Device:      dev,
+		DeviceToken: devToken,
+		Entitlement: ent,
+	})
+}
+
+func (s *Server) handlePostDeleteAccount(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if principal.Kind == PrincipalHost {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
+		return
+	}
+	var req pb.DeleteAccountRequest
+	if err := readProtoBody(r, &req, protocol.ValidateDeleteAccountRequest); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if s.appleVerifier == nil {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "apple authentication verifier is not configured")
+		return
+	}
+	expectedSubject, err := s.store.GetAccountAppleSubject(r.Context(), principal.UserID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if err := s.appleVerifier.RevokeAuthorizationCode(r.Context(), expectedSubject, req.AuthorizationCode); err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "apple authorization code revocation unauthorized")
+			return
+		}
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "failed to revoke apple authorization code")
+		return
+	}
+	if err := s.store.DeleteAccount(r.Context(), principal.UserID); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.hub.CloseByUser(principal.UserID)
+	s.scheduler.ClearUser(principal.UserID)
+	s.notifyUserWaiters(principal.UserID)
+	s.logger.Info("account deleted with apple revocation", slog.String("user_id", principal.UserID))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUpdateAPNsToken(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if principal.Kind != PrincipalDevice {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device token required")
+		return
+	}
+	deviceID := r.PathValue("id")
+	if deviceID != principal.DeviceID {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device_id mismatch")
+		return
+	}
+	var req pb.UpdateAPNsTokenRequest
+	if err := readProtoBody(r, &req, protocol.ValidateUpdateAPNsTokenRequest); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if err := s.store.UpdateDeviceAPNsToken(r.Context(), principal.UserID, deviceID, req.ApnsToken); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleVerifyAppStoreTransaction(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	s.handleAppStoreEntitlement(w, r, principal, false)
+}
+
+func (s *Server) handleRestoreAppStoreTransaction(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	s.handleAppStoreEntitlement(w, r, principal, true)
+}
+
+func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal, allowTransfer bool) {
+	if principal.Kind == PrincipalHost {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
+		return
+	}
+	var req pb.VerifyAppStoreTransactionRequest
+	if err := readProtoBody(r, &req, protocol.ValidateVerifyAppStoreTransactionRequest); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if s.appStoreVerifier == nil {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verifier is not configured")
+		return
+	}
+	tx, err := s.appStoreVerifier.VerifySignedTransaction(r.Context(), req.SignedTransactionJws)
+	if err != nil || tx == nil || strings.TrimSpace(tx.OriginalTransactionID) == "" {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid signed app store transaction")
+		return
+	}
+	if tx.ProductID != s.cfg.ExpectedProductID {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unexpected app store product_id")
+		return
+	}
+	ent, err := s.store.VerifyOrRestoreEntitlement(
+		r.Context(),
+		principal.UserID,
+		tx.OriginalTransactionID,
+		tx.AppAccountToken,
+		tx.EntitledUntil,
+		allowTransfer,
+		s.clock.Now(),
+	)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.writeProto(w, http.StatusOK, ent)
+}
+
+func (s *Server) handleBillingStatus(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if principal.Kind == PrincipalHost {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
+		return
+	}
+	ent, err := s.store.GetEntitlementStatus(r.Context(), principal.UserID, s.clock.Now())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.writeProto(w, http.StatusOK, ent)
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -634,7 +854,79 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("state", protocol.FormatRequestState(rec.State)),
 	)
 	s.scheduler.Step(r.Context())
+	s.notifyUserWaiters(principal.UserID)
 	s.writeProto(w, http.StatusCreated, rec)
+}
+
+func parseWaitSeconds(r *http.Request) (int, error) {
+	raw := r.URL.Query().Get("wait_seconds")
+	if raw == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 0 {
+		return 0, errors.New("invalid wait_seconds")
+	}
+	if parsed > maxWaitSeconds {
+		parsed = maxWaitSeconds
+	}
+	return parsed, nil
+}
+
+func (s *Server) subscribeUserWait(userID string) (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.userWaitersMu.Lock()
+	if s.userWaiters[userID] == nil {
+		s.userWaiters[userID] = make(map[chan struct{}]struct{})
+	}
+	s.userWaiters[userID][ch] = struct{}{}
+	s.userWaitersMu.Unlock()
+
+	cancel := func() {
+		s.userWaitersMu.Lock()
+		if set := s.userWaiters[userID]; set != nil {
+			delete(set, ch)
+			if len(set) == 0 {
+				delete(s.userWaiters, userID)
+			}
+		}
+		s.userWaitersMu.Unlock()
+	}
+	return ch, cancel
+}
+
+func (s *Server) notifyUserWaiters(userID string) {
+	if userID == "" {
+		return
+	}
+	s.userWaitersMu.Lock()
+	set := s.userWaiters[userID]
+	for ch := range set {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.userWaitersMu.Unlock()
+}
+
+func requestListChanged(a, b []*pb.AuthRequestRecord) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if a[i].Id != b[i].Id ||
+			a[i].State != b[i].State ||
+			a[i].Attempt != b[i].Attempt ||
+			a[i].TriggerAt != b[i].TriggerAt ||
+			a[i].EscalateAt != b[i].EscalateAt ||
+			a[i].GetActiveDeviceId() != b[i].GetActiveDeviceId() ||
+			(a[i].SnoozeUntil == nil) != (b[i].SnoozeUntil == nil) ||
+			a[i].GetSnoozeUntil() != b[i].GetSnoozeUntil() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -642,28 +934,104 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, prin
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
 		return
 	}
+	waitSec, err := parseWaitSeconds(r)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+
 	s.scheduler.Step(r.Context())
-	list, err := s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+	initial, err := s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: list})
+	if waitSec == 0 {
+		s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: initial})
+		return
+	}
+
+	userCh, cancelUser := s.subscribeUserWait(principal.UserID)
+	defer cancelUser()
+
+	wakeCh := make(chan struct{}, 1)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	cancelReqs := make([]func(), 0, len(initial))
+	defer func() {
+		close(done)
+		for _, cancel := range cancelReqs {
+			cancel()
+		}
+		wg.Wait()
+	}()
+	for _, rec := range initial {
+		reqCh, cancelReq := s.hub.subscribeWait(rec.Id)
+		cancelReqs = append(cancelReqs, cancelReq)
+		wg.Add(1)
+		go func(ch chan struct{}) {
+			defer wg.Done()
+			for {
+				select {
+				case <-ch:
+					select {
+					case wakeCh <- struct{}{}:
+					default:
+					}
+				case <-done:
+					return
+				}
+			}
+		}(reqCh)
+	}
+
+	// Re-check after subscribing to close any race window.
+	cur, err := s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if requestListChanged(initial, cur) {
+		s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
+		return
+	}
+
+	timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-timer.C:
+			cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
+			return
+		case <-userCh:
+		case <-wakeCh:
+		}
+		cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		if requestListChanged(initial, cur) {
+			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
+			return
+		}
+	}
 }
 
 func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
 	reqID := r.PathValue("id")
-	waitSec := 0
-	if raw := r.URL.Query().Get("wait_seconds"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 {
-			s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid wait_seconds")
-			return
-		}
-		if parsed > maxWaitSeconds {
-			parsed = maxWaitSeconds
-		}
-		waitSec = parsed
+	waitSec, err := parseWaitSeconds(r)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
 	}
 
 	fetch := func() (*pb.AuthRequestRecord, bool) {
@@ -735,6 +1103,9 @@ func (s *Server) cleanupExpiredRequest(userID, reqID string) {
 	}
 	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "expired")
 	s.hub.notifyWaiters(reqID)
+	if userID != "" {
+		s.notifyUserWaiters(userID)
+	}
 }
 
 func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -758,6 +1129,7 @@ func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request, pri
 	s.scheduler.ClearDelivery(rec.UserId, reqID)
 	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "cancelled")
 	s.hub.notifyWaiters(reqID)
+	s.notifyUserWaiters(rec.UserId)
 	s.writeProto(w, http.StatusOK, rec)
 }
 
@@ -790,6 +1162,7 @@ func (s *Server) handleReadyRequest(w http.ResponseWriter, r *http.Request, prin
 		slog.Uint64("attempt", uint64(rec.Attempt)),
 	)
 	s.hub.notifyWaiters(reqID)
+	s.notifyUserWaiters(principal.UserID)
 	s.writeProto(w, http.StatusOK, &pb.ReadyResponse{Request: rec})
 }
 
@@ -822,6 +1195,7 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 	)
 	s.scheduler.ClearDelivery(rec.UserId, reqID)
 	s.hub.notifyWaiters(reqID)
+	s.notifyUserWaiters(rec.UserId)
 	s.writeProto(w, http.StatusOK, rec)
 }
 
@@ -846,5 +1220,152 @@ func (s *Server) handleDenyRequest(w http.ResponseWriter, r *http.Request, princ
 	s.scheduler.ClearDelivery(rec.UserId, reqID)
 	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "denied")
 	s.hub.notifyWaiters(reqID)
+	s.notifyUserWaiters(rec.UserId)
 	s.writeProto(w, http.StatusOK, rec)
+}
+
+type devAppleAuthVerifier struct{}
+
+func (devAppleAuthVerifier) VerifyIdentityToken(_ context.Context, token string) (string, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return "", ErrUnauthorized
+	}
+	if strings.HasPrefix(trimmed, "dev-token:") {
+		sub := strings.TrimSpace(strings.TrimPrefix(trimmed, "dev-token:"))
+		if sub == "" {
+			return "", ErrUnauthorized
+		}
+		return sub, nil
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) == 3 {
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err == nil {
+			var claims struct {
+				Sub string `json:"sub"`
+			}
+			if json.Unmarshal(payloadBytes, &claims) == nil && strings.TrimSpace(claims.Sub) != "" {
+				return strings.TrimSpace(claims.Sub), nil
+			}
+		}
+	}
+	return "", ErrUnauthorized
+}
+
+func (devAppleAuthVerifier) RevokeAuthorizationCode(_ context.Context, expectedAppleSubject, authorizationCode string) error {
+	trimmed := strings.TrimSpace(authorizationCode)
+	if trimmed == "" {
+		return ErrInvalidState
+	}
+	expected := strings.TrimSpace(expectedAppleSubject)
+	if strings.HasPrefix(trimmed, "dev-code:") {
+		sub := strings.TrimSpace(strings.TrimPrefix(trimmed, "dev-code:"))
+		if sub == "" {
+			return ErrUnauthorized
+		}
+		if expected != "" && sub != expected {
+			return ErrUnauthorized
+		}
+		return nil
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) == 3 {
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err == nil {
+			var claims struct {
+				Sub string `json:"sub"`
+			}
+			if json.Unmarshal(payloadBytes, &claims) == nil && strings.TrimSpace(claims.Sub) != "" {
+				if expected != "" && strings.TrimSpace(claims.Sub) != expected {
+					return ErrUnauthorized
+				}
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+type devAppStoreVerifier struct {
+	clock Clock
+}
+
+func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	trimmed := strings.TrimSpace(signedJWS)
+	if trimmed == "" {
+		return nil, errors.New("empty signed transaction jws")
+	}
+	now := time.Now().UTC()
+	if v.clock != nil {
+		now = v.clock.Now()
+	}
+	if strings.HasPrefix(trimmed, "dev-jws:") {
+		parts := strings.Split(strings.TrimPrefix(trimmed, "dev-jws:"), ":")
+		txID := strings.TrimSpace(parts[0])
+		if txID == "" {
+			return nil, errors.New("missing original transaction id in dev-jws")
+		}
+		var appAccountToken string
+		if len(parts) > 1 {
+			appAccountToken = strings.TrimSpace(parts[1])
+		}
+		entitledUntil := now.Add(365 * 24 * time.Hour)
+		if len(parts) > 2 && strings.TrimSpace(parts[2]) != "" {
+			sec, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			if sec <= 0 {
+				entitledUntil = time.Time{}
+			} else {
+				entitledUntil = time.Unix(sec, 0).UTC()
+			}
+		}
+		productID := "dev.agentaccess.pro.yearly"
+		if len(parts) > 3 && strings.TrimSpace(parts[3]) != "" {
+			productID = strings.TrimSpace(parts[3])
+		}
+		return &VerifiedTransaction{
+			OriginalTransactionID: txID,
+			AppAccountToken:       appAccountToken,
+			EntitledUntil:         entitledUntil,
+			ProductID:             productID,
+		}, nil
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) == 3 {
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return nil, err
+		}
+		var claims struct {
+			OriginalTransactionID string `json:"originalTransactionId"`
+			TransactionID         string `json:"transactionId"`
+			AppAccountToken       string `json:"appAccountToken"`
+			ExpiresDate           int64  `json:"expiresDate"`
+			ProductID             string `json:"productId"`
+		}
+		if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+			return nil, err
+		}
+		txID := strings.TrimSpace(claims.OriginalTransactionID)
+		if txID == "" {
+			txID = strings.TrimSpace(claims.TransactionID)
+		}
+		if txID == "" {
+			return nil, errors.New("missing originalTransactionId in JWS")
+		}
+		entitledUntil := now.Add(365 * 24 * time.Hour)
+		if claims.ExpiresDate > 0 {
+			entitledUntil = time.UnixMilli(claims.ExpiresDate).UTC()
+		}
+		return &VerifiedTransaction{
+			OriginalTransactionID: txID,
+			AppAccountToken:       strings.TrimSpace(claims.AppAccountToken),
+			EntitledUntil:         entitledUntil,
+			ProductID:             strings.TrimSpace(claims.ProductID),
+		}, nil
+	}
+	return nil, errors.New("invalid dev signed transaction jws")
 }

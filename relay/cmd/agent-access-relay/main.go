@@ -15,10 +15,13 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
-	devAuth := flag.Bool("dev-auth", false, "enable local dev session endpoint (/v1/dev/session)")
+	devAuth := flag.Bool("dev-auth", false, "enable local dev auth endpoints (/v1/dev/session, unverified Apple/App Store dev tokens, and DELETE /v1/account)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if *devAuth {
+		logger.Warn("dev-auth enabled: unverified dev session, Apple/App Store dev tokens, and DELETE /v1/account endpoints are active; do not use in production")
+	}
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = *devAuth
 

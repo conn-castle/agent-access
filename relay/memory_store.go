@@ -3,10 +3,13 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,24 +23,52 @@ import (
 type MemoryStore struct {
 	mu sync.RWMutex
 
-	accounts map[string]*AccountRecord
-	tokens   map[string]*AuthPrincipal // hex(sha256(token)) -> principal
-	devices  map[string]*StoredDevice
-	hosts    map[string]*StoredHost
-	pairings map[string]*PairingSession
-	requests map[string]*pb.AuthRequestRecord
-	readyAt  map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
+	accounts      map[string]*AccountRecord
+	appleSubjects map[string]string         // appleSubject -> userID
+	transactions  map[string]string         // originalTransactionID -> userID
+	tokens        map[string]*AuthPrincipal // hex(sha256(token)) -> principal
+	devices       map[string]*StoredDevice
+	hosts         map[string]*StoredHost
+	pairings      map[string]*PairingSession
+	requests      map[string]*pb.AuthRequestRecord
+	readyAt       map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		accounts: make(map[string]*AccountRecord),
-		tokens:   make(map[string]*AuthPrincipal),
-		devices:  make(map[string]*StoredDevice),
-		hosts:    make(map[string]*StoredHost),
-		pairings: make(map[string]*PairingSession),
-		requests: make(map[string]*pb.AuthRequestRecord),
-		readyAt:  make(map[string]time.Time),
+		accounts:      make(map[string]*AccountRecord),
+		appleSubjects: make(map[string]string),
+		transactions:  make(map[string]string),
+		tokens:        make(map[string]*AuthPrincipal),
+		devices:       make(map[string]*StoredDevice),
+		hosts:         make(map[string]*StoredHost),
+		pairings:      make(map[string]*PairingSession),
+		requests:      make(map[string]*pb.AuthRequestRecord),
+		readyAt:       make(map[string]time.Time),
+	}
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func entitlementStatus(entitledUntil, now time.Time) *pb.EntitlementStatus {
+	if entitledUntil.IsZero() || entitledUntil.Unix() <= 0 {
+		return &pb.EntitlementStatus{
+			Active:        false,
+			EntitledUntil: 0,
+		}
+	}
+	return &pb.EntitlementStatus{
+		Active:        now.Before(entitledUntil),
+		EntitledUntil: entitledUntil.Unix(),
 	}
 }
 
@@ -120,6 +151,16 @@ func (s *MemoryStore) GetAccount(_ context.Context, userID string) (*AccountReco
 	return &cp, nil
 }
 
+func (s *MemoryStore) GetAccountAppleSubject(_ context.Context, userID string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return acct.AppleSubject, nil
+}
+
 func (s *MemoryStore) SetAccountEntitlement(_ context.Context, userID string, entitledUntil time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,10 +192,19 @@ func (s *MemoryStore) RegisterAccountKey(_ context.Context, userID, keyID string
 func (s *MemoryStore) DeleteAccount(_ context.Context, userID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.accounts[userID]; !ok {
+	acct, ok := s.accounts[userID]
+	if !ok {
 		return ErrNotFound
 	}
 	delete(s.accounts, userID)
+	if acct.AppleSubject != "" {
+		delete(s.appleSubjects, acct.AppleSubject)
+	}
+	for txID, uid := range s.transactions {
+		if uid == userID {
+			delete(s.transactions, txID)
+		}
+	}
 	for k, p := range s.tokens {
 		if p.UserID == userID {
 			delete(s.tokens, k)
@@ -177,6 +227,141 @@ func (s *MemoryStore) DeleteAccount(_ context.Context, userID string) error {
 		}
 	}
 	return nil
+}
+
+func (s *MemoryStore) SignInWithApple(
+	_ context.Context,
+	appleSubject, deviceName string,
+	platform pb.DevicePlatform,
+	token string,
+	tokenHash []byte,
+	now time.Time,
+) (string, *pb.DeviceRecord, string, *pb.EntitlementStatus, error) {
+	if strings.TrimSpace(appleSubject) == "" || strings.TrimSpace(deviceName) == "" || token == "" || len(tokenHash) == 0 {
+		return "", nil, "", nil, ErrInvalidState
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	k := tokenKey(tokenHash)
+	if _, exists := s.tokens[k]; exists {
+		return "", nil, "", nil, ErrConflict
+	}
+
+	userID, exists := s.appleSubjects[appleSubject]
+	var acct *AccountRecord
+	if exists {
+		acct = s.accounts[userID]
+	}
+	if !exists || acct == nil {
+		for {
+			candidate, err := newUUIDv4()
+			if err != nil {
+				return "", nil, "", nil, err
+			}
+			if _, taken := s.accounts[candidate]; !taken {
+				userID = candidate
+				break
+			}
+		}
+		acct = &AccountRecord{
+			UserID:       userID,
+			AppleSubject: appleSubject,
+			CreatedAt:    now,
+		}
+		s.accounts[userID] = acct
+		s.appleSubjects[appleSubject] = userID
+	}
+
+	var devID string
+	for {
+		candidate, err := randomID("dev")
+		if err != nil {
+			return "", nil, "", nil, err
+		}
+		if _, taken := s.devices[candidate]; !taken {
+			devID = candidate
+			break
+		}
+	}
+	dev := &StoredDevice{
+		ID:        devID,
+		UserID:    userID,
+		Name:      deviceName,
+		Platform:  platform,
+		CreatedAt: now,
+	}
+	s.devices[devID] = dev
+
+	s.tokens[k] = &AuthPrincipal{
+		Kind:     PrincipalDevice,
+		UserID:   userID,
+		DeviceID: dev.ID,
+		Platform: dev.Platform,
+	}
+
+	devRec := &pb.DeviceRecord{
+		Id:        dev.ID,
+		Name:      dev.Name,
+		Platform:  dev.Platform,
+		CreatedAt: dev.CreatedAt.Unix(),
+	}
+	return userID, devRec, token, entitlementStatus(acct.EntitledUntil, now), nil
+}
+
+func (s *MemoryStore) VerifyOrRestoreEntitlement(
+	_ context.Context,
+	userID, originalTxID, appAccountToken string,
+	entitledUntil time.Time,
+	allowTransfer bool,
+	now time.Time,
+) (*pb.EntitlementStatus, error) {
+	if strings.TrimSpace(originalTxID) == "" {
+		return nil, ErrInvalidState
+	}
+	appAccountToken = strings.TrimSpace(appAccountToken)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+
+	boundUserID, bound := s.transactions[originalTxID]
+	if !allowTransfer {
+		if bound && boundUserID != userID {
+			return nil, ErrConflict
+		}
+		if appAccountToken != "" && !strings.EqualFold(appAccountToken, userID) {
+			if !bound || boundUserID != userID {
+				return nil, ErrConflict
+			}
+		}
+	} else if bound && boundUserID != userID {
+		if priorAcct, ok := s.accounts[boundUserID]; ok {
+			priorAcct.EntitledUntil = time.Time{}
+		}
+	}
+
+	s.transactions[originalTxID] = userID
+	if entitledUntil.After(acct.EntitledUntil) {
+		acct.EntitledUntil = entitledUntil
+	}
+	return entitlementStatus(acct.EntitledUntil, now), nil
+}
+
+func (s *MemoryStore) GetEntitlementStatus(_ context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return entitlementStatus(acct.EntitledUntil, now), nil
 }
 
 func (s *MemoryStore) CreateUserSession(_ context.Context, userID string, tokenHash []byte) error {
@@ -220,6 +405,13 @@ func (s *MemoryStore) CreateDevice(_ context.Context, dev *StoredDevice, tokenHa
 	if _, exists := s.tokens[k]; exists {
 		return ErrConflict
 	}
+	if dev.APNSToken != "" {
+		for _, d := range s.devices {
+			if d.UserID == dev.UserID && d.APNSToken == dev.APNSToken {
+				d.APNSToken = ""
+			}
+		}
+	}
 	s.devices[dev.ID] = cloneDevice(dev)
 	s.tokens[k] = &AuthPrincipal{
 		Kind:     PrincipalDevice,
@@ -227,6 +419,28 @@ func (s *MemoryStore) CreateDevice(_ context.Context, dev *StoredDevice, tokenHa
 		DeviceID: dev.ID,
 		Platform: dev.Platform,
 	}
+	return nil
+}
+
+func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID, apnsToken string) error {
+	if strings.TrimSpace(apnsToken) == "" {
+		return ErrInvalidState
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.accounts[userID]; !ok {
+		return ErrNotFound
+	}
+	dev, ok := s.devices[deviceID]
+	if !ok || dev.UserID != userID {
+		return ErrNotFound
+	}
+	for id, d := range s.devices {
+		if d.UserID == userID && id != deviceID && d.APNSToken == apnsToken {
+			d.APNSToken = ""
+		}
+	}
+	dev.APNSToken = apnsToken
 	return nil
 }
 
