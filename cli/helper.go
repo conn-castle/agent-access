@@ -1,0 +1,802 @@
+package cli
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/conn-castle/agent-access/internal/e2ee"
+	"github.com/conn-castle/agent-access/protocol"
+	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
+	"github.com/creack/pty"
+	"google.golang.org/protobuf/proto"
+)
+
+var (
+	completedConfirmTimeout = 3 * time.Second
+	helperLogMu             sync.Mutex
+)
+
+func safeHelperErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var cliErr *CLIError
+	if errors.As(err, &cliErr) && cliErr.Code != "" {
+		return cliErr.Code
+	}
+	var closeErr websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return fmt.Sprintf("ws_close_%d", closeErr.Code)
+	}
+	if errors.Is(err, protocol.ErrExpired) {
+		return "expired"
+	}
+	if errors.Is(err, errConflict) {
+		return "conflict"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "context_canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "context_deadline_exceeded"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Sprintf("exit_code_%d", exitErr.ExitCode())
+	}
+	return "error"
+}
+
+// logHelperEvent appends a non-sensitive diagnostic line to <configDir>/helper.log (0600).
+// Commands, reasons, URLs, tokens, and stdin are never written.
+func logHelperEvent(requestID, event string, err error) {
+	dir, dirErr := ConfigDir()
+	if dirErr != nil || strings.TrimSpace(dir) == "" {
+		return
+	}
+	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+		return
+	}
+	logPath := filepath.Join(dir, "helper.log")
+
+	line := fmt.Sprintf("%s request_id=%s event=%s", time.Now().UTC().Format(time.RFC3339), requestID, event)
+	if code := safeHelperErrorCode(err); code != "" {
+		line += " code=" + code
+	}
+	line += "\n"
+
+	helperLogMu.Lock()
+	defer helperLogMu.Unlock()
+	f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	_ = f.Chmod(0o600)
+	_, _ = f.WriteString(line)
+}
+
+// SpawnDetachedHelper launches `agent-access _helper --request-id <id>` in a
+// new session with stdio attached to /dev/null so it survives parent exit and
+// reparents cleanly to PID 1 while inheriting the caller's cwd, user, and env.
+func SpawnDetachedHelper(requestID string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devNull.Close()
+
+	cmd := exec.Command(exe, "_helper", "--request-id", requestID)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid: true,
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start detached helper: %w", err)
+	}
+	return cmd.Process.Release()
+}
+
+// RunHelper connects the requesting host to the relay for a single request ID,
+// waits for an authenticated StartCommand frame, executes the requested command
+// inside a PTY with URL capture and loopback replay, and exits once the request
+// reaches any terminal state.
+func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
+	hostKey, err := cfg.HostKey()
+	if err != nil {
+		logHelperEvent(requestID, "host_key_invalid", err)
+		return err
+	}
+	client, err := NewClient(cfg.RelayURL, cfg.HostToken)
+	if err != nil {
+		logHelperEvent(requestID, "invalid_relay_url", err)
+		return err
+	}
+
+	rec, err := client.GetRequest(ctx, requestID, 0)
+	if err != nil {
+		if errors.Is(err, protocol.ErrExpired) {
+			return nil
+		}
+		logHelperEvent(requestID, "initial_get_request_failed", err)
+		return err
+	}
+	if protocol.IsTerminalState(rec.State) || time.Now().Unix() >= rec.ExpiresAt {
+		return nil
+	}
+	payload, err := e2ee.OpenRequestPayload(hostKey, requestID, cfg.HostID, rec.Payload)
+	if err != nil {
+		logHelperEvent(requestID, "decrypt_request_payload_failed", err)
+		return fmt.Errorf("decrypt request payload: %w", err)
+	}
+
+	helperCtx, cancelHelper := context.WithDeadline(ctx, time.Unix(rec.ExpiresAt, 0).Add(15*time.Second))
+	defer cancelHelper()
+
+	var highestAttempt uint32
+	backoff := 250 * time.Millisecond
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if helperCtx.Err() != nil || time.Now().Unix() >= rec.ExpiresAt {
+			return nil
+		}
+		cur, err := client.GetRequest(helperCtx, requestID, 0)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= rec.ExpiresAt {
+				return nil
+			}
+			var cliErr *CLIError
+			if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
+				logHelperEvent(requestID, "get_request_terminal_error", err)
+				return err
+			}
+			logHelperEvent(requestID, "get_request_retry", err)
+			sleep := backoff
+			if untilExpiry := time.Until(time.Unix(rec.ExpiresAt, 0)); untilExpiry <= 0 {
+				return nil
+			} else if untilExpiry < sleep {
+				sleep = untilExpiry
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-helperCtx.Done():
+				return nil
+			case <-time.After(sleep):
+				if backoff < 5*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+		if protocol.IsTerminalState(cur.State) || time.Now().Unix() >= cur.ExpiresAt {
+			return nil
+		}
+
+		hostNonce := make([]byte, protocol.SessionNonceSize)
+		if _, err := rand.Read(hostNonce); err != nil {
+			return fmt.Errorf("generate host nonce: %w", err)
+		}
+
+		conn, err := client.DialHostSession(helperCtx, requestID, hostNonce)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= cur.ExpiresAt {
+				return nil
+			}
+			logHelperEvent(requestID, "dial_host_session_retry", err)
+			sleep := backoff
+			if untilExpiry := time.Until(time.Unix(cur.ExpiresAt, 0)); untilExpiry <= 0 {
+				return nil
+			} else if untilExpiry < sleep {
+				sleep = untilExpiry
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-helperCtx.Done():
+				return nil
+			case <-time.After(sleep):
+				if backoff < 5*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+		backoff = 250 * time.Millisecond
+
+		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt)
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		if done {
+			return nil
+		}
+		if err != nil {
+			var closeErr websocket.CloseError
+			if errors.As(err, &closeErr) {
+				switch closeErr.Code {
+				case protocol.CloseCodeRequestTerminal:
+					return nil
+				case protocol.CloseCodeReplaced:
+					logHelperEvent(requestID, "session_replaced", err)
+					return nil
+				case protocol.CloseCodeAttemptAborted:
+					logHelperEvent(requestID, "attempt_aborted", err)
+				default:
+					logHelperEvent(requestID, "host_session_closed", err)
+				}
+			} else {
+				logHelperEvent(requestID, "host_session_error", err)
+			}
+		}
+	}
+}
+
+type wsReadItem struct {
+	wf  *pb.WireFrame
+	err error
+}
+
+type loopbackTarget struct {
+	host string
+	port uint32
+	path string
+}
+
+type attemptLoopbackPolicy struct {
+	mu                     sync.Mutex
+	capturedCount          int
+	allowedTargets         map[loopbackTarget]struct{}
+	pastedFallbackEligible bool
+	pastedFallbackUsed     bool
+}
+
+func newAttemptLoopbackPolicy() *attemptLoopbackPolicy {
+	return &attemptLoopbackPolicy{
+		allowedTargets: make(map[loopbackTarget]struct{}),
+	}
+}
+
+func normalizeLoopbackPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	return p
+}
+
+func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.capturedCount++
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	uScheme := strings.ToLower(u.Scheme)
+	if (uScheme != "http" && uScheme != "https") || u.Hostname() == "" {
+		return
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return
+	}
+	vals, hasRedirectURI := q["redirect_uri"]
+	if !hasRedirectURI {
+		p.pastedFallbackEligible = true
+		return
+	}
+	if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+		return
+	}
+	ru, err := url.Parse(vals[0])
+	if err != nil {
+		return
+	}
+	if !strings.EqualFold(ru.Scheme, "http") || ru.User != nil {
+		return
+	}
+	host := strings.ToLower(ru.Hostname())
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return
+	}
+	portStr := ru.Port()
+	if portStr == "" {
+		return
+	}
+	port, err := parseStrictPort(portStr)
+	if err != nil {
+		return
+	}
+	p.allowedTargets[loopbackTarget{
+		host: host,
+		port: port,
+		path: normalizeLoopbackPath(ru.Path),
+	}] = struct{}{}
+}
+
+func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
+	if req == nil {
+		return errors.New("loopback request is required")
+	}
+	authHost, authPort, err := parseLoopbackAuthority(req.HostHeader)
+	if err != nil {
+		return fmt.Errorf("loopback replay rejected: invalid host_header: %w", err)
+	}
+	if authPort != req.Port {
+		return fmt.Errorf("loopback replay rejected: host_header port %d does not match request port %d", authPort, req.Port)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.capturedCount == 0 {
+		return errors.New("loopback replay rejected: no auth URL captured in active attempt")
+	}
+	if len(p.allowedTargets) > 0 {
+		path := req.PathAndQuery
+		if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+			path = path[:idx]
+		}
+		path = normalizeLoopbackPath(path)
+		if _, ok := p.allowedTargets[loopbackTarget{host: authHost, port: req.Port, path: path}]; !ok {
+			return fmt.Errorf("loopback replay rejected: host %q port %d path %q is not bound to captured redirect_uri", authHost, req.Port, path)
+		}
+		return nil
+	}
+	if p.pastedFallbackEligible && !p.pastedFallbackUsed {
+		if req.Method != "GET" && req.Method != "POST" {
+			return fmt.Errorf("loopback replay rejected: pasted fallback method %q not permitted", req.Method)
+		}
+		p.pastedFallbackUsed = true
+		return nil
+	}
+	if p.pastedFallbackUsed {
+		return errors.New("loopback replay rejected: pasted fallback already used")
+	}
+	return errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
+}
+
+func confirmCompletedWithRelay(ctx context.Context, client *Client, requestID string) bool {
+	if client == nil {
+		return false
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, completedConfirmTimeout)
+	defer cancel()
+
+	for {
+		cur, err := client.GetRequest(pollCtx, requestID, 0)
+		if err == nil {
+			if cur.State == pb.RequestState_REQUEST_STATE_COMPLETED || protocol.IsTerminalState(cur.State) {
+				return true
+			}
+		} else if errors.Is(err, protocol.ErrExpired) {
+			return true
+		} else {
+			var cliErr *CLIError
+			if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
+				return false
+			}
+		}
+		select {
+		case <-pollCtx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func serveHostConnection(
+	ctx context.Context,
+	conn *websocket.Conn,
+	client *Client,
+	hostKey []byte,
+	requestID string,
+	hostNonce []byte,
+	command []string,
+	highestAttempt *uint32,
+) (terminal bool, err error) {
+	if len(hostNonce) != protocol.SessionNonceSize {
+		return false, fmt.Errorf("host_nonce must be %d bytes, got %d", protocol.SessionNonceSize, len(hostNonce))
+	}
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+
+	// Single reader goroutine owns conn.Read so per-attempt cancellation never
+	// tears down a healthy WebSocket connection.
+	inbound := make(chan wsReadItem, 64)
+	go func() {
+		defer close(inbound)
+		for {
+			msgType, data, readErr := conn.Read(connCtx)
+			if readErr != nil {
+				inbound <- wsReadItem{err: readErr}
+				return
+			}
+			if msgType != websocket.MessageBinary {
+				continue
+			}
+			var wf pb.WireFrame
+			if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
+				logHelperEvent(requestID, "invalid_wire_frame", err)
+				continue
+			}
+			if wf.RequestId != requestID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+				continue
+			}
+			inbound <- wsReadItem{wf: &wf}
+		}
+	}()
+
+	for item := range inbound {
+		if item.err != nil {
+			return false, item.err
+		}
+		wf := item.wf
+		if wf.Attempt <= *highestAttempt {
+			// Reject attempt replay so AES-GCM nonces/keys can never be reused.
+			logHelperEvent(requestID, "attempt_replay_rejected", nil)
+			continue
+		}
+		if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hostNonce) {
+			logHelperEvent(requestID, "session_nonce_mismatch", nil)
+			continue
+		}
+
+		sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, wf.AppNonce)
+		if err != nil {
+			logHelperEvent(requestID, "session_cipher_init_failed", err)
+			continue
+		}
+		frame, err := sessCipher.Open(wf)
+		if err != nil {
+			// Cannot decrypt (forged by relay or wrong key) -> never start command!
+			logHelperEvent(requestID, "decrypt_start_frame_failed", err)
+			continue
+		}
+		startCmd := frame.GetStartCommand()
+		if startCmd == nil {
+			continue
+		}
+		if !hmac.Equal(startCmd.HostNonce, hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
+			logHelperEvent(requestID, "start_command_nonce_mismatch", nil)
+			continue
+		}
+		*highestAttempt = wf.Attempt
+
+		completed, readErr := runPTYAttempt(connCtx, conn, client, requestID, inbound, sessCipher, command, startCmd)
+		if completed {
+			return true, nil
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+		// Recoverable failure on live connection: stay connected for next Ready attempt.
+	}
+	return false, nil
+}
+
+func runPTYAttempt(
+	connCtx context.Context,
+	conn *websocket.Conn,
+	client *Client,
+	requestID string,
+	inbound <-chan wsReadItem,
+	sessCipher *e2ee.SessionCipher,
+	command []string,
+	startCmd *pb.StartCommand,
+) (completed bool, connErr error) {
+	attemptCtx, cancelAttempt := context.WithCancel(connCtx)
+	defer cancelAttempt()
+
+	var writeMu sync.Mutex
+	sendFrame := func(frame *pb.SessionFrame, outcome pb.CommandOutcome) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wf, err := sessCipher.Seal(frame, outcome)
+		if err != nil {
+			return err
+		}
+		raw, err := proto.Marshal(wf)
+		if err != nil {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(connCtx, 10*time.Second)
+		defer cancel()
+		return conn.Write(writeCtx, websocket.MessageBinary, raw)
+	}
+
+	shim, err := NewURLShim()
+	if err != nil {
+		logHelperEvent(requestID, "url_shim_failed", err)
+		if sendErr := sendFrame(&pb.SessionFrame{
+			Payload: &pb.SessionFrame_CommandExited{
+				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: err.Error()},
+			},
+		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
+			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
+			return false, sendErr
+		}
+		return false, nil
+	}
+	defer shim.Close()
+
+	cols := uint16(startCmd.Cols)
+	rows := uint16(startCmd.Rows)
+	if cols == 0 {
+		cols = 80
+	}
+	if rows == 0 {
+		rows = 24
+	}
+
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Env = shim.Env(os.Environ())
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	if err != nil {
+		logHelperEvent(requestID, "pty_start_failed", err)
+		if sendErr := sendFrame(&pb.SessionFrame{
+			Payload: &pb.SessionFrame_CommandExited{
+				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: fmt.Sprintf("start command: %v", err)},
+			},
+		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
+			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
+			return false, sendErr
+		}
+		return false, nil
+	}
+	defer ptmx.Close()
+
+	var killTimerMu sync.Mutex
+	var killTimer *time.Timer
+	var childExited bool
+	killChildGroup := func() {
+		if cmd.Process == nil {
+			return
+		}
+		killTimerMu.Lock()
+		defer killTimerMu.Unlock()
+		if childExited {
+			return
+		}
+		pgid := -cmd.Process.Pid
+		_ = syscall.Kill(pgid, syscall.SIGTERM)
+		if killTimer == nil {
+			killTimer = time.AfterFunc(1500*time.Millisecond, func() {
+				killTimerMu.Lock()
+				exited := childExited
+				killTimerMu.Unlock()
+				if !exited {
+					_ = syscall.Kill(pgid, syscall.SIGKILL)
+				}
+			})
+		}
+	}
+
+	scanner := NewURLScanner()
+	lbPolicy := newAttemptLoopbackPolicy()
+
+	var ioWG sync.WaitGroup
+	// 1. Stream PTY output and extract terminal URLs.
+	ioWG.Add(1)
+	go func() {
+		defer ioWG.Done()
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := ptmx.Read(buf)
+			if n > 0 {
+				chunk := append([]byte(nil), buf[:n]...)
+				_ = sendFrame(&pb.SessionFrame{
+					Payload: &pb.SessionFrame_TerminalOutput{
+						TerminalOutput: &pb.TerminalOutput{Data: chunk},
+					},
+				}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+
+				for _, u := range scanner.Feed(chunk) {
+					lbPolicy.RecordCapturedURL(u)
+					_ = sendFrame(&pb.SessionFrame{
+						Payload: &pb.SessionFrame_CapturedUrl{
+							CapturedUrl: &pb.CapturedURL{Url: u, Source: "terminal"},
+						},
+					}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		for _, u := range scanner.Flush() {
+			lbPolicy.RecordCapturedURL(u)
+			_ = sendFrame(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_CapturedUrl{
+					CapturedUrl: &pb.CapturedURL{Url: u, Source: "terminal"},
+				},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+		}
+	}()
+
+	// 2. Forward URLs captured by BROWSER / open / xdg-open shim.
+	ioWG.Add(1)
+	go func() {
+		defer ioWG.Done()
+		for u := range shim.URLs() {
+			if scanner.MarkSeen(u) {
+				lbPolicy.RecordCapturedURL(u)
+				_ = sendFrame(&pb.SessionFrame{
+					Payload: &pb.SessionFrame_CapturedUrl{
+						CapturedUrl: &pb.CapturedURL{Url: u, Source: "shim"},
+					},
+				}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			}
+		}
+	}()
+
+	// 3. Dispatch inbound app frames while command runs.
+	var readErrMu sync.Mutex
+	var wsReadErr error
+	var inboundWG sync.WaitGroup
+	inboundWG.Add(1)
+	go func() {
+		defer inboundWG.Done()
+		var loopbackWG sync.WaitGroup
+		defer loopbackWG.Wait()
+		for {
+			select {
+			case <-attemptCtx.Done():
+				return
+			case item, ok := <-inbound:
+				if !ok {
+					readErrMu.Lock()
+					wsReadErr = errors.New("host session closed")
+					readErrMu.Unlock()
+					killChildGroup()
+					return
+				}
+				if item.err != nil {
+					readErrMu.Lock()
+					wsReadErr = item.err
+					readErrMu.Unlock()
+					killChildGroup()
+					return
+				}
+				frame, err := sessCipher.Open(item.wf)
+				if err != nil {
+					continue
+				}
+				switch p := frame.Payload.(type) {
+				case *pb.SessionFrame_StdinInput:
+					if len(p.StdinInput.Data) > 0 {
+						_, _ = ptmx.Write(p.StdinInput.Data)
+					}
+				case *pb.SessionFrame_TerminalResize:
+					_ = pty.Setsize(ptmx, &pty.Winsize{
+						Cols: uint16(p.TerminalResize.Cols),
+						Rows: uint16(p.TerminalResize.Rows),
+					})
+				case *pb.SessionFrame_LoopbackHttpRequest:
+					reqCopy := proto.Clone(p.LoopbackHttpRequest).(*pb.LoopbackHTTPRequest)
+					loopbackWG.Add(1)
+					go func() {
+						defer loopbackWG.Done()
+						var lbResp *pb.LoopbackHTTPResponse
+						if err := lbPolicy.Allows(reqCopy); err != nil {
+							lbResp = &pb.LoopbackHTTPResponse{
+								CorrelationId: reqCopy.CorrelationId,
+								ErrorMessage:  err.Error(),
+							}
+						} else {
+							lbResp = ReplayLoopbackHTTP(attemptCtx, reqCopy)
+						}
+						if err := sendFrame(&pb.SessionFrame{
+							Payload: &pb.SessionFrame_LoopbackHttpResponse{
+								LoopbackHttpResponse: lbResp,
+							},
+						}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED); err != nil {
+							logHelperEvent(requestID, "send_loopback_response_failed", err)
+						}
+					}()
+				case *pb.SessionFrame_AbortAttempt:
+					killChildGroup()
+				}
+			}
+		}
+	}()
+
+	// Wait for command exit and drain PTY/shim output.
+	waitErr := cmd.Wait()
+	killTimerMu.Lock()
+	childExited = true
+	if killTimer != nil {
+		killTimer.Stop()
+	}
+	killTimerMu.Unlock()
+	shim.Close()
+	if shim.Dropped() > 0 {
+		logHelperEvent(requestID, "shim_urls_dropped", nil)
+	}
+	ptyDone := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ptyDone)
+	}()
+	select {
+	case <-ptyDone:
+	case <-time.After(2 * time.Second):
+		_ = ptmx.Close()
+		<-ptyDone
+	}
+
+	// Stop inbound dispatch cleanly (WebSocket remains open).
+	cancelAttempt()
+	inboundWG.Wait()
+
+	readErrMu.Lock()
+	rErr := wsReadErr
+	readErrMu.Unlock()
+
+	exitCode := 0
+	errMsg := ""
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+			errMsg = fmt.Sprintf("command exited with code %d", exitCode)
+		} else {
+			exitCode = -1
+			errMsg = waitErr.Error()
+		}
+	}
+
+	outcome := pb.CommandOutcome_COMMAND_OUTCOME_FAILED
+	if exitCode == 0 && rErr == nil {
+		outcome = pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED
+	}
+	if rErr != nil {
+		return false, rErr
+	}
+	sendErr := sendFrame(&pb.SessionFrame{
+		Payload: &pb.SessionFrame_CommandExited{
+			CommandExited: &pb.CommandExited{
+				ExitCode:     int32(exitCode),
+				ErrorMessage: errMsg,
+			},
+		},
+	}, outcome)
+	if sendErr != nil {
+		logHelperEvent(requestID, "send_command_exited_failed", sendErr)
+		return false, sendErr
+	}
+	if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+		if confirmCompletedWithRelay(connCtx, client, requestID) {
+			return true, nil
+		}
+		logHelperEvent(requestID, "completion_not_confirmed", nil)
+		return false, nil
+	}
+	return false, nil
+}

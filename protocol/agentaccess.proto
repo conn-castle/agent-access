@@ -1,0 +1,359 @@
+syntax = "proto3";
+
+package agentaccess.v1;
+
+option go_package = "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1;agentaccessv1";
+
+// Request lifecycle state stored on the relay.
+enum RequestState {
+  REQUEST_STATE_UNSPECIFIED = 0;
+  REQUEST_STATE_PENDING = 1;
+  REQUEST_STATE_SNOOZED = 2;
+  REQUEST_STATE_IN_PROGRESS = 3;
+  REQUEST_STATE_COMPLETED = 4;
+  REQUEST_STATE_DENIED = 5;
+  REQUEST_STATE_CANCELLED = 6;
+  REQUEST_STATE_EXPIRED = 7;
+}
+
+// Direction of a live encrypted session frame.
+enum FrameDirection {
+  FRAME_DIRECTION_UNSPECIFIED = 0;
+  FRAME_DIRECTION_HOST_TO_APP = 1;
+  FRAME_DIRECTION_APP_TO_HOST = 2;
+}
+
+// Plaintext outcome reported by the host alongside an encrypted CommandExited
+// frame so the relay can update request state without decrypting details or
+// forging StartCommand.
+enum CommandOutcome {
+  COMMAND_OUTCOME_UNSPECIFIED = 0;
+  COMMAND_OUTCOME_COMPLETED = 1;
+  COMMAND_OUTCOME_FAILED = 2;
+}
+
+// Machine-readable error codes returned by the relay.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_SERVICE_UNREACHABLE = 1;
+  ERROR_CODE_SUBSCRIPTION_INACTIVE = 2;
+  ERROR_CODE_NOT_PAIRED = 3;
+  ERROR_CODE_ALREADY_IN_PROGRESS = 4;
+  ERROR_CODE_NOT_FOUND = 5;
+  ERROR_CODE_INVALID_REQUEST = 6;
+  ERROR_CODE_UNAUTHORIZED = 7;
+  ERROR_CODE_CONFLICT = 8;
+  ERROR_CODE_EXPIRED = 9;
+}
+
+// Apple client platform for registered user devices.
+enum DevicePlatform {
+  DEVICE_PLATFORM_UNSPECIFIED = 0;
+  DEVICE_PLATFORM_MACOS = 1;
+  DEVICE_PLATFORM_IOS = 2;
+  DEVICE_PLATFORM_IPADOS = 3;
+}
+
+// Presence state explicitly reported by a paired Mac app.
+enum MacPresenceStatus {
+  MAC_PRESENCE_STATUS_UNSPECIFIED = 0;
+  MAC_PRESENCE_STATUS_ONLINE_UNLOCKED = 1;
+  MAC_PRESENCE_STATUS_LOCKED = 2;
+  MAC_PRESENCE_STATUS_SLEEPING = 3;
+  MAC_PRESENCE_STATUS_OFFLINE = 4;
+}
+
+// Standard error response body returned by the relay.
+message ErrorResponse {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+// Opaque AES-256-GCM envelope stored or relayed without inspection.
+message EncryptedEnvelope {
+  uint32 version = 1;   // Required: 1.
+  uint64 seq = 2;       // 0 for RequestPayload; strictly increasing >= 1 for session frames.
+  bytes ciphertext = 3; // AES-256-GCM ciphertext + 16-byte authentication tag.
+}
+
+// -----------------------------------------------------------------------------
+// End-to-End Encrypted Payloads (unreadable by relay)
+// -----------------------------------------------------------------------------
+
+message GitRepo {
+  string name = 1;
+}
+
+message Directory {
+  string path = 1;
+}
+
+message Project {
+  oneof kind {
+    GitRepo git_repo = 1;
+    Directory directory = 2;
+  }
+}
+
+message AgentCaller {
+  string harness = 1;
+  string model = 2;
+  optional string reasoning = 3;
+}
+
+message UnidentifiedCaller {}
+
+message Requester {
+  oneof kind {
+    AgentCaller agent = 1;
+    UnidentifiedCaller unidentified = 2;
+  }
+}
+
+// Encrypted request metadata and command submitted by the CLI host.
+message RequestPayload {
+  repeated string command = 1;     // Required, len >= 1, command[0] non-empty.
+  string reason = 2;               // Required, 1..500 characters.
+  Project project = 3;             // Required.
+  optional string account = 4;     // Optional, 1..120 characters when present.
+  Requester requester = 5;         // Required.
+  optional uint32 ttl_seconds = 6; // Optional, >= 1 when present.
+  string host_name = 7;            // Required, non-empty display name of requesting host.
+}
+
+// HPKE-sealed credentials delivered from the Apple app to a newly paired host.
+message PairingSecretPayload {
+  string host_id = 1;
+  bytes host_key = 2;    // Exact 32-byte HKDF(AccountKey, host_id).
+  string host_token = 3; // Opaque bearer token for host -> relay auth.
+  string user_id = 4;
+}
+
+// -----------------------------------------------------------------------------
+// Live Session Frames (E2EE inside EncryptedEnvelope)
+// -----------------------------------------------------------------------------
+
+message StartCommand {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  bytes host_nonce = 3;
+  bytes app_nonce = 4;
+}
+
+message TerminalResize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message TerminalOutput {
+  bytes data = 1;
+}
+
+message StdinInput {
+  bytes data = 1;
+}
+
+message CapturedURL {
+  string url = 1;
+  string source = 2; // "shim" or "terminal"
+}
+
+message HTTPHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message LoopbackHTTPRequest {
+  string correlation_id = 1;
+  uint32 port = 2;
+  string method = 3;
+  string path_and_query = 4;
+  string host_header = 5;
+  repeated HTTPHeader headers = 6;
+  bytes body = 7;
+}
+
+message LoopbackHTTPResponse {
+  string correlation_id = 1;
+  uint32 status_code = 2;
+  repeated HTTPHeader headers = 3;
+  bytes body = 4;
+  string error_message = 5;
+}
+
+message CommandExited {
+  int32 exit_code = 1;
+  string error_message = 2;
+}
+
+message AbortAttempt {
+  string reason = 1;
+}
+
+// Decrypted session payload inside WireFrame.envelope.
+message SessionFrame {
+  oneof payload {
+    // App -> Host
+    StartCommand start_command = 1;
+    TerminalResize terminal_resize = 2;
+    StdinInput stdin_input = 3;
+    LoopbackHTTPRequest loopback_http_request = 4;
+    AbortAttempt abort_attempt = 5;
+
+    // Host -> App
+    TerminalOutput terminal_output = 10;
+    CapturedURL captured_url = 11;
+    LoopbackHTTPResponse loopback_http_response = 12;
+    CommandExited command_exited = 13;
+  }
+}
+
+// Plaintext WebSocket routing wrapper relayed blindly between host and app.
+message WireFrame {
+  string request_id = 1;
+  uint32 attempt = 2;
+  FrameDirection direction = 3;
+  EncryptedEnvelope envelope = 4;
+  // Set only by host on CommandExited so relay updates request state without
+  // reading encrypted details.
+  CommandOutcome terminal_outcome = 5;
+  bytes host_nonce = 6;
+  bytes app_nonce = 7;
+}
+
+// -----------------------------------------------------------------------------
+// Relay Storage & HTTP API Messages (plaintext routing/timing metadata only)
+// -----------------------------------------------------------------------------
+
+message AuthRequestRecord {
+  string id = 1;
+  string user_id = 2;
+  string host_id = 3;
+  RequestState state = 4;
+  int64 created_at = 5;
+  int64 trigger_at = 6;
+  int64 escalate_at = 7;
+  int64 expires_at = 8;
+  optional string active_device_id = 9;
+  uint32 attempt = 10;
+  EncryptedEnvelope payload = 11;
+  optional int64 snooze_until = 12;
+}
+
+message CreateRequestRequest {
+  string id = 1;                  // Client-generated request UUID bound into payload AAD.
+  EncryptedEnvelope payload = 2;  // Encrypted RequestPayload.
+}
+
+message ListRequestsResponse {
+  repeated AuthRequestRecord requests = 1;
+}
+
+message ReadyRequest {
+  string device_id = 1;
+}
+
+message ReadyResponse {
+  AuthRequestRecord request = 1;
+}
+
+message SnoozeRequest {
+  uint32 duration_seconds = 1;
+}
+
+// Account Key race-guard registration.
+message RegisterAccountKeyRequest {
+  string key_id = 1;
+}
+
+message RegisterAccountKeyResponse {
+  string key_id = 1;
+  bool created = 2;
+}
+
+// Paired host / Apple device records.
+message DeviceRecord {
+  string id = 1;
+  string name = 2;
+  DevicePlatform platform = 3;
+  int64 created_at = 4;
+}
+
+message HostRecord {
+  string id = 1;
+  string name = 2;
+  int64 created_at = 3;
+}
+
+message RegisterDeviceRequest {
+  string name = 1;
+  DevicePlatform platform = 2;
+  optional string apns_token = 3;
+}
+
+message RegisterDeviceResponse {
+  DeviceRecord device = 1;
+  string device_token = 2;
+}
+
+message ListDevicesResponse {
+  repeated DeviceRecord devices = 1;
+  repeated HostRecord hosts = 2;
+}
+
+message UpdatePresenceRequest {
+  MacPresenceStatus status = 1;
+  repeated string shown_request_ids = 2;
+}
+
+// Host Pairing HTTP messages.
+message PairingInitRequest {
+  string lookup_id = 1;
+  bytes host_ephemeral_pub = 2; // 32-byte X25519 public key.
+  bytes pub_mac = 3;            // 32-byte HMAC-SHA256 authenticating lookup_id, pub, host_name.
+  string host_name = 4;
+}
+
+message PairingInitResponse {
+  string lookup_id = 1;
+  string poll_token = 2;
+  int64 expires_at = 3;
+}
+
+message PairingSessionView {
+  string lookup_id = 1;
+  bytes host_ephemeral_pub = 2;
+  bytes pub_mac = 3;
+  string host_name = 4;
+  int64 expires_at = 5;
+}
+
+message PairingApproveRequest {
+  string host_id = 1;
+  bytes hpke_enc = 2;         // 32-byte HPKE encapsulated key.
+  bytes hpke_ciphertext = 3;  // HPKE-sealed PairingSecretPayload.
+  string host_name = 4;
+  bytes host_token_hash = 5;  // 32-byte SHA-256(host_token); relay never sees raw token.
+}
+
+message PairingApproveResponse {
+  HostRecord host = 1;
+}
+
+message PairingPollResponse {
+  bool approved = 1;
+  string host_id = 2;
+  bytes hpke_enc = 3;
+  bytes hpke_ciphertext = 4;
+}
+
+// Local development session helper (enabled ONLY under --dev-auth).
+message DevSessionRequest {
+  string user_id = 1;
+  bool active_subscription = 2;
+}
+
+message DevSessionResponse {
+  string user_id = 1;
+  string session_token = 2;
+}

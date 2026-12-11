@@ -2,46 +2,71 @@
 # Keep all toolchain caches in their shared per-user locations (never inside
 # this checkout).
 
-.PHONY: help check fmt lint test proto build-cli build-relay run-relay clean
+GOBIN := $(shell go env GOPATH)/bin
+PROTO_PATH := $(GOBIN):$(PATH)
+PROTO_FILES := protocol/agentaccess.proto
+
+.PHONY: help check fmt lint proto proto-check test build-cli build-relay run-relay clean
 
 help:
 	@echo "Targets:"
-	@echo "  make check        Run formatting, linting, and tests"
+	@echo "  make check        Run formatting, linting, proto drift check, and tests"
 	@echo "  make fmt          Format Go source files"
-	@echo "  make lint         Run linters"
-	@echo "  make test         Run unit and integration tests (uncached)"
+	@echo "  make lint         Run formatting check, go vet, and proto drift check"
 	@echo "  make proto        Regenerate Go and Swift types from protocol/"
+	@echo "  make proto-check  Verify generated Go and Swift protobuf files are up to date"
+	@echo "  make test         Run unit and integration tests (uncached)"
 	@echo "  make build-cli    Build local agent-access CLI binary"
 	@echo "  make build-relay  Build local relay server binary"
-	@echo "  make run-relay    Run local relay server for development"
+	@echo "  make run-relay    Run local relay server for development (--dev-auth)"
 	@echo "  make clean        Remove local build artifacts"
 
 check: lint test
 
 fmt:
-	@if [ -f go.mod ]; then gofmt -w .; else echo "No Go module yet (Phase 1)"; fi
+	gofmt -w .
 
-lint:
-	@if [ -f go.mod ]; then \
-		unformatted=$$(gofmt -l .); \
-		if [ -n "$$unformatted" ]; then echo "Unformatted files:"; echo "$$unformatted"; exit 1; fi; \
-		go vet ./...; \
-	else echo "No Go module yet (Phase 1)"; fi
-
-test:
-	@if [ -f go.mod ]; then go test -count=1 ./...; else echo "No Go module yet (Phase 1)"; fi
+lint: proto-check
+	@unformatted=$$(gofmt -l .); \
+	if [ -n "$$unformatted" ]; then echo "Unformatted files:"; echo "$$unformatted"; exit 1; fi
+	go vet ./...
 
 proto:
-	@echo "Protobuf generation wired in Phase 1 (protocol/)"
+	mkdir -p protocol/gen/go protocol/gen/swift
+	PATH="$(PROTO_PATH)" protoc \
+		-I protocol \
+		--go_out=protocol/gen/go \
+		--go_opt=module=github.com/conn-castle/agent-access/protocol/gen/go \
+		--swift_out=protocol/gen/swift \
+		--swift_opt=Visibility=Public \
+		$(PROTO_FILES)
+
+proto-check:
+	@tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/go" "$$tmpdir/swift"; \
+	PATH="$(PROTO_PATH)" protoc \
+		-I protocol \
+		--go_out="$$tmpdir/go" \
+		--go_opt=module=github.com/conn-castle/agent-access/protocol/gen/go \
+		--swift_out="$$tmpdir/swift" \
+		--swift_opt=Visibility=Public \
+		$(PROTO_FILES); \
+	diff -ru protocol/gen/go "$$tmpdir/go" && diff -ru protocol/gen/swift "$$tmpdir/swift"
+
+test:
+	go test -count=1 -race ./...
 
 build-cli:
-	@echo "CLI build wired in Phase 1 (cli/)"
+	mkdir -p bin
+	go build -o bin/agent-access ./cli/cmd/agent-access
 
 build-relay:
-	@echo "Relay build wired in Phase 1 (relay/)"
+	mkdir -p bin
+	go build -o bin/agent-access-relay ./relay/cmd/agent-access-relay
 
 run-relay:
-	@echo "Local relay runner wired in Phase 1 (relay/)"
+	go run ./relay/cmd/agent-access-relay --dev-auth
 
 clean:
 	rm -rf bin/ dist/

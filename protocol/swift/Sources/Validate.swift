@@ -1,0 +1,788 @@
+import Foundation
+import SwiftProtobuf
+
+public enum ProtocolConstants {
+    public static let envelopeVersionV1: UInt32 = 1
+    public static let aesGCMTagSize = 16
+    public static let keySize = 32
+    public static let sessionNonceSize = 32
+    public static let maxReasonRunes = 500
+    public static let maxAccountRunes = 120
+    public static let contentTypeProtobuf = "application/x-protobuf"
+    public static let hostNonceHeader = "X-Host-Nonce"
+}
+
+public struct ProtocolValidationError: Error, LocalizedError, CustomStringConvertible, Sendable {
+    public let description: String
+
+    public var errorDescription: String? { description }
+
+    public init(_ description: String) {
+        self.description = description
+    }
+}
+
+public enum StrictProtobuf {
+    /// Decodes a Protobuf wire payload, rejects duplicate or conflicting real
+    /// `oneof` arms in wire bytes, rejects any unknown fields recursively, and
+    /// runs an optional validator.
+    public static func decode<M: SwiftProtobuf.Message>(
+        _ type: M.Type = M.self,
+        from data: Data,
+        validate: ((M) throws -> Void)? = nil
+    ) throws -> M {
+        try validateWireOneofs(data: data, messageName: M.protoMessageName)
+        let msg = try M(serializedBytes: data)
+        try checkNoUnknownFields(msg)
+        if let validate {
+            try validate(msg)
+        }
+        return msg
+    }
+
+    public static func checkNoUnknownFields<M: SwiftProtobuf.Message>(_ msg: M) throws {
+        var visitor = UnknownFieldsCheckingVisitor()
+        try msg.traverse(visitor: &visitor)
+    }
+}
+
+private struct UnknownFieldsCheckingVisitor: SwiftProtobuf.Visitor {
+    mutating func visitSingularDoubleField(value: Double, fieldNumber: Int) throws {}
+    mutating func visitSingularInt64Field(value: Int64, fieldNumber: Int) throws {}
+    mutating func visitSingularUInt64Field(value: UInt64, fieldNumber: Int) throws {}
+    mutating func visitSingularBoolField(value: Bool, fieldNumber: Int) throws {}
+    mutating func visitSingularStringField(value: String, fieldNumber: Int) throws {}
+    mutating func visitSingularBytesField(value: Data, fieldNumber: Int) throws {}
+    mutating func visitSingularEnumField<E: SwiftProtobuf.Enum>(value: E, fieldNumber: Int) throws {}
+
+    mutating func visitSingularMessageField<M: SwiftProtobuf.Message>(value: M, fieldNumber: Int) throws {
+        try value.traverse(visitor: &self)
+    }
+
+    mutating func visitMapField<KeyType, ValueType: SwiftProtobuf.MapValueType>(
+        fieldType: SwiftProtobuf._ProtobufMap<KeyType, ValueType>.Type,
+        value: SwiftProtobuf._ProtobufMap<KeyType, ValueType>.BaseType,
+        fieldNumber: Int
+    ) throws {}
+
+    mutating func visitMapField<KeyType, ValueType>(
+        fieldType: SwiftProtobuf._ProtobufEnumMap<KeyType, ValueType>.Type,
+        value: SwiftProtobuf._ProtobufEnumMap<KeyType, ValueType>.BaseType,
+        fieldNumber: Int
+    ) throws where ValueType.RawValue == Int {}
+
+    mutating func visitMapField<KeyType, ValueType>(
+        fieldType: SwiftProtobuf._ProtobufMessageMap<KeyType, ValueType>.Type,
+        value: SwiftProtobuf._ProtobufMessageMap<KeyType, ValueType>.BaseType,
+        fieldNumber: Int
+    ) throws {
+        for element in value.values {
+            try element.traverse(visitor: &self)
+        }
+    }
+
+    mutating func visitExtensionFields(fields: SwiftProtobuf.ExtensionFieldValueSet, start: Int, end: Int) throws {
+        throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
+    }
+
+    mutating func visitExtensionFieldsAsMessageSet(
+        fields: SwiftProtobuf.ExtensionFieldValueSet,
+        start: Int,
+        end: Int
+    ) throws {
+        throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
+    }
+
+    mutating func visitUnknown(bytes: Data) throws {
+        if !bytes.isEmpty {
+            throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
+        }
+    }
+}
+
+private struct WireOneofSchema {
+    struct ChildSpec {
+        let messageName: String
+        let isRepeated: Bool
+    }
+
+    // Maps field number -> real oneof index (excluding synthetic proto3 optional oneofs).
+    let oneofByField: [Int: Int]
+    let childrenByField: [Int: ChildSpec]
+
+    static let byMessageName: [String: WireOneofSchema] = [
+        "agentaccess.v1.Project": WireOneofSchema(
+            oneofByField: [1: 0, 2: 0],
+            childrenByField: [:]
+        ),
+        "agentaccess.v1.Requester": WireOneofSchema(
+            oneofByField: [1: 0, 2: 0],
+            childrenByField: [:]
+        ),
+        "agentaccess.v1.RequestPayload": WireOneofSchema(
+            oneofByField: [:],
+            childrenByField: [
+                3: ChildSpec(messageName: "agentaccess.v1.Project", isRepeated: false),
+                5: ChildSpec(messageName: "agentaccess.v1.Requester", isRepeated: false),
+            ]
+        ),
+        "agentaccess.v1.SessionFrame": WireOneofSchema(
+            oneofByField: [
+                1: 0, 2: 0, 3: 0, 4: 0, 5: 0,
+                10: 0, 11: 0, 12: 0, 13: 0,
+            ],
+            childrenByField: [:]
+        ),
+    ]
+}
+
+private final class WireOneofState {
+    var seenOneofs: Set<Int> = []
+    var children: [Int: WireOneofState] = [:]
+}
+
+private func validateWireOneofs(data: Data, messageName: String) throws {
+    let bytes = [UInt8](data)
+    let state = WireOneofState()
+    try validateWireOneofs(bytes: bytes[...], messageName: messageName, state: state, stopGroupField: nil)
+}
+
+@discardableResult
+private func validateWireOneofs(
+    bytes: ArraySlice<UInt8>,
+    messageName: String,
+    state: WireOneofState,
+    stopGroupField: Int?
+) throws -> ArraySlice<UInt8>.Index {
+    let schema = WireOneofSchema.byMessageName[messageName]
+    var idx = bytes.startIndex
+    let end = bytes.endIndex
+
+    while idx < end {
+        let tag = try readVarint(bytes: bytes, idx: &idx)
+        let fieldNumber64 = tag >> 3
+        let wireType = Int(tag & 0x07)
+        if fieldNumber64 == 0 || fieldNumber64 > UInt64(Int.max) {
+            throw ProtocolValidationError("decode protobuf: invalid field tag")
+        }
+        let fieldNumber = Int(fieldNumber64)
+
+        if wireType == 4 {
+            guard let expectedGroup = stopGroupField, expectedGroup == fieldNumber else {
+                throw ProtocolValidationError("decode protobuf: unexpected end-group tag")
+            }
+            return idx
+        }
+
+        if let oneofIndex = schema?.oneofByField[fieldNumber] {
+            if state.seenOneofs.contains(oneofIndex) {
+                throw ProtocolValidationError("duplicate or conflicting oneof in \(messageName)")
+            }
+            state.seenOneofs.insert(oneofIndex)
+        }
+
+        switch wireType {
+        case 0:
+            _ = try readVarint(bytes: bytes, idx: &idx)
+        case 1:
+            guard end - idx >= 8 else {
+                throw ProtocolValidationError("decode protobuf: truncated 64-bit field")
+            }
+            idx += 8
+        case 2:
+            let len64 = try readVarint(bytes: bytes, idx: &idx)
+            guard len64 <= UInt64(end - idx) else {
+                throw ProtocolValidationError("decode protobuf: truncated length-delimited field")
+            }
+            let len = Int(len64)
+            let subSlice = bytes[idx..<(idx + len)]
+            idx += len
+            if let child = schema?.childrenByField[fieldNumber] {
+                let childState: WireOneofState
+                if child.isRepeated {
+                    childState = WireOneofState()
+                } else if let existing = state.children[fieldNumber] {
+                    childState = existing
+                } else {
+                    let created = WireOneofState()
+                    state.children[fieldNumber] = created
+                    childState = created
+                }
+                try validateWireOneofs(bytes: subSlice, messageName: child.messageName, state: childState, stopGroupField: nil)
+            }
+        case 3:
+            idx = try validateWireOneofs(
+                bytes: bytes[idx..<end],
+                messageName: "",
+                state: WireOneofState(),
+                stopGroupField: fieldNumber
+            )
+        case 5:
+            guard end - idx >= 4 else {
+                throw ProtocolValidationError("decode protobuf: truncated 32-bit field")
+            }
+            idx += 4
+        default:
+            throw ProtocolValidationError("decode protobuf: invalid wire type \(wireType)")
+        }
+    }
+
+    if stopGroupField != nil {
+        throw ProtocolValidationError("decode protobuf: unterminated group")
+    }
+    return idx
+}
+
+private func readVarint(bytes: ArraySlice<UInt8>, idx: inout ArraySlice<UInt8>.Index) throws -> UInt64 {
+    var result: UInt64 = 0
+    var shift: UInt64 = 0
+    for _ in 0..<10 {
+        guard idx < bytes.endIndex else {
+            throw ProtocolValidationError("decode protobuf: truncated varint")
+        }
+        let b = bytes[idx]
+        idx += 1
+        if shift == 63 && b > 1 {
+            throw ProtocolValidationError("decode protobuf: varint overflow")
+        }
+        result |= UInt64(b & 0x7F) << shift
+        if (b & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    throw ProtocolValidationError("decode protobuf: varint too long")
+}
+
+private func requireNonEmpty(_ name: String, _ value: String) throws {
+    if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw ProtocolValidationError("\(name) is required")
+    }
+}
+
+private func isLowerHex64(_ s: String) -> Bool {
+    guard s.utf8.count == 64 else { return false }
+    for b in s.utf8 {
+        let isDigit = b >= 0x30 && b <= 0x39
+        let isLowerHex = b >= 0x61 && b <= 0x66
+        if !isDigit && !isLowerHex {
+            return false
+        }
+    }
+    return true
+}
+
+private func validateDevicePlatform(_ platform: Agentaccess_V1_DevicePlatform) throws {
+    switch platform {
+    case .macos, .ios, .ipados:
+        return
+    default:
+        throw ProtocolValidationError("invalid device platform \(platform)")
+    }
+}
+
+// MARK: - Validators (1:1 parity with protocol/validate.go)
+
+public func validateEncryptedEnvelope(
+    _ env: Agentaccess_V1_EncryptedEnvelope,
+    expectZeroSeq: Bool
+) throws {
+    try StrictProtobuf.checkNoUnknownFields(env)
+    guard env.version == ProtocolConstants.envelopeVersionV1 else {
+        throw ProtocolValidationError("unsupported envelope version \(env.version)")
+    }
+    if expectZeroSeq {
+        guard env.seq == 0 else {
+            throw ProtocolValidationError("expected envelope seq 0, got \(env.seq)")
+        }
+    } else {
+        guard env.seq >= 1 else {
+            throw ProtocolValidationError("envelope seq must be >= 1")
+        }
+    }
+    guard env.ciphertext.count >= ProtocolConstants.aesGCMTagSize else {
+        throw ProtocolValidationError("envelope ciphertext is too short")
+    }
+}
+
+public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
+    try StrictProtobuf.checkNoUnknownFields(p)
+    guard !p.command.isEmpty else {
+        throw ProtocolValidationError("command must contain at least one argument")
+    }
+    try requireNonEmpty("command[0]", p.command[0])
+    try requireNonEmpty("reason", p.reason)
+    let reasonRunes = p.reason.unicodeScalars.count
+    guard reasonRunes <= ProtocolConstants.maxReasonRunes else {
+        throw ProtocolValidationError("reason exceeds \(ProtocolConstants.maxReasonRunes) characters (got \(reasonRunes))")
+    }
+    guard p.hasProject else {
+        throw ProtocolValidationError("project is required")
+    }
+    switch p.project.kind {
+    case .gitRepo(let repo):
+        try requireNonEmpty("project.git_repo.name", repo.name)
+    case .directory(let dir):
+        try requireNonEmpty("project.directory.path", dir.path)
+    case nil:
+        throw ProtocolValidationError("project kind is required")
+    }
+    if p.hasAccount {
+        try requireNonEmpty("account", p.account)
+        let accountRunes = p.account.unicodeScalars.count
+        guard accountRunes <= ProtocolConstants.maxAccountRunes else {
+            throw ProtocolValidationError("account exceeds \(ProtocolConstants.maxAccountRunes) characters (got \(accountRunes))")
+        }
+    }
+    guard p.hasRequester else {
+        throw ProtocolValidationError("requester is required")
+    }
+    switch p.requester.kind {
+    case .agent(let agent):
+        try requireNonEmpty("requester.agent.harness", agent.harness)
+        try requireNonEmpty("requester.agent.model", agent.model)
+        if agent.hasReasoning {
+            try requireNonEmpty("requester.agent.reasoning", agent.reasoning)
+        }
+    case .unidentified:
+        break
+    case nil:
+        throw ProtocolValidationError("requester kind is required")
+    }
+    if p.hasTtlSeconds && p.ttlSeconds == 0 {
+        throw ProtocolValidationError("ttl_seconds must be >= 1 when present")
+    }
+    try requireNonEmpty("host_name", p.hostName)
+}
+
+public func validatePairingSecretPayload(_ p: Agentaccess_V1_PairingSecretPayload) throws {
+    try StrictProtobuf.checkNoUnknownFields(p)
+    try requireNonEmpty("host_id", p.hostID)
+    guard p.hostKey.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("host_key must be \(ProtocolConstants.keySize) bytes, got \(p.hostKey.count)")
+    }
+    try requireNonEmpty("host_token", p.hostToken)
+    try requireNonEmpty("user_id", p.userID)
+}
+
+public func validatePairingInitRequest(_ r: Agentaccess_V1_PairingInitRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("lookup_id", r.lookupID)
+    guard r.hostEphemeralPub.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("host_ephemeral_pub must be \(ProtocolConstants.keySize) bytes")
+    }
+    guard r.pubMac.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("pub_mac must be \(ProtocolConstants.keySize) bytes")
+    }
+    try requireNonEmpty("host_name", r.hostName)
+}
+
+public func validatePairingApproveRequest(_ r: Agentaccess_V1_PairingApproveRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("host_id", r.hostID)
+    guard r.hpkeEnc.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("hpke_enc must be \(ProtocolConstants.keySize) bytes")
+    }
+    guard r.hpkeCiphertext.count >= ProtocolConstants.aesGCMTagSize else {
+        throw ProtocolValidationError("hpke_ciphertext is too short")
+    }
+    try requireNonEmpty("host_name", r.hostName)
+    guard r.hostTokenHash.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("host_token_hash must be \(ProtocolConstants.keySize) bytes")
+    }
+}
+
+public func validateWireFrame(_ f: Agentaccess_V1_WireFrame) throws {
+    try StrictProtobuf.checkNoUnknownFields(f)
+    try requireNonEmpty("request_id", f.requestID)
+    guard f.attempt >= 1 else {
+        throw ProtocolValidationError("attempt must be >= 1")
+    }
+    switch f.direction {
+    case .hostToApp, .appToHost:
+        break
+    default:
+        throw ProtocolValidationError("invalid frame direction \(f.direction)")
+    }
+    guard f.hasEnvelope else {
+        throw ProtocolValidationError("envelope is required")
+    }
+    try validateEncryptedEnvelope(f.envelope, expectZeroSeq: false)
+    switch f.terminalOutcome {
+    case .unspecified:
+        break
+    case .completed, .failed:
+        guard f.direction == .hostToApp else {
+            throw ProtocolValidationError("terminal_outcome is only valid on HOST_TO_APP frames")
+        }
+    default:
+        throw ProtocolValidationError("invalid terminal_outcome \(f.terminalOutcome)")
+    }
+    guard f.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+        throw ProtocolValidationError("host_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(f.hostNonce.count)")
+    }
+    guard f.appNonce.count == ProtocolConstants.sessionNonceSize else {
+        throw ProtocolValidationError("app_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(f.appNonce.count)")
+    }
+}
+
+public func validateSessionFrame(
+    _ f: Agentaccess_V1_SessionFrame,
+    dir: Agentaccess_V1_FrameDirection
+) throws {
+    try StrictProtobuf.checkNoUnknownFields(f)
+    switch dir {
+    case .appToHost:
+        switch f.payload {
+        case .startCommand(let sc):
+            guard sc.cols <= UInt32(UInt16.max) && sc.rows <= UInt32(UInt16.max) else {
+                throw ProtocolValidationError("start_command cols and rows must be <= \(UInt16.max)")
+            }
+            guard sc.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+                throw ProtocolValidationError("start_command.host_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(sc.hostNonce.count)")
+            }
+            guard sc.appNonce.count == ProtocolConstants.sessionNonceSize else {
+                throw ProtocolValidationError("start_command.app_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(sc.appNonce.count)")
+            }
+        case .terminalResize(let tr):
+            guard tr.cols >= 1 && tr.rows >= 1 else {
+                throw ProtocolValidationError("terminal_resize cols and rows must be >= 1")
+            }
+            guard tr.cols <= UInt32(UInt16.max) && tr.rows <= UInt32(UInt16.max) else {
+                throw ProtocolValidationError("terminal_resize cols and rows must be <= \(UInt16.max)")
+            }
+        case .stdinInput:
+            break
+        case .loopbackHTTPRequest(let req):
+            try validateLoopbackHTTPRequest(req)
+        case .abortAttempt:
+            break
+        default:
+            throw ProtocolValidationError("invalid APP_TO_HOST session frame payload")
+        }
+    case .hostToApp:
+        switch f.payload {
+        case .terminalOutput:
+            break
+        case .capturedURL(let cu):
+            try validateCapturedURL(cu)
+        case .loopbackHTTPResponse(let resp):
+            try validateLoopbackHTTPResponse(resp)
+        case .commandExited:
+            break
+        default:
+            throw ProtocolValidationError("invalid HOST_TO_APP session frame payload")
+        }
+    default:
+        throw ProtocolValidationError("invalid frame direction \(dir)")
+    }
+}
+
+public func validateFrameOutcome(
+    _ f: Agentaccess_V1_SessionFrame,
+    outcome: Agentaccess_V1_CommandOutcome
+) throws {
+    if case .commandExited(let ce) = f.payload {
+        let want: Agentaccess_V1_CommandOutcome = (ce.exitCode == 0) ? .completed : .failed
+        guard outcome == want else {
+            throw ProtocolValidationError("terminal_outcome \(outcome) does not match CommandExited exit_code \(ce.exitCode) (want \(want))")
+        }
+        return
+    }
+    guard outcome == .unspecified else {
+        throw ProtocolValidationError("terminal_outcome must be UNSPECIFIED for non-CommandExited frame, got \(outcome)")
+    }
+}
+
+public func validateCapturedURL(_ u: Agentaccess_V1_CapturedURL) throws {
+    try StrictProtobuf.checkNoUnknownFields(u)
+    guard let parsed = URL(string: u.url),
+          let scheme = parsed.scheme?.lowercased(),
+          (scheme == "http" || scheme == "https"),
+          let host = parsed.host,
+          !host.isEmpty else {
+        throw ProtocolValidationError("captured_url.url must be a valid http(s) URL: \(u.url)")
+    }
+    guard u.source == "shim" || u.source == "terminal" else {
+        throw ProtocolValidationError("captured_url.source must be 'shim' or 'terminal', got \(u.source)")
+    }
+}
+
+public func validateLoopbackHTTPRequest(_ r: Agentaccess_V1_LoopbackHTTPRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("correlation_id", r.correlationID)
+    guard r.port >= 1 && r.port <= 65535 else {
+        throw ProtocolValidationError("loopback port must be 1..65535, got \(r.port)")
+    }
+    try requireNonEmpty("method", r.method)
+    guard r.pathAndQuery.hasPrefix("/") else {
+        throw ProtocolValidationError("path_and_query must start with '/', got \(r.pathAndQuery)")
+    }
+    try requireNonEmpty("host_header", r.hostHeader)
+    for h in r.headers {
+        try requireNonEmpty("loopback header name", h.name)
+    }
+}
+
+public func validateLoopbackHTTPResponse(_ r: Agentaccess_V1_LoopbackHTTPResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("correlation_id", r.correlationID)
+    if r.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (r.statusCode < 100 || r.statusCode > 599) {
+        throw ProtocolValidationError("status_code must be 100..599 when error_message is empty, got \(r.statusCode)")
+    }
+    for h in r.headers {
+        try requireNonEmpty("loopback header name", h.name)
+    }
+}
+
+public func validateCreateRequest(_ r: Agentaccess_V1_CreateRequestRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("id", r.id)
+    guard r.hasPayload else {
+        throw ProtocolValidationError("envelope is required")
+    }
+    try validateEncryptedEnvelope(r.payload, expectZeroSeq: true)
+}
+
+public func validateReadyRequest(_ r: Agentaccess_V1_ReadyRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("device_id", r.deviceID)
+}
+
+public func validateSnoozeRequest(_ r: Agentaccess_V1_SnoozeRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    guard r.durationSeconds >= 1 else {
+        throw ProtocolValidationError("duration_seconds must be >= 1")
+    }
+}
+
+public func validateRegisterAccountKeyRequest(_ r: Agentaccess_V1_RegisterAccountKeyRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    guard isLowerHex64(r.keyID) else {
+        throw ProtocolValidationError("key_id must be 64 lowercase hex characters")
+    }
+}
+
+public func validateRegisterDeviceRequest(_ r: Agentaccess_V1_RegisterDeviceRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("name", r.name)
+    try validateDevicePlatform(r.platform)
+    if r.hasApnsToken {
+        try requireNonEmpty("apns_token", r.apnsToken)
+    }
+}
+
+public func validateUpdatePresenceRequest(_ r: Agentaccess_V1_UpdatePresenceRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    switch r.status {
+    case .onlineUnlocked, .locked, .sleeping, .offline:
+        break
+    default:
+        throw ProtocolValidationError("invalid mac presence status \(r.status)")
+    }
+    for id in r.shownRequestIds {
+        try requireNonEmpty("shown_request_ids", id)
+    }
+}
+
+public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("id", r.id)
+    try requireNonEmpty("user_id", r.userID)
+    try requireNonEmpty("host_id", r.hostID)
+    switch r.state {
+    case .pending, .snoozed, .inProgress, .completed, .denied, .cancelled, .expired:
+        break
+    default:
+        throw ProtocolValidationError("invalid request state \(r.state)")
+    }
+    guard r.createdAt > 0 && r.triggerAt > 0 && r.escalateAt > 0 && r.expiresAt > 0 else {
+        throw ProtocolValidationError("created_at, trigger_at, escalate_at, and expires_at must be > 0")
+    }
+    guard r.expiresAt > r.createdAt else {
+        throw ProtocolValidationError("expires_at must be > created_at")
+    }
+    if r.hasActiveDeviceID {
+        try requireNonEmpty("active_device_id", r.activeDeviceID)
+    }
+    if r.state == .inProgress {
+        guard r.hasActiveDeviceID else {
+            throw ProtocolValidationError("active_device_id is required when state is IN_PROGRESS")
+        }
+        guard r.attempt >= 1 else {
+            throw ProtocolValidationError("attempt must be >= 1 when state is IN_PROGRESS")
+        }
+    }
+    if r.state == .snoozed {
+        guard r.hasSnoozeUntil && r.snoozeUntil > 0 else {
+            throw ProtocolValidationError("snooze_until must be > 0 when state is SNOOZED")
+        }
+    }
+    guard r.hasPayload else {
+        throw ProtocolValidationError("envelope is required")
+    }
+    try validateEncryptedEnvelope(r.payload, expectZeroSeq: true)
+}
+
+public func validateErrorResponse(_ r: Agentaccess_V1_ErrorResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    switch r.code {
+    case .serviceUnreachable,
+         .subscriptionInactive,
+         .notPaired,
+         .alreadyInProgress,
+         .notFound,
+         .invalidRequest,
+         .unauthorized,
+         .conflict,
+         .expired:
+        break
+    default:
+        throw ProtocolValidationError("invalid error code \(r.code)")
+    }
+    try requireNonEmpty("message", r.message)
+}
+
+public func validatePairingInitResponse(_ r: Agentaccess_V1_PairingInitResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("lookup_id", r.lookupID)
+    try requireNonEmpty("poll_token", r.pollToken)
+    guard r.expiresAt > 0 else {
+        throw ProtocolValidationError("expires_at must be > 0")
+    }
+}
+
+public func validatePairingSessionView(_ r: Agentaccess_V1_PairingSessionView) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("lookup_id", r.lookupID)
+    guard r.hostEphemeralPub.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("host_ephemeral_pub must be \(ProtocolConstants.keySize) bytes")
+    }
+    guard r.pubMac.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("pub_mac must be \(ProtocolConstants.keySize) bytes")
+    }
+    try requireNonEmpty("host_name", r.hostName)
+    guard r.expiresAt > 0 else {
+        throw ProtocolValidationError("expires_at must be > 0")
+    }
+}
+
+public func validatePairingApproveResponse(_ r: Agentaccess_V1_PairingApproveResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    guard r.hasHost else {
+        throw ProtocolValidationError("host record is required")
+    }
+    try validateHostRecord(r.host)
+}
+
+public func validatePairingPollResponse(_ r: Agentaccess_V1_PairingPollResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    if !r.approved {
+        guard r.hostID.isEmpty && r.hpkeEnc.isEmpty && r.hpkeCiphertext.isEmpty else {
+            throw ProtocolValidationError("unapproved pairing poll response must not contain approval credentials")
+        }
+        return
+    }
+    try requireNonEmpty("host_id", r.hostID)
+    guard r.hpkeEnc.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("hpke_enc must be \(ProtocolConstants.keySize) bytes")
+    }
+    guard r.hpkeCiphertext.count >= ProtocolConstants.aesGCMTagSize else {
+        throw ProtocolValidationError("hpke_ciphertext is too short")
+    }
+}
+
+public func validateListRequestsResponse(_ r: Agentaccess_V1_ListRequestsResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    for (i, req) in r.requests.enumerated() {
+        do {
+            try validateAuthRequestRecord(req)
+        } catch {
+            throw ProtocolValidationError("requests[\(i)]: \(error)")
+        }
+    }
+}
+
+public func validateReadyResponse(_ r: Agentaccess_V1_ReadyResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    guard r.hasRequest else {
+        throw ProtocolValidationError("auth request record is required")
+    }
+    try validateAuthRequestRecord(r.request)
+}
+
+public func validateDeviceRecord(_ d: Agentaccess_V1_DeviceRecord) throws {
+    try StrictProtobuf.checkNoUnknownFields(d)
+    try requireNonEmpty("id", d.id)
+    try requireNonEmpty("name", d.name)
+    try validateDevicePlatform(d.platform)
+    guard d.createdAt > 0 else {
+        throw ProtocolValidationError("created_at must be > 0")
+    }
+}
+
+public func validateHostRecord(_ h: Agentaccess_V1_HostRecord) throws {
+    try StrictProtobuf.checkNoUnknownFields(h)
+    try requireNonEmpty("id", h.id)
+    try requireNonEmpty("name", h.name)
+    guard h.createdAt > 0 else {
+        throw ProtocolValidationError("created_at must be > 0")
+    }
+}
+
+public func validateRegisterDeviceResponse(_ r: Agentaccess_V1_RegisterDeviceResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    guard r.hasDevice else {
+        throw ProtocolValidationError("device record is required")
+    }
+    try validateDeviceRecord(r.device)
+    try requireNonEmpty("device_token", r.deviceToken)
+}
+
+public func validateListDevicesResponse(_ r: Agentaccess_V1_ListDevicesResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    for (i, d) in r.devices.enumerated() {
+        do {
+            try validateDeviceRecord(d)
+        } catch {
+            throw ProtocolValidationError("devices[\(i)]: \(error)")
+        }
+    }
+    for (i, h) in r.hosts.enumerated() {
+        do {
+            try validateHostRecord(h)
+        } catch {
+            throw ProtocolValidationError("hosts[\(i)]: \(error)")
+        }
+    }
+}
+
+public func isTerminalState(_ s: Agentaccess_V1_RequestState) -> Bool {
+    switch s {
+    case .completed, .denied, .cancelled, .expired:
+        return true
+    default:
+        return false
+    }
+}
+
+public func formatRequestState(_ s: Agentaccess_V1_RequestState) -> String {
+    switch s {
+    case .pending:
+        return "pending"
+    case .snoozed:
+        return "snoozed"
+    case .inProgress:
+        return "in-progress"
+    case .completed:
+        return "completed"
+    case .denied:
+        return "denied"
+    case .cancelled:
+        return "cancelled"
+    case .expired:
+        return "expired"
+    default:
+        return "unknown"
+    }
+}
