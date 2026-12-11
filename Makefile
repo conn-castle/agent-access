@@ -6,11 +6,12 @@ GOBIN := $(shell go env GOPATH)/bin
 PROTO_PATH := $(GOBIN):$(PATH)
 PROTO_FILES := protocol/agentaccess.proto
 
-.PHONY: help check fmt lint proto proto-check test build-cli build-relay run-relay clean
+.PHONY: help check check-apple fmt lint proto proto-check test build-cli build-relay run-relay clean
 
 help:
 	@echo "Targets:"
 	@echo "  make check        Run formatting, linting, proto drift check, and tests"
+	@echo "  make check-apple  Run Apple static checks, Swift package tests, and Xcode tests"
 	@echo "  make fmt          Format Go source files"
 	@echo "  make lint         Run formatting check, go vet, and proto drift check"
 	@echo "  make proto        Regenerate Go and Swift types from protocol/"
@@ -22,6 +23,9 @@ help:
 	@echo "  make clean        Remove local build artifacts"
 
 check: lint test
+
+check-apple:
+	./apple/scripts/check_apple.sh
 
 fmt:
 	gofmt -w .

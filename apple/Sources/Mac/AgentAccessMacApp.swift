@@ -1,0 +1,619 @@
+import AgentAccessKit
+import AgentAccessProtocol
+import AppKit
+import AuthenticationServices
+import Observation
+import SwiftUI
+
+@MainActor
+@Observable
+public final class AppleAuthCoordinator {
+    public var lastAuthError: String?
+    public private(set) var isAuthenticating: Bool = false
+
+    private let authService: AppleAuthorizationService
+
+    public init(authService: AppleAuthorizationService = AppleAuthorizationService()) {
+        self.authService = authService
+    }
+
+    public func setAnchorWindow(_ window: NSWindow?) {
+        authService.setAnchorWindow(window)
+    }
+
+    public func signIn(using coordinator: AppCoordinator) async {
+        lastAuthError = nil
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        do {
+            let identityToken = try await authService.requestIdentityToken()
+            try await coordinator.signInWithApple(identityToken: identityToken)
+        } catch where AppleAuthorizationService.isUserCancelled(error) {
+            return
+        } catch {
+            lastAuthError = error.localizedDescription
+        }
+    }
+
+    public func reauthenticateAndDeleteAccount(using coordinator: AppCoordinator) async {
+        lastAuthError = nil
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        do {
+            let authorizationCode = try await authService.requestAuthorizationCode()
+            try await coordinator.deleteAccount(authorizationCode: authorizationCode)
+        } catch where AppleAuthorizationService.isUserCancelled(error) {
+            return
+        } catch {
+            lastAuthError = error.localizedDescription
+        }
+    }
+}
+
+public struct AppleSignInButton: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+    private let onTrigger: () -> Void
+
+    public init(onTrigger: @escaping () -> Void) {
+        self.onTrigger = onTrigger
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onTrigger: onTrigger)
+    }
+
+    public func makeNSView(context: Context) -> ASAuthorizationAppleIDButton {
+        let style: ASAuthorizationAppleIDButton.Style = colorScheme == .dark ? .white : .black
+        let button = ASAuthorizationAppleIDButton(type: .signIn, style: style)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.handleTap)
+        return button
+    }
+
+    public func updateNSView(_ nsView: ASAuthorizationAppleIDButton, context: Context) {
+        context.coordinator.onTrigger = onTrigger
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject {
+        var onTrigger: () -> Void
+
+        init(onTrigger: @escaping () -> Void) {
+            self.onTrigger = onTrigger
+        }
+
+        @objc
+        func handleTap() {
+            onTrigger()
+        }
+    }
+}
+
+public struct MacSignInView: View {
+    @Bindable private var coordinator: AppCoordinator
+    @Bindable private var authCoordinator: AppleAuthCoordinator
+
+    public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator) {
+        self.coordinator = coordinator
+        self.authCoordinator = authCoordinator
+    }
+
+    public var body: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 8)
+
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 46))
+                .foregroundStyle(.tint)
+
+            Text("Agent Access")
+                .font(.title2.bold())
+
+            Text("Sign in with your Apple ID to pair CLI hosts and receive non-activating authentication prompts on your Mac.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+
+            AppleSignInButton {
+                Task {
+                    await authCoordinator.signIn(using: coordinator)
+                }
+            }
+            .frame(width: 240, height: 42)
+            .disabled(coordinator.isBusy || authCoordinator.isAuthenticating)
+
+            if coordinator.isBusy || authCoordinator.isAuthenticating {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if let error = authCoordinator.lastAuthError ?? coordinator.lastError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+public struct MacSettingsContainerView: View {
+    @Bindable private var coordinator: AppCoordinator
+    @Bindable private var launchAtLoginManager: LaunchAtLoginManager
+    @Bindable private var authCoordinator: AppleAuthCoordinator
+
+    @State private var showPaywall = false
+
+    public init(
+        coordinator: AppCoordinator,
+        launchAtLoginManager: LaunchAtLoginManager,
+        authCoordinator: AppleAuthCoordinator
+    ) {
+        self.coordinator = coordinator
+        self.launchAtLoginManager = launchAtLoginManager
+        self.authCoordinator = authCoordinator
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("macOS") {
+                    Toggle(
+                        "Launch at Login",
+                        isOn: Binding(
+                            get: { launchAtLoginManager.isEnabled },
+                            set: { launchAtLoginManager.setEnabled($0) }
+                        )
+                    )
+
+                    if launchAtLoginManager.requiresApproval {
+                        Text("Approve Agent Access in System Settings → General → Login Items.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if let error = launchAtLoginManager.lastError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxHeight: 130)
+
+            if let authError = authCoordinator.lastAuthError {
+                Text(authError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+                    .padding(.top, 4)
+            }
+
+            SettingsView(
+                coordinator: coordinator,
+                onShowPaywall: { showPaywall = true },
+                onRequestDeleteAccountReauth: {
+                    Task {
+                        await authCoordinator.reauthenticateAndDeleteAccount(using: coordinator)
+                    }
+                }
+            )
+        }
+        .onAppear {
+            launchAtLoginManager.refresh()
+        }
+        .sheet(isPresented: $showPaywall) {
+            PaywallView(coordinator: coordinator) {
+                showPaywall = false
+            }
+            .frame(minWidth: 420, minHeight: 520)
+        }
+    }
+}
+
+public struct MacMainContentView: View {
+    @Bindable private var coordinator: AppCoordinator
+    private let launchAtLoginManager: LaunchAtLoginManager
+    private let authCoordinator: AppleAuthCoordinator
+
+    @State private var selection: MacNavigationTab? = .requests
+
+    public init(
+        coordinator: AppCoordinator,
+        launchAtLoginManager: LaunchAtLoginManager,
+        authCoordinator: AppleAuthCoordinator
+    ) {
+        self.coordinator = coordinator
+        self.launchAtLoginManager = launchAtLoginManager
+        self.authCoordinator = authCoordinator
+    }
+
+    public var body: some View {
+        Group {
+            if !coordinator.isSignedIn {
+                MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
+            } else {
+                NavigationSplitView {
+                    List(MacNavigationTab.allCases, selection: $selection) { tab in
+                        HStack {
+                            Label(tab.rawValue, systemImage: tab.systemImage)
+                            Spacer()
+                            if tab == .requests && coordinator.requests.count > 0 {
+                                Text("\(coordinator.requests.count)")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.blue.opacity(0.15), in: Capsule())
+                                    .foregroundStyle(.blue)
+                            }
+                        }
+                        .tag(tab)
+                    }
+                    .navigationSplitViewColumnWidth(min: 170, ideal: 190)
+                } detail: {
+                    detailView(for: selection ?? .requests)
+                }
+            }
+        }
+        .frame(minWidth: 680, minHeight: 500)
+    }
+
+    @ViewBuilder
+    private func detailView(for tab: MacNavigationTab) -> some View {
+        switch tab {
+        case .requests:
+            RequestListView(coordinator: coordinator)
+        case .addHost:
+            AddHostView(coordinator: coordinator)
+        case .devices:
+            DevicesView(coordinator: coordinator)
+        case .paywall:
+            PaywallView(coordinator: coordinator)
+        case .settings:
+            MacSettingsContainerView(
+                coordinator: coordinator,
+                launchAtLoginManager: launchAtLoginManager,
+                authCoordinator: authCoordinator
+            )
+        }
+    }
+}
+
+@MainActor
+public final class MacMainWindowController {
+    private var window: NSWindow?
+    private let coordinator: AppCoordinator
+    private let launchAtLoginManager: LaunchAtLoginManager
+    private let authCoordinator: AppleAuthCoordinator
+
+    public init(
+        coordinator: AppCoordinator,
+        launchAtLoginManager: LaunchAtLoginManager,
+        authCoordinator: AppleAuthCoordinator
+    ) {
+        self.coordinator = coordinator
+        self.launchAtLoginManager = launchAtLoginManager
+        self.authCoordinator = authCoordinator
+    }
+
+    public func showWindow() {
+        if let existing = window {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            authCoordinator.setAnchorWindow(existing)
+            return
+        }
+
+        let contentView = MacMainContentView(
+            coordinator: coordinator,
+            launchAtLoginManager: launchAtLoginManager,
+            authCoordinator: authCoordinator
+        )
+        let hostingController = NSHostingController(rootView: contentView)
+        let createdWindow = NSWindow(contentViewController: hostingController)
+        createdWindow.title = "Agent Access"
+        createdWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        createdWindow.setContentSize(NSSize(width: 760, height: 540))
+        createdWindow.center()
+        createdWindow.isReleasedWhenClosed = false
+        self.window = createdWindow
+
+        createdWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        authCoordinator.setAnchorWindow(createdWindow)
+    }
+}
+
+@MainActor
+public final class MacAppDelegate: NSObject, NSApplicationDelegate {
+    private static let relayURLDefaultsKey = "agentAccessRelayURL"
+    private static let relayURLEnvKey = "AGENT_ACCESS_RELAY_URL"
+
+    public private(set) var coordinator: AppCoordinator?
+    public private(set) var launchAtLoginManager: LaunchAtLoginManager?
+    public private(set) var authCoordinator: AppleAuthCoordinator?
+    public private(set) var presenceMonitor: MacPresenceMonitor?
+    public private(set) var loopbackHandler: MacAppLoopbackHandler?
+    public private(set) var floatingPanelController: FloatingPanelController?
+    public private(set) var menuBarController: MenuBarController?
+    public private(set) var mainWindowController: MacMainWindowController?
+
+    private var observationTask: Task<Void, Never>?
+    private var pollingTask: Task<Void, Never>?
+    private var activeObserverToken: NSObjectProtocol?
+    private var hasCompletedInitialRestore = false
+    private var lastObservedSessionInstanceID: UUID?
+    private var wasSignedIn = false
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        let baseURL = Self.configuredRelayURL()
+        let relayClient: URLSessionRelayClient
+        do {
+            relayClient = try URLSessionRelayClient(baseURL: baseURL)
+        } catch {
+            relayClient = try! URLSessionRelayClient(baseURL: AgentAccessConstants.defaultRelayURL)
+        }
+
+        let loopbackHandler = MacAppLoopbackHandler()
+        let coordinator = AppCoordinator(
+            keychain: SystemKeychainStore(),
+            relayClient: relayClient,
+            subscriptionController: StoreKitSubscriptionManager(relayClient: relayClient),
+            loopbackHandler: loopbackHandler,
+            platform: .macos,
+            deviceName: Host.current().localizedName ?? "Mac"
+        )
+        let launchAtLoginManager = LaunchAtLoginManager()
+        let authCoordinator = AppleAuthCoordinator()
+        let mainWindowController = MacMainWindowController(
+            coordinator: coordinator,
+            launchAtLoginManager: launchAtLoginManager,
+            authCoordinator: authCoordinator
+        )
+        let presenceMonitor = MacPresenceMonitor(coordinator: coordinator)
+        let floatingPanelController = FloatingPanelController(
+            coordinator: coordinator,
+            onDisplayedUnlockedRequests: { [weak presenceMonitor] shownIDs in
+                presenceMonitor?.markRequestsDisplayed(shownIDs)
+            }
+        )
+        let menuBarController = MenuBarController(
+            coordinator: coordinator,
+            launchAtLoginManager: launchAtLoginManager,
+            authCoordinator: authCoordinator,
+            onOpenMainWindow: { [weak mainWindowController] in
+                mainWindowController?.showWindow()
+            },
+            onPopoverVisibilityChanged: { [weak presenceMonitor, weak coordinator] isVisible in
+                guard isVisible, let coordinator else { return }
+                let unlockedIDs = FloatingPanelController
+                    .visiblePanelRequests(from: coordinator.requests)
+                    .map(\.id)
+                if !unlockedIDs.isEmpty {
+                    presenceMonitor?.markRequestsDisplayed(unlockedIDs)
+                }
+            }
+        )
+
+        self.coordinator = coordinator
+        self.launchAtLoginManager = launchAtLoginManager
+        self.authCoordinator = authCoordinator
+        self.loopbackHandler = loopbackHandler
+        self.mainWindowController = mainWindowController
+        self.presenceMonitor = presenceMonitor
+        self.floatingPanelController = floatingPanelController
+        self.menuBarController = menuBarController
+
+        coordinator.startTransactionListener()
+        presenceMonitor.startMonitoring()
+
+        activeObserverToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleApplicationDidBecomeActive()
+            }
+        }
+
+        Task { [weak self] in
+            await coordinator.restoreExistingSession()
+            guard let self else { return }
+            self.hasCompletedInitialRestore = true
+            self.startObservingCoordinator(coordinator)
+            self.syncUIWithCoordinator()
+            if !coordinator.isSignedIn {
+                mainWindowController.showWindow()
+            }
+        }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        pollingTask?.cancel()
+        pollingTask = nil
+        observationTask?.cancel()
+        observationTask = nil
+
+        guard let presenceMonitor else {
+            let handler = loopbackHandler
+            Task {
+                await handler?.cancelActiveListeners()
+            }
+            return .terminateNow
+        }
+
+        let handler = loopbackHandler
+        Task { @MainActor in
+            await handler?.cancelActiveListeners()
+            await presenceMonitor.reportOfflineForTermination()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        if let activeObserverToken {
+            NotificationCenter.default.removeObserver(activeObserverToken)
+            self.activeObserverToken = nil
+        }
+        pollingTask?.cancel()
+        pollingTask = nil
+        observationTask?.cancel()
+        observationTask = nil
+        let handler = loopbackHandler
+        Task {
+            await handler?.cancelActiveListeners()
+        }
+        presenceMonitor?.handleWillTerminate()
+        presenceMonitor?.stopMonitoring()
+        coordinator?.stopTransactionListener()
+    }
+
+    private func handleApplicationDidBecomeActive() {
+        guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
+        if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
+            pollingTask?.cancel()
+            pollingTask = nil
+            updateRequestPollingLoop(shouldPoll: true)
+        }
+    }
+
+    private func startObservingCoordinator(_ coordinator: AppCoordinator) {
+        observationTask?.cancel()
+        observationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let changeStream = AsyncStream<Void> { continuation in
+                    withObservationTracking {
+                        _ = coordinator.requests
+                        _ = coordinator.activeSession
+                        _ = coordinator.isSignedIn
+                        _ = coordinator.accountKeyReady
+                        _ = coordinator.accountKeySyncPending
+                    } onChange: {
+                        continuation.yield()
+                        continuation.finish()
+                    }
+                }
+                self?.syncUIWithCoordinator()
+                for await _ in changeStream {
+                    break
+                }
+            }
+        }
+    }
+
+    private func syncUIWithCoordinator() {
+        guard let coordinator else { return }
+        menuBarController?.updateBadge(pendingCount: coordinator.requests.count)
+        floatingPanelController?.update(
+            requests: coordinator.requests,
+            activeSession: coordinator.activeSession
+        )
+        presenceMonitor?.syncPendingRequests(coordinator.requests)
+
+        let currentSession = coordinator.activeSession
+        let isSessionActive = coordinator.isSignedIn
+            && currentSession != nil
+            && currentSession?.isCompleted == false
+        let currentSessionID = isSessionActive ? currentSession?.sessionInstanceID : nil
+        let signedOutTransition = wasSignedIn && !coordinator.isSignedIn
+        let sessionEndedOrChanged = lastObservedSessionInstanceID != nil && lastObservedSessionInstanceID != currentSessionID
+        if signedOutTransition || sessionEndedOrChanged {
+            let handler = loopbackHandler
+            Task {
+                await handler?.cancelActiveListeners()
+            }
+        }
+        lastObservedSessionInstanceID = currentSessionID
+        wasSignedIn = coordinator.isSignedIn
+
+        updateRequestPollingLoop(
+            shouldPoll: hasCompletedInitialRestore && coordinator.isSignedIn
+        )
+    }
+
+    private func updateRequestPollingLoop(shouldPoll: Bool) {
+        if !shouldPoll {
+            pollingTask?.cancel()
+            pollingTask = nil
+            return
+        }
+        guard pollingTask == nil else { return }
+
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let coordinator = self?.coordinator, coordinator.isSignedIn else { return }
+                if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
+                    await coordinator.retryAccountKeySync()
+                    if Task.isCancelled { return }
+                    if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
+                        try? await Task.sleep(for: .seconds(5))
+                    }
+                    continue
+                }
+                do {
+                    try await coordinator.refreshRequests(waitSeconds: 25)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
+        }
+    }
+
+    public static func configuredRelayURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userDefaults: UserDefaults = .standard
+    ) -> URL {
+        #if DEBUG
+        if let rawEnv = environment[relayURLEnvKey],
+           let parsedEnv = URL(string: rawEnv),
+           let validatedEnv = try? RelayURLValidator.validateHTTPBaseURL(parsedEnv) {
+            return validatedEnv
+        }
+        if let rawDefaults = userDefaults.string(forKey: relayURLDefaultsKey),
+           let parsedDefaults = URL(string: rawDefaults),
+           let validatedDefaults = try? RelayURLValidator.validateHTTPBaseURL(parsedDefaults) {
+            return validatedDefaults
+        }
+        #else
+        _ = environment
+        _ = userDefaults
+        #endif
+        return AgentAccessConstants.defaultRelayURL
+    }
+}
+
+@main
+public struct AgentAccessMacApp: App {
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
+
+    public init() {}
+
+    public var body: some Scene {
+        Settings {
+            if let coordinator = appDelegate.coordinator,
+               let launchAtLoginManager = appDelegate.launchAtLoginManager,
+               let authCoordinator = appDelegate.authCoordinator {
+                MacSettingsContainerView(
+                    coordinator: coordinator,
+                    launchAtLoginManager: launchAtLoginManager,
+                    authCoordinator: authCoordinator
+                )
+                .frame(minWidth: 460, minHeight: 520)
+            } else {
+                Text("Agent Access")
+                    .padding()
+            }
+        }
+    }
+}

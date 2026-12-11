@@ -1,0 +1,86 @@
+name: AgentAccess
+options:
+  bundleIdPrefix: dev.agent-access
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "18.0"
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+packages:
+  AgentAccessCore:
+    path: Packages/AgentAccessCore
+
+targets:
+  AgentAccessMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/Mac
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/Mac/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: "$(AGENT_ACCESS_BUNDLE_ID)"
+        CODE_SIGN_ENTITLEMENTS: Config/AgentAccessMac.entitlements
+    dependencies:
+      - package: AgentAccessCore
+        product: AgentAccessKit
+      - package: AgentAccessCore
+        product: AgentAccessE2EE
+    scheme:
+      testTargets:
+        - AgentAccessMacTests
+      storeKitConfiguration: Config/AgentAccess.storekit
+
+  AgentAccessMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/MacTests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: AgentAccessMac
+
+  AgentAccessiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/iOS
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/iOS/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: "$(AGENT_ACCESS_BUNDLE_ID)"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: Config/AgentAccessiOS.entitlements
+    dependencies:
+      - package: AgentAccessCore
+        product: AgentAccessKit
+      - package: AgentAccessCore
+        product: AgentAccessE2EE
+    scheme:
+      testTargets:
+        - AgentAccessiOSTests
+      storeKitConfiguration: Config/AgentAccess.storekit
+
+  AgentAccessiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/iOSTests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: AgentAccessiOS

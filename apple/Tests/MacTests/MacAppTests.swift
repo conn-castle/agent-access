@@ -1,0 +1,775 @@
+import AgentAccessKit
+import AgentAccessProtocol
+import AppKit
+import Foundation
+import Network
+import ServiceManagement
+import SwiftUI
+import Testing
+@testable import AgentAccessMac
+
+private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
+    let baseURL = URL(string: "https://agent-access.dev")!
+    func updateBaseURL(_ url: URL) throws {}
+    func setDeviceToken(_ token: String?) {}
+    func signInWithApple(identityToken: String, deviceName: String, platform: Agentaccess_V1_DevicePlatform) async throws -> Agentaccess_V1_AppleAuthResponse {
+        Agentaccess_V1_AppleAuthResponse()
+    }
+    func deleteAccount(authorizationCode: String) async throws {}
+    func registerAccountKey(keyID: String) async throws -> (response: Agentaccess_V1_RegisterAccountKeyResponse, statusCode: Int) {
+        var resp = Agentaccess_V1_RegisterAccountKeyResponse()
+        resp.keyID = keyID
+        resp.created = true
+        return (resp, 201)
+    }
+    func updateAPNsToken(deviceID: String, apnsToken: String) async throws {}
+    func listDevices() async throws -> Agentaccess_V1_ListDevicesResponse {
+        Agentaccess_V1_ListDevicesResponse()
+    }
+    func revokeDeviceOrHost(id: String) async throws {}
+    func updateMacPresence(deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {}
+    func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView {
+        Agentaccess_V1_PairingSessionView()
+    }
+    func approvePairing(lookupID: String, request: Agentaccess_V1_PairingApproveRequest) async throws -> Agentaccess_V1_PairingApproveResponse {
+        Agentaccess_V1_PairingApproveResponse()
+    }
+    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
+        Agentaccess_V1_ListRequestsResponse()
+    }
+    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
+        Agentaccess_V1_AuthRequestRecord()
+    }
+    func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse {
+        Agentaccess_V1_ReadyResponse()
+    }
+    func snoozeRequest(id: String, durationSeconds: UInt32) async throws -> Agentaccess_V1_AuthRequestRecord {
+        Agentaccess_V1_AuthRequestRecord()
+    }
+    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
+        Agentaccess_V1_AuthRequestRecord()
+    }
+    func verifyAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus {
+        Agentaccess_V1_EntitlementStatus()
+    }
+    func restoreAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus {
+        Agentaccess_V1_EntitlementStatus()
+    }
+    func getBillingStatus() async throws -> Agentaccess_V1_EntitlementStatus {
+        Agentaccess_V1_EntitlementStatus()
+    }
+    func connectAppSession(requestID: String, attempt: UInt32) async throws -> (socket: AppSessionSocket, hostNonce: Data) {
+        throw RelayClientError.serviceUnreachable("unused")
+    }
+}
+
+private final class DummySubscriptionController: SubscriptionControlling, @unchecked Sendable {
+    func loadProducts() async throws -> [SubscriptionProductInfo] { [] }
+    func purchase(userID: String) async throws -> EntitlementSummary { EntitlementSummary(active: true, entitledUntil: nil) }
+    func restorePurchases() async throws -> EntitlementSummary { EntitlementSummary(active: true, entitledUntil: nil) }
+    func listenForTransactions(onUpdate: @escaping @Sendable (EntitlementSummary) async -> Void) -> Task<Void, Never> { Task {} }
+    func manageSubscriptions() async throws {}
+}
+
+@MainActor
+private func makeTestCoordinator() -> AppCoordinator {
+    AppCoordinator(
+        keychain: InMemoryKeychainStore(),
+        relayClient: DummyRelayClient(),
+        subscriptionController: DummySubscriptionController(),
+        platform: .macos,
+        deviceName: "Test Mac"
+    )
+}
+
+private func makeSampleRequest(
+    id: String = "req-1",
+    state: Agentaccess_V1_RequestState = .pending
+) -> DecryptedRequest {
+    var repo = Agentaccess_V1_GitRepo()
+    repo.name = "secret-repo-name"
+    var project = Agentaccess_V1_Project()
+    project.kind = .gitRepo(repo)
+
+    var caller = Agentaccess_V1_AgentCaller()
+    caller.harness = "codex"
+    caller.model = "gpt-5"
+    var requester = Agentaccess_V1_Requester()
+    requester.kind = .agent(caller)
+
+    var payload = Agentaccess_V1_RequestPayload()
+    payload.command = ["aws", "sso", "login", "--profile", "prod-secret"]
+    payload.reason = "Deploy sensitive production billing service"
+    payload.project = project
+    payload.account = "admin@secret-company.example"
+    payload.requester = requester
+    payload.hostName = "mac-studio-secret"
+
+    let now = Date()
+    return DecryptedRequest(
+        id: id,
+        userID: "user-1",
+        hostID: "host-1",
+        state: state,
+        createdAt: now,
+        triggerAt: now,
+        escalateAt: now.addingTimeInterval(300),
+        expiresAt: now.addingTimeInterval(86400),
+        payload: payload
+    )
+}
+
+private final class MockLaunchAtLoginController: LaunchAtLoginControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _status: SMAppService.Status = .notRegistered
+    var registerCalls = 0
+    var unregisterCalls = 0
+    var errorToThrow: Error?
+
+    var status: SMAppService.Status {
+        lock.withLock { _status }
+    }
+
+    func setStatus(_ newStatus: SMAppService.Status) {
+        lock.withLock { _status = newStatus }
+    }
+
+    func register() throws {
+        try lock.withLock {
+            registerCalls += 1
+            if let errorToThrow { throw errorToThrow }
+            _status = .enabled
+        }
+    }
+
+    func unregister() throws {
+        try lock.withLock {
+            unregisterCalls += 1
+            if let errorToThrow { throw errorToThrow }
+            _status = .notRegistered
+        }
+    }
+}
+
+private final class PresenceRecorder: @unchecked Sendable {
+    struct Call: Equatable, Sendable {
+        let status: Agentaccess_V1_MacPresenceStatus
+        let shownRequestIDs: [String]
+    }
+
+    private let lock = NSLock()
+    private var _calls: [Call] = []
+    private var _observedCancellation = false
+
+    func record(status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) {
+        lock.withLock {
+            _calls.append(Call(status: status, shownRequestIDs: shownRequestIDs))
+        }
+    }
+
+    func markCancelled() {
+        lock.withLock {
+            _observedCancellation = true
+        }
+    }
+
+    var observedCancellation: Bool {
+        lock.withLock { _observedCancellation }
+    }
+
+    var calls: [Call] {
+        lock.withLock { _calls }
+    }
+}
+
+private final class TestPortAllocator: @unchecked Sendable {
+    static let shared = TestPortAllocator()
+    private let lock = NSLock()
+    private var usedPorts: Set<UInt16> = []
+
+    func claim(_ port: UInt16) -> Bool {
+        lock.withLock {
+            usedPorts.insert(port).inserted
+        }
+    }
+}
+
+private func findFreeLoopbackPort() async throws -> UInt16 {
+    for _ in 0..<16 {
+        let listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { connection in
+            connection.cancel()
+        }
+        let queue = DispatchQueue(label: "dev.agentaccess.mac-test-port-probe")
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            final class State: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                private var port: UInt16 = 0
+                func setPort(_ p: UInt16) { lock.withLock { port = p } }
+                func getPort() -> UInt16 { lock.withLock { port } }
+                func claimResume() -> Bool { lock.withLock { defer { resumed = true }; return !resumed } }
+            }
+            let state = State()
+            listener.stateUpdateHandler = { listenerState in
+                switch listenerState {
+                case .ready:
+                    state.setPort(listener.port?.rawValue ?? 0)
+                    listener.cancel()
+                case .cancelled:
+                    if state.claimResume() {
+                        continuation.resume(returning: state.getPort())
+                    }
+                case .failed(let error):
+                    if state.claimResume() {
+                        listener.cancel()
+                        continuation.resume(throwing: error)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        if port > 0 && TestPortAllocator.shared.claim(port) {
+            return port
+        }
+    }
+    throw LoopbackForwarderError.bindFailed("unable to allocate unique free loopback port")
+}
+
+@MainActor
+@Test func floatingPanelControllerUsesExplicitAppKitSizingAndGenericCollapsedCopy() throws {
+    let coordinator = makeTestCoordinator()
+    let visibleFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    var displayedBatches: [[String]] = []
+    let controller = FloatingPanelController(
+        coordinator: coordinator,
+        visibleFrameProvider: { visibleFrame },
+        onDisplayedUnlockedRequests: { ids in
+            displayedBatches.append(ids)
+        }
+    )
+
+    // Verify NSHostingController sizingOptions is explicitly empty so AppKit owns sizing.
+    #expect(controller.hostingController.sizingOptions == [])
+    let hostedVC = try #require(controller.panel.contentViewController as? NSHostingController<FloatingPanelRootView>)
+    #expect(hostedVC.sizingOptions == [])
+
+    // Verify non-activating floating panel configuration.
+    #expect(controller.panel.styleMask.contains(.nonactivatingPanel))
+    #expect(controller.panel.styleMask.contains(.borderless))
+    #expect(controller.panel.level == .floating)
+    #expect(controller.panel.collectionBehavior.contains(.canJoinAllSpaces))
+    #expect(controller.panel.collectionBehavior.contains(.fullScreenAuxiliary))
+    #expect(controller.panel.isFloatingPanel)
+    #expect(!controller.panel.hidesOnDeactivate)
+    #expect(!controller.panel.canBecomeMain)
+
+    // Initial collapsed size & top-right corner placement.
+    #expect(!controller.isExpanded)
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+    #expect(controller.panel.frame.origin == NSPoint(x: 1104, y: 812))
+
+    // Toggle to expanded explicit AppKit size (420, 380) anchored at top-right.
+    controller.expand()
+    #expect(controller.isExpanded)
+    #expect(controller.panel.frame.size == NSSize(width: 420, height: 380))
+    #expect(controller.panel.frame.origin == NSPoint(x: 1004, y: 504))
+
+    // Collapse back to (320, 72).
+    controller.collapse()
+    #expect(!controller.isExpanded)
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+    #expect(controller.panel.frame.origin == NSPoint(x: 1104, y: 812))
+
+    // Screen-sharing safety: collapsed copy has ONLY generic text and zero sensitive fields.
+    let sensitiveRequest = makeSampleRequest()
+    let collapsed = FloatingPanelController.collapsedDisplayContent(requestCount: 3)
+    #expect(collapsed.title == "Agent Access")
+    #expect(collapsed.subtitle == "Authentication Requested")
+    #expect(collapsed.actionPrompt.contains("3"))
+    #expect(collapsed.actionPrompt.contains("Click to review"))
+
+    let combinedCollapsed = "\(collapsed.title) \(collapsed.subtitle) \(collapsed.actionPrompt)"
+    #expect(!combinedCollapsed.contains(sensitiveRequest.hostName))
+    #expect(!combinedCollapsed.contains(sensitiveRequest.projectDisplay))
+    #expect(!combinedCollapsed.contains(sensitiveRequest.commandDisplay))
+    #expect(!combinedCollapsed.contains(sensitiveRequest.accountDisplay ?? ""))
+    #expect(!combinedCollapsed.contains(sensitiveRequest.reason))
+
+    // Pending requests show the panel and emit unlocked IDs; snoozed-only hides the panel.
+    let snoozed = makeSampleRequest(id: "req-snoozed", state: .snoozed)
+    #expect(FloatingPanelController.visiblePanelRequests(from: [snoozed]).isEmpty)
+    #expect(FloatingPanelController.visiblePanelRequests(from: [sensitiveRequest, snoozed]).map(\.id) == ["req-1"])
+
+    controller.update(requests: [sensitiveRequest, snoozed], activeSession: nil)
+    #expect(controller.isVisible)
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+    #expect(displayedBatches == [["req-1"]])
+
+    controller.expand()
+    controller.update(requests: [sensitiveRequest, snoozed], activeSession: nil)
+    #expect(controller.panel.frame.size == NSSize(width: 420, height: 380))
+
+    controller.update(requests: [snoozed], activeSession: nil)
+    #expect(!controller.isVisible)
+    #expect(!controller.isExpanded)
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+}
+
+@MainActor
+@Test func macPresenceMonitorTransitionsLeaseRenewalAndShownAck() async throws {
+    let workspaceCenter = NotificationCenter()
+    let distributedCenter = NotificationCenter()
+    let appCenter = NotificationCenter()
+    let recorder = PresenceRecorder()
+
+    var pendingIDs: [String] = []
+
+    let monitor = MacPresenceMonitor(
+        isSignedIn: { true },
+        pendingRequestIDs: { pendingIDs },
+        sendPresence: { status, shownIDs in
+            recorder.record(status: status, shownRequestIDs: shownIDs)
+        },
+        workspaceCenter: workspaceCenter,
+        distributedCenter: distributedCenter,
+        appCenter: appCenter,
+        leaseRenewalInterval: .milliseconds(40),
+        ackCoalesceDelay: .zero
+    )
+
+    monitor.startMonitoring()
+    defer { monitor.stopMonitoring() }
+
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .onlineUnlocked)
+    #expect(recorder.calls.first == PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: []))
+
+    // Display unlocked pending requests -> acks shownRequestIDs.
+    pendingIDs = ["req-1", "req-2"]
+    monitor.markRequestsDisplayed(["req-1", "req-2"])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedRequestIDs == ["req-1", "req-2"])
+    #expect(recorder.calls.contains(PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: ["req-1", "req-2"])))
+
+    // Lease renewal fires periodically while pending requests exist.
+    let countBeforeLease = recorder.calls.count
+    try await Task.sleep(for: .milliseconds(110))
+    #expect(recorder.calls.count > countBeforeLease)
+
+    // onlineUnlocked -> locked
+    distributedCenter.post(name: MacPresenceMonitor.screenIsLockedNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .locked)
+    #expect(recorder.calls.last == PresenceRecorder.Call(status: .locked, shownRequestIDs: []))
+
+    // locked -> sleeping
+    workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .sleeping)
+    #expect(recorder.calls.last == PresenceRecorder.Call(status: .sleeping, shownRequestIDs: []))
+
+    // sleeping -> wake while still locked remains locked
+    workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .locked)
+
+    // locked -> onlineUnlocked
+    distributedCenter.post(name: MacPresenceMonitor.screenIsUnlockedNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .onlineUnlocked)
+
+    // -> offline on app termination
+    appCenter.post(name: NSApplication.willTerminateNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .offline)
+    #expect(recorder.calls.last == PresenceRecorder.Call(status: .offline, shownRequestIDs: []))
+}
+
+@MainActor
+@Test func macPresenceMonitorScheduledAckCompletesWithoutSelfCancellation() async throws {
+    let recorder = PresenceRecorder()
+
+    let monitor = MacPresenceMonitor(
+        isSignedIn: { true },
+        pendingRequestIDs: { ["req-1", "req-2"] },
+        sendPresence: { status, shownIDs in
+            do {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(10))
+                try Task.checkCancellation()
+                recorder.record(status: status, shownRequestIDs: shownIDs)
+            } catch is CancellationError {
+                recorder.markCancelled()
+                throw CancellationError()
+            }
+        },
+        workspaceCenter: NotificationCenter(),
+        distributedCenter: NotificationCenter(),
+        appCenter: NotificationCenter(),
+        leaseRenewalInterval: .seconds(60),
+        ackCoalesceDelay: .milliseconds(25)
+    )
+
+    monitor.markRequestsDisplayed(["req-1"])
+    monitor.markRequestsDisplayed(["req-2"])
+
+    // Wait for coalesced scheduledAckTask to fire naturally without manual flush.
+    for _ in 0..<25 {
+        if monitor.acknowledgedRequestIDs == ["req-1", "req-2"] {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+
+    #expect(!recorder.observedCancellation)
+    #expect(monitor.acknowledgedRequestIDs == ["req-1", "req-2"])
+    #expect(recorder.calls.contains(PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: ["req-1", "req-2"])))
+}
+
+@MainActor
+@Test func macPresenceMonitorReportOfflineForTerminationIsBounded() async throws {
+    let fastRecorder = PresenceRecorder()
+    let fastMonitor = MacPresenceMonitor(
+        isSignedIn: { true },
+        pendingRequestIDs: { [] },
+        sendPresence: { status, shownIDs in
+            fastRecorder.record(status: status, shownRequestIDs: shownIDs)
+        },
+        workspaceCenter: NotificationCenter(),
+        distributedCenter: NotificationCenter(),
+        appCenter: NotificationCenter()
+    )
+
+    await fastMonitor.reportOfflineForTermination(timeout: .seconds(2))
+    #expect(fastMonitor.currentStatus == .offline)
+    #expect(fastRecorder.calls.last == PresenceRecorder.Call(status: .offline, shownRequestIDs: []))
+
+    // Hanging network call must return promptly after bounded timeout.
+    let hangingMonitor = MacPresenceMonitor(
+        isSignedIn: { true },
+        pendingRequestIDs: { [] },
+        sendPresence: { _, _ in
+            try await Task.sleep(for: .seconds(10))
+        },
+        workspaceCenter: NotificationCenter(),
+        distributedCenter: NotificationCenter(),
+        appCenter: NotificationCenter()
+    )
+
+    let start = ContinuousClock.now
+    await hangingMonitor.reportOfflineForTermination(timeout: .milliseconds(60))
+    let elapsed = start.duration(to: .now)
+    #expect(hangingMonitor.currentStatus == .offline)
+    #expect(elapsed < .seconds(1))
+}
+
+private final class LoopbackTestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _openedURLs: [URL] = []
+    private var _forwardedRequests: [Agentaccess_V1_LoopbackHTTPRequest] = []
+
+    func recordOpenedURL(_ url: URL) {
+        lock.withLock { _openedURLs.append(url) }
+    }
+
+    func recordForwardedRequest(_ request: Agentaccess_V1_LoopbackHTTPRequest) {
+        lock.withLock { _forwardedRequests.append(request) }
+    }
+
+    var openedURLs: [URL] {
+        lock.withLock { _openedURLs }
+    }
+
+    var forwardedRequests: [Agentaccess_V1_LoopbackHTTPRequest] {
+        lock.withLock { _forwardedRequests }
+    }
+}
+
+@Test func macAppLoopbackHandlerSkipsReplayForLocalMacHostAndForwardsRemoteHost() async throws {
+    let recorder = LoopbackTestRecorder()
+
+    let handler = MacAppLoopbackHandler(openURL: { url in
+        recorder.recordOpenedURL(url)
+        return true
+    })
+
+    // 1. Same-machine Mac host: must NOT start listener or call forwardRequest.
+    let localAuthURL = URL(string: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback")!
+    let localSessionID = UUID()
+    let localContext = LoopbackForwardContext(
+        requestID: "req-local",
+        attempt: 1,
+        sessionInstanceID: localSessionID,
+        hostID: "host-local",
+        isLocalMacHost: true
+    ) { req in
+        recorder.recordForwardedRequest(req)
+        return Agentaccess_V1_LoopbackHTTPResponse()
+    }
+
+    try await handler.openCapturedURL(localAuthURL, context: localContext)
+    #expect(recorder.openedURLs == [localAuthURL])
+    #expect(recorder.forwardedRequests.isEmpty)
+    #expect(await handler.activeForwarderCount == 0)
+    #expect(await !handler.hasActiveForwarder(for: localSessionID))
+
+    // 2. Remote host: starts shared LoopbackForwarder, filters /favicon.ico, rejects stray paths, forwards /oauth/callback.
+    let port = try await findFreeLoopbackPort()
+    let callbackURI = "http://127.0.0.1:\(port)/oauth/callback"
+    var remoteComps = URLComponents(string: "https://auth.example.com/authorize")!
+    remoteComps.queryItems = [URLQueryItem(name: "redirect_uri", value: callbackURI)]
+    let remoteAuthURL = remoteComps.url!
+
+    let remoteSession1ID = UUID()
+    let remoteContext = LoopbackForwardContext(
+        requestID: "req-remote",
+        attempt: 2,
+        sessionInstanceID: remoteSession1ID,
+        hostID: "host-remote",
+        isLocalMacHost: false
+    ) { req in
+        recorder.recordForwardedRequest(req)
+        var resp = Agentaccess_V1_LoopbackHTTPResponse()
+        resp.correlationID = req.correlationID
+        resp.statusCode = 200
+        var header = Agentaccess_V1_HTTPHeader()
+        header.name = "Content-Type"
+        header.value = "text/plain"
+        resp.headers = [header]
+        resp.body = Data("Login complete".utf8)
+        return resp
+    }
+
+    try await handler.openCapturedURL(remoteAuthURL, context: remoteContext)
+    #expect(recorder.openedURLs == [localAuthURL, remoteAuthURL])
+    #expect(await handler.activeForwarderCount == 1)
+    #expect(await handler.hasActiveForwarder(for: remoteSession1ID))
+
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+
+    // /favicon.ico must be answered locally (204) without forwarding.
+    let (_, faviconResponse) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/favicon.ico")!)
+    let faviconHTTP = try #require(faviconResponse as? HTTPURLResponse)
+    #expect(faviconHTTP.statusCode == 204)
+    #expect(recorder.forwardedRequests.isEmpty)
+
+    // Stray path must be answered locally (404) without forwarding.
+    let (_, strayResponse) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/stray")!)
+    let strayHTTP = try #require(strayResponse as? HTTPURLResponse)
+    #expect(strayHTTP.statusCode == 404)
+    #expect(recorder.forwardedRequests.isEmpty)
+
+    // Matching callback path must be forwarded and return the remote host response.
+    let (callbackData, callbackResponse) = try await session.data(
+        from: URL(string: "http://127.0.0.1:\(port)/oauth/callback?code=abc123&state=xyz")!
+    )
+    let callbackHTTP = try #require(callbackResponse as? HTTPURLResponse)
+    #expect(callbackHTTP.statusCode == 200)
+    #expect(String(decoding: callbackData, as: UTF8.self) == "Login complete")
+
+    let captured = recorder.forwardedRequests
+    #expect(captured.count == 1)
+    #expect(captured[0].port == UInt32(port))
+    #expect(captured[0].method == "GET")
+    #expect(captured[0].pathAndQuery == "/oauth/callback?code=abc123&state=xyz")
+    #expect(captured[0].hostHeader == "127.0.0.1:\(port)")
+
+    // 3. Starting a new forwarder cancels the previous forwarder; cancelActiveListeners() / clearBrowserSession() cleans up.
+    let port2 = try await findFreeLoopbackPort()
+    var remoteComps2 = URLComponents(string: "https://auth.example.com/authorize")!
+    remoteComps2.queryItems = [URLQueryItem(name: "redirect_uri", value: "http://127.0.0.1:\(port2)/cb")]
+    let remoteAuthURL2 = remoteComps2.url!
+    let remoteSession2ID = UUID()
+    let remoteContext2 = LoopbackForwardContext(
+        requestID: "req-remote-2",
+        attempt: 1,
+        sessionInstanceID: remoteSession2ID,
+        hostID: "host-remote",
+        isLocalMacHost: false
+    ) { _ in
+        Agentaccess_V1_LoopbackHTTPResponse()
+    }
+
+    try await handler.openCapturedURL(remoteAuthURL2, context: remoteContext2)
+    #expect(await handler.activeForwarderCount == 1)
+    #expect(await !handler.hasActiveForwarder(for: remoteSession1ID))
+    #expect(await handler.hasActiveForwarder(for: remoteSession2ID))
+
+    await handler.cancelActiveListeners()
+    #expect(await handler.activeForwarderCount == 0)
+    #expect(await !handler.hasActiveForwarder(for: remoteSession2ID))
+
+    // Re-open and verify clearBrowserSession() also cancels active listeners.
+    try await handler.openCapturedURL(remoteAuthURL2, context: remoteContext2)
+    #expect(await handler.activeForwarderCount == 1)
+    try await handler.clearBrowserSession()
+    #expect(await handler.activeForwarderCount == 0)
+}
+
+@Test func macAppLoopbackHandlerSurfacesBindErrorBeforeOpeningURL() async throws {
+    let port = try await findFreeLoopbackPort()
+
+    // Occupy IPv4 127.0.0.1:port so localhost dual-bind (127.0.0.1 + ::1) collides on IPv4.
+    let params = NWParameters.tcp
+    params.allowLocalEndpointReuse = true
+    params.requiredLocalEndpoint = NWEndpoint.hostPort(
+        host: .ipv4(.loopback),
+        port: NWEndpoint.Port(rawValue: port)!
+    )
+    let blocker = try NWListener(using: params)
+    let queue = DispatchQueue(label: "dev.agentaccess.test-loopback-blocker")
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
+        }
+        let gate = Gate()
+        blocker.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if gate.claim() { continuation.resume() }
+            case .failed(let err):
+                if gate.claim() { continuation.resume(throwing: err) }
+            case .cancelled:
+                if gate.claim() { continuation.resume(throwing: CancellationError()) }
+            default:
+                break
+            }
+        }
+        blocker.newConnectionHandler = { conn in conn.cancel() }
+        blocker.start(queue: queue)
+    }
+    defer { blocker.cancel() }
+
+    let recorder = LoopbackTestRecorder()
+    let handler = MacAppLoopbackHandler(openURL: { url in
+        recorder.recordOpenedURL(url)
+        return true
+    })
+
+    var comps = URLComponents(string: "https://auth.example.com/authorize")!
+    comps.queryItems = [URLQueryItem(name: "redirect_uri", value: "http://localhost:\(port)/callback")]
+    let authURL = comps.url!
+
+    let context = LoopbackForwardContext(
+        requestID: "req-collision",
+        attempt: 1,
+        sessionInstanceID: UUID(),
+        hostID: "host-remote",
+        isLocalMacHost: false
+    ) { _ in
+        Agentaccess_V1_LoopbackHTTPResponse()
+    }
+
+    await #expect(throws: LoopbackForwarderError.self) {
+        try await handler.openCapturedURL(authURL, context: context)
+    }
+    #expect(recorder.openedURLs.isEmpty)
+    #expect(await handler.activeForwarderCount == 0)
+}
+
+@MainActor
+@Test func macAppConfiguredRelayURLAndAuthCoordinatorDefaults() {
+    let suiteName = "dev.agentaccess.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Default when no override is configured.
+    #expect(
+        MacAppDelegate.configuredRelayURL(environment: [:], userDefaults: defaults)
+            == AgentAccessConstants.defaultRelayURL
+    )
+
+    // Invalid / non-loopback HTTP overrides are rejected.
+    defaults.set("http://insecure.example.com", forKey: "agentAccessRelayURL")
+    #expect(
+        MacAppDelegate.configuredRelayURL(
+            environment: ["AGENT_ACCESS_RELAY_URL": "http://remote.example.com"],
+            userDefaults: defaults
+        ) == AgentAccessConstants.defaultRelayURL
+    )
+
+    #if DEBUG
+    // Valid loopback HTTP override works in DEBUG builds.
+    #expect(
+        MacAppDelegate.configuredRelayURL(
+            environment: ["AGENT_ACCESS_RELAY_URL": "http://127.0.0.1:8080/"],
+            userDefaults: defaults
+        ) == URL(string: "http://127.0.0.1:8080")!
+    )
+    #endif
+
+    // Auth coordinator wraps shared AppleAuthorizationService cleanly.
+    let authCoordinator = AppleAuthCoordinator()
+    #expect(!authCoordinator.isAuthenticating)
+    #expect(authCoordinator.lastAuthError == nil)
+}
+
+@MainActor
+@Test func menuBarBadgeFormattingAndStatusItemUpdate() {
+    #expect(MenuBarController.badgeTitle(forPendingCount: 0) == "")
+    #expect(MenuBarController.badgeTitle(forPendingCount: -1) == "")
+    #expect(MenuBarController.badgeTitle(forPendingCount: 1) == "1")
+    #expect(MenuBarController.badgeTitle(forPendingCount: 12) == "12")
+
+    #expect(MenuBarController.symbolName(forPendingCount: 0) == "lock.shield")
+    #expect(MenuBarController.symbolName(forPendingCount: 2) == "lock.shield.fill")
+
+    #expect(MenuBarController.badgeAccessibilityLabel(forPendingCount: 0) == "Agent Access")
+    #expect(MenuBarController.badgeAccessibilityLabel(forPendingCount: 1) == "Agent Access, 1 pending request")
+    #expect(MenuBarController.badgeAccessibilityLabel(forPendingCount: 4) == "Agent Access, 4 pending requests")
+
+    let coordinator = makeTestCoordinator()
+    let launchManager = LaunchAtLoginManager(controller: MockLaunchAtLoginController())
+    let authCoordinator = AppleAuthCoordinator()
+    let menuBar = MenuBarController(
+        coordinator: coordinator,
+        launchAtLoginManager: launchManager,
+        authCoordinator: authCoordinator,
+        onOpenMainWindow: {},
+        onQuit: {}
+    )
+
+    #expect(menuBar.currentBadgeCount == 0)
+    #expect(menuBar.statusItem.button?.title == "")
+
+    menuBar.updateBadge(pendingCount: 3)
+    #expect(menuBar.currentBadgeCount == 3)
+    #expect(menuBar.statusItem.button?.title == "3")
+
+    menuBar.updateBadge(pendingCount: 0)
+    #expect(menuBar.currentBadgeCount == 0)
+    #expect(menuBar.statusItem.button?.title == "")
+}
+
+@MainActor
+@Test func launchAtLoginManagerTogglesSMAppServiceWrapper() {
+    let mockController = MockLaunchAtLoginController()
+    let manager = LaunchAtLoginManager(controller: mockController)
+
+    #expect(!manager.isEnabled)
+    #expect(!manager.requiresApproval)
+
+    manager.setEnabled(true)
+    #expect(mockController.registerCalls == 1)
+    #expect(manager.isEnabled)
+    #expect(manager.lastError == nil)
+
+    manager.setEnabled(false)
+    #expect(mockController.unregisterCalls == 1)
+    #expect(!manager.isEnabled)
+    #expect(manager.lastError == nil)
+
+    mockController.setStatus(.requiresApproval)
+    manager.refresh()
+    #expect(!manager.isEnabled)
+    #expect(manager.requiresApproval)
+}

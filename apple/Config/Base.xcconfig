@@ -1,0 +1,4 @@
+AGENT_ACCESS_BUNDLE_ID = dev.agent-access.AgentAccess
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+#include? "LocalSigning.xcconfig"

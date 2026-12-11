@@ -24,6 +24,10 @@ coverage.html
 DerivedData/
 xcuserdata/
 *.xcuserstate
+apple/*.xcodeproj
+apple/Config/LocalSigning.xcconfig
+apple/Packages/*/.build/
+apple/Packages/*/.swiftpm/
 
 # Node, AWS CDK, and Cloudflare Pages local outputs
 node_modules/

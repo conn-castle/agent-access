@@ -1,0 +1,9 @@
+// Copy this file to apple/Config/LocalSigning.xcconfig (gitignored) to sign
+// local Xcode builds with your Apple Developer team ID without modifying
+// tracked project configuration.
+//
+// Example:
+// DEVELOPMENT_TEAM = <YOUR_APPLE_TEAM_ID>
+// AGENT_ACCESS_BUNDLE_ID = dev.agent-access.AgentAccess
+
+DEVELOPMENT_TEAM = <YOUR_APPLE_TEAM_ID>
