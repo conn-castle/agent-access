@@ -357,3 +357,38 @@ message DevSessionResponse {
   string user_id = 1;
   string session_token = 2;
 }
+
+// Entitlement state returned by Sign in with Apple and billing endpoints.
+message EntitlementStatus {
+  bool active = 1;
+  int64 entitled_until = 2; // Unix seconds (includes Apple grace period when active).
+}
+
+// POST /v1/auth/apple
+message AppleAuthRequest {
+  string identity_token = 1;
+  string device_name = 2;
+  DevicePlatform platform = 3;
+}
+
+message AppleAuthResponse {
+  string user_id = 1; // Relay-minted account UUID (also used as StoreKit appAccountToken).
+  DeviceRecord device = 2;
+  string device_token = 3;
+  EntitlementStatus entitlement = 4;
+}
+
+// PUT /v1/devices/{id}/apns-token
+message UpdateAPNsTokenRequest {
+  string apns_token = 1;
+}
+
+// POST /v1/billing/appstore/verify
+message VerifyAppStoreTransactionRequest {
+  string signed_transaction_jws = 1;
+}
+
+// POST /v1/account/delete
+message DeleteAccountRequest {
+  string authorization_code = 1;
+}

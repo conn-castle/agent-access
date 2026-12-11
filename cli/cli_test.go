@@ -913,6 +913,9 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 		"https://auth.example.com/authorize?redirect_uri=https%3A%2F%2Fevil.example%2Fcb",
 		"https://auth.example.com/authorize?redirect_uri=https%3A%2F%2F127.0.0.1%3A1455%2Fcb",
 		"https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb",
+		"https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A%2Fcb",
+		"https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2Fcb",
+		"https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A080%2Fcb",
 		"https://auth.example.com/authorize?redirect_uri=",
 		"https://auth.example.com/authorize?redirect_uri=%ZZ",
 	} {
@@ -928,6 +931,106 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 			t.Fatalf("expected URL %q NOT to enable pasted fallback", raw)
 		}
 	}
+
+	// Omitted port in http:// redirect_uri defaults to port 80 and matches HostHeader with omitted or :80 port.
+	defaultPortPol := newAttemptLoopbackPolicy()
+	defaultPortPol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcb")
+	if err := defaultPortPol.Allows(&pb.LoopbackHTTPRequest{
+		CorrelationId: "c-default-80-implicit",
+		Port:          80,
+		Method:        "GET",
+		PathAndQuery:  "/cb?code=ok",
+		HostHeader:    "localhost",
+	}); err != nil {
+		t.Fatalf("expected omitted-port redirect_uri to default to port 80: %v", err)
+	}
+	if err := defaultPortPol.Allows(&pb.LoopbackHTTPRequest{
+		CorrelationId: "c-default-80-explicit",
+		Port:          80,
+		Method:        "GET",
+		PathAndQuery:  "/cb?code=ok",
+		HostHeader:    "localhost:80",
+	}); err != nil {
+		t.Fatalf("expected omitted-port redirect_uri to allow explicit :80 HostHeader: %v", err)
+	}
+	if err := defaultPortPol.Allows(&pb.LoopbackHTTPRequest{
+		CorrelationId: "c-default-80-wrong-port",
+		Port:          1455,
+		Method:        "GET",
+		PathAndQuery:  "/cb?code=ok",
+		HostHeader:    "localhost:1455",
+	}); err == nil {
+		t.Fatal("expected omitted-port redirect_uri to reject port 1455")
+	}
+
+	// Percent-encoded callback paths must match byte-for-byte without decoding aliases.
+	t.Run("PercentEncodedPaths", func(t *testing.T) {
+		spacePol := newAttemptLoopbackPolicy()
+		// redirect_uri = http://127.0.0.1:1455/cb%20test
+		spacePol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb%2520test")
+		if err := spacePol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-enc-space-match",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb%20test?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err != nil {
+			t.Fatalf("expected exact /cb%%20test callback path to be allowed: %v", err)
+		}
+		if err := spacePol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-raw-space-reject",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb test?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err == nil {
+			t.Fatal("expected decoded '/cb test' NOT to alias '/cb%20test'")
+		}
+
+		slashPol := newAttemptLoopbackPolicy()
+		// redirect_uri = http://127.0.0.1:1455/cb%2F1
+		slashPol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb%252F1")
+		if err := slashPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-enc-slash-match",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb%2F1?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err != nil {
+			t.Fatalf("expected exact /cb%%2F1 callback path to be allowed: %v", err)
+		}
+		if err := slashPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-raw-slash-reject",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb/1?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err == nil {
+			t.Fatal("expected '/cb/1' NOT to alias '/cb%2F1'")
+		}
+
+		literalSlashPol := newAttemptLoopbackPolicy()
+		// redirect_uri = http://127.0.0.1:1455/cb/1
+		literalSlashPol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb%2F1")
+		if err := literalSlashPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-lit-slash-match",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb/1?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err != nil {
+			t.Fatalf("expected exact /cb/1 callback path to be allowed: %v", err)
+		}
+		if err := literalSlashPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "c-enc-slash-reject",
+			Port:          1455,
+			Method:        "GET",
+			PathAndQuery:  "/cb%2F1?code=ok",
+			HostHeader:    "127.0.0.1:1455",
+		}); err == nil {
+			t.Fatal("expected '/cb%2F1' NOT to alias '/cb/1'")
+		}
+	})
 
 	// Fallback pasted-URL case (no redirect_uri in captured URL): single-use GET/POST only.
 	fallbackPol := newAttemptLoopbackPolicy()

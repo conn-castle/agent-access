@@ -3160,6 +3160,323 @@ func (x *DevSessionResponse) GetSessionToken() string {
 	return ""
 }
 
+// Entitlement state returned by Sign in with Apple and billing endpoints.
+type EntitlementStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Active        bool                   `protobuf:"varint,1,opt,name=active,proto3" json:"active,omitempty"`
+	EntitledUntil int64                  `protobuf:"varint,2,opt,name=entitled_until,json=entitledUntil,proto3" json:"entitled_until,omitempty"` // Unix seconds (includes Apple grace period when active).
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EntitlementStatus) Reset() {
+	*x = EntitlementStatus{}
+	mi := &file_agentaccess_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EntitlementStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EntitlementStatus) ProtoMessage() {}
+
+func (x *EntitlementStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EntitlementStatus.ProtoReflect.Descriptor instead.
+func (*EntitlementStatus) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *EntitlementStatus) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
+func (x *EntitlementStatus) GetEntitledUntil() int64 {
+	if x != nil {
+		return x.EntitledUntil
+	}
+	return 0
+}
+
+// POST /v1/auth/apple
+type AppleAuthRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	IdentityToken string                 `protobuf:"bytes,1,opt,name=identity_token,json=identityToken,proto3" json:"identity_token,omitempty"`
+	DeviceName    string                 `protobuf:"bytes,2,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	Platform      DevicePlatform         `protobuf:"varint,3,opt,name=platform,proto3,enum=agentaccess.v1.DevicePlatform" json:"platform,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppleAuthRequest) Reset() {
+	*x = AppleAuthRequest{}
+	mi := &file_agentaccess_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppleAuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppleAuthRequest) ProtoMessage() {}
+
+func (x *AppleAuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppleAuthRequest.ProtoReflect.Descriptor instead.
+func (*AppleAuthRequest) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *AppleAuthRequest) GetIdentityToken() string {
+	if x != nil {
+		return x.IdentityToken
+	}
+	return ""
+}
+
+func (x *AppleAuthRequest) GetDeviceName() string {
+	if x != nil {
+		return x.DeviceName
+	}
+	return ""
+}
+
+func (x *AppleAuthRequest) GetPlatform() DevicePlatform {
+	if x != nil {
+		return x.Platform
+	}
+	return DevicePlatform_DEVICE_PLATFORM_UNSPECIFIED
+}
+
+type AppleAuthResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"` // Relay-minted account UUID (also used as StoreKit appAccountToken).
+	Device        *DeviceRecord          `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
+	DeviceToken   string                 `protobuf:"bytes,3,opt,name=device_token,json=deviceToken,proto3" json:"device_token,omitempty"`
+	Entitlement   *EntitlementStatus     `protobuf:"bytes,4,opt,name=entitlement,proto3" json:"entitlement,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppleAuthResponse) Reset() {
+	*x = AppleAuthResponse{}
+	mi := &file_agentaccess_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppleAuthResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppleAuthResponse) ProtoMessage() {}
+
+func (x *AppleAuthResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppleAuthResponse.ProtoReflect.Descriptor instead.
+func (*AppleAuthResponse) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *AppleAuthResponse) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *AppleAuthResponse) GetDevice() *DeviceRecord {
+	if x != nil {
+		return x.Device
+	}
+	return nil
+}
+
+func (x *AppleAuthResponse) GetDeviceToken() string {
+	if x != nil {
+		return x.DeviceToken
+	}
+	return ""
+}
+
+func (x *AppleAuthResponse) GetEntitlement() *EntitlementStatus {
+	if x != nil {
+		return x.Entitlement
+	}
+	return nil
+}
+
+// PUT /v1/devices/{id}/apns-token
+type UpdateAPNsTokenRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ApnsToken     string                 `protobuf:"bytes,1,opt,name=apns_token,json=apnsToken,proto3" json:"apns_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateAPNsTokenRequest) Reset() {
+	*x = UpdateAPNsTokenRequest{}
+	mi := &file_agentaccess_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateAPNsTokenRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateAPNsTokenRequest) ProtoMessage() {}
+
+func (x *UpdateAPNsTokenRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateAPNsTokenRequest.ProtoReflect.Descriptor instead.
+func (*UpdateAPNsTokenRequest) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *UpdateAPNsTokenRequest) GetApnsToken() string {
+	if x != nil {
+		return x.ApnsToken
+	}
+	return ""
+}
+
+// POST /v1/billing/appstore/verify
+type VerifyAppStoreTransactionRequest struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	SignedTransactionJws string                 `protobuf:"bytes,1,opt,name=signed_transaction_jws,json=signedTransactionJws,proto3" json:"signed_transaction_jws,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *VerifyAppStoreTransactionRequest) Reset() {
+	*x = VerifyAppStoreTransactionRequest{}
+	mi := &file_agentaccess_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyAppStoreTransactionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyAppStoreTransactionRequest) ProtoMessage() {}
+
+func (x *VerifyAppStoreTransactionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyAppStoreTransactionRequest.ProtoReflect.Descriptor instead.
+func (*VerifyAppStoreTransactionRequest) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *VerifyAppStoreTransactionRequest) GetSignedTransactionJws() string {
+	if x != nil {
+		return x.SignedTransactionJws
+	}
+	return ""
+}
+
+// POST /v1/account/delete
+type DeleteAccountRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	AuthorizationCode string                 `protobuf:"bytes,1,opt,name=authorization_code,json=authorizationCode,proto3" json:"authorization_code,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *DeleteAccountRequest) Reset() {
+	*x = DeleteAccountRequest{}
+	mi := &file_agentaccess_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteAccountRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteAccountRequest) ProtoMessage() {}
+
+func (x *DeleteAccountRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteAccountRequest.ProtoReflect.Descriptor instead.
+func (*DeleteAccountRequest) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *DeleteAccountRequest) GetAuthorizationCode() string {
+	if x != nil {
+		return x.AuthorizationCode
+	}
+	return ""
+}
+
 var File_agentaccess_proto protoreflect.FileDescriptor
 
 const file_agentaccess_proto_rawDesc = "" +
@@ -3375,7 +3692,27 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\x13active_subscription\x18\x02 \x01(\bR\x12activeSubscription\"R\n" +
 	"\x12DevSessionResponse\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12#\n" +
-	"\rsession_token\x18\x02 \x01(\tR\fsessionToken*\xf1\x01\n" +
+	"\rsession_token\x18\x02 \x01(\tR\fsessionToken\"R\n" +
+	"\x11EntitlementStatus\x12\x16\n" +
+	"\x06active\x18\x01 \x01(\bR\x06active\x12%\n" +
+	"\x0eentitled_until\x18\x02 \x01(\x03R\rentitledUntil\"\x96\x01\n" +
+	"\x10AppleAuthRequest\x12%\n" +
+	"\x0eidentity_token\x18\x01 \x01(\tR\ridentityToken\x12\x1f\n" +
+	"\vdevice_name\x18\x02 \x01(\tR\n" +
+	"deviceName\x12:\n" +
+	"\bplatform\x18\x03 \x01(\x0e2\x1e.agentaccess.v1.DevicePlatformR\bplatform\"\xca\x01\n" +
+	"\x11AppleAuthResponse\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x124\n" +
+	"\x06device\x18\x02 \x01(\v2\x1c.agentaccess.v1.DeviceRecordR\x06device\x12!\n" +
+	"\fdevice_token\x18\x03 \x01(\tR\vdeviceToken\x12C\n" +
+	"\ventitlement\x18\x04 \x01(\v2!.agentaccess.v1.EntitlementStatusR\ventitlement\"7\n" +
+	"\x16UpdateAPNsTokenRequest\x12\x1d\n" +
+	"\n" +
+	"apns_token\x18\x01 \x01(\tR\tapnsToken\"X\n" +
+	" VerifyAppStoreTransactionRequest\x124\n" +
+	"\x16signed_transaction_jws\x18\x01 \x01(\tR\x14signedTransactionJws\"E\n" +
+	"\x14DeleteAccountRequest\x12-\n" +
+	"\x12authorization_code\x18\x01 \x01(\tR\x11authorizationCode*\xf1\x01\n" +
 	"\fRequestState\x12\x1d\n" +
 	"\x19REQUEST_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15REQUEST_STATE_PENDING\x10\x01\x12\x19\n" +
@@ -3429,58 +3766,64 @@ func file_agentaccess_proto_rawDescGZIP() []byte {
 }
 
 var file_agentaccess_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_agentaccess_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_agentaccess_proto_msgTypes = make([]protoimpl.MessageInfo, 50)
 var file_agentaccess_proto_goTypes = []any{
-	(RequestState)(0),                  // 0: agentaccess.v1.RequestState
-	(FrameDirection)(0),                // 1: agentaccess.v1.FrameDirection
-	(CommandOutcome)(0),                // 2: agentaccess.v1.CommandOutcome
-	(ErrorCode)(0),                     // 3: agentaccess.v1.ErrorCode
-	(DevicePlatform)(0),                // 4: agentaccess.v1.DevicePlatform
-	(MacPresenceStatus)(0),             // 5: agentaccess.v1.MacPresenceStatus
-	(*ErrorResponse)(nil),              // 6: agentaccess.v1.ErrorResponse
-	(*EncryptedEnvelope)(nil),          // 7: agentaccess.v1.EncryptedEnvelope
-	(*GitRepo)(nil),                    // 8: agentaccess.v1.GitRepo
-	(*Directory)(nil),                  // 9: agentaccess.v1.Directory
-	(*Project)(nil),                    // 10: agentaccess.v1.Project
-	(*AgentCaller)(nil),                // 11: agentaccess.v1.AgentCaller
-	(*UnidentifiedCaller)(nil),         // 12: agentaccess.v1.UnidentifiedCaller
-	(*Requester)(nil),                  // 13: agentaccess.v1.Requester
-	(*RequestPayload)(nil),             // 14: agentaccess.v1.RequestPayload
-	(*PairingSecretPayload)(nil),       // 15: agentaccess.v1.PairingSecretPayload
-	(*StartCommand)(nil),               // 16: agentaccess.v1.StartCommand
-	(*TerminalResize)(nil),             // 17: agentaccess.v1.TerminalResize
-	(*TerminalOutput)(nil),             // 18: agentaccess.v1.TerminalOutput
-	(*StdinInput)(nil),                 // 19: agentaccess.v1.StdinInput
-	(*CapturedURL)(nil),                // 20: agentaccess.v1.CapturedURL
-	(*HTTPHeader)(nil),                 // 21: agentaccess.v1.HTTPHeader
-	(*LoopbackHTTPRequest)(nil),        // 22: agentaccess.v1.LoopbackHTTPRequest
-	(*LoopbackHTTPResponse)(nil),       // 23: agentaccess.v1.LoopbackHTTPResponse
-	(*CommandExited)(nil),              // 24: agentaccess.v1.CommandExited
-	(*AbortAttempt)(nil),               // 25: agentaccess.v1.AbortAttempt
-	(*SessionFrame)(nil),               // 26: agentaccess.v1.SessionFrame
-	(*WireFrame)(nil),                  // 27: agentaccess.v1.WireFrame
-	(*AuthRequestRecord)(nil),          // 28: agentaccess.v1.AuthRequestRecord
-	(*CreateRequestRequest)(nil),       // 29: agentaccess.v1.CreateRequestRequest
-	(*ListRequestsResponse)(nil),       // 30: agentaccess.v1.ListRequestsResponse
-	(*ReadyRequest)(nil),               // 31: agentaccess.v1.ReadyRequest
-	(*ReadyResponse)(nil),              // 32: agentaccess.v1.ReadyResponse
-	(*SnoozeRequest)(nil),              // 33: agentaccess.v1.SnoozeRequest
-	(*RegisterAccountKeyRequest)(nil),  // 34: agentaccess.v1.RegisterAccountKeyRequest
-	(*RegisterAccountKeyResponse)(nil), // 35: agentaccess.v1.RegisterAccountKeyResponse
-	(*DeviceRecord)(nil),               // 36: agentaccess.v1.DeviceRecord
-	(*HostRecord)(nil),                 // 37: agentaccess.v1.HostRecord
-	(*RegisterDeviceRequest)(nil),      // 38: agentaccess.v1.RegisterDeviceRequest
-	(*RegisterDeviceResponse)(nil),     // 39: agentaccess.v1.RegisterDeviceResponse
-	(*ListDevicesResponse)(nil),        // 40: agentaccess.v1.ListDevicesResponse
-	(*UpdatePresenceRequest)(nil),      // 41: agentaccess.v1.UpdatePresenceRequest
-	(*PairingInitRequest)(nil),         // 42: agentaccess.v1.PairingInitRequest
-	(*PairingInitResponse)(nil),        // 43: agentaccess.v1.PairingInitResponse
-	(*PairingSessionView)(nil),         // 44: agentaccess.v1.PairingSessionView
-	(*PairingApproveRequest)(nil),      // 45: agentaccess.v1.PairingApproveRequest
-	(*PairingApproveResponse)(nil),     // 46: agentaccess.v1.PairingApproveResponse
-	(*PairingPollResponse)(nil),        // 47: agentaccess.v1.PairingPollResponse
-	(*DevSessionRequest)(nil),          // 48: agentaccess.v1.DevSessionRequest
-	(*DevSessionResponse)(nil),         // 49: agentaccess.v1.DevSessionResponse
+	(RequestState)(0),                        // 0: agentaccess.v1.RequestState
+	(FrameDirection)(0),                      // 1: agentaccess.v1.FrameDirection
+	(CommandOutcome)(0),                      // 2: agentaccess.v1.CommandOutcome
+	(ErrorCode)(0),                           // 3: agentaccess.v1.ErrorCode
+	(DevicePlatform)(0),                      // 4: agentaccess.v1.DevicePlatform
+	(MacPresenceStatus)(0),                   // 5: agentaccess.v1.MacPresenceStatus
+	(*ErrorResponse)(nil),                    // 6: agentaccess.v1.ErrorResponse
+	(*EncryptedEnvelope)(nil),                // 7: agentaccess.v1.EncryptedEnvelope
+	(*GitRepo)(nil),                          // 8: agentaccess.v1.GitRepo
+	(*Directory)(nil),                        // 9: agentaccess.v1.Directory
+	(*Project)(nil),                          // 10: agentaccess.v1.Project
+	(*AgentCaller)(nil),                      // 11: agentaccess.v1.AgentCaller
+	(*UnidentifiedCaller)(nil),               // 12: agentaccess.v1.UnidentifiedCaller
+	(*Requester)(nil),                        // 13: agentaccess.v1.Requester
+	(*RequestPayload)(nil),                   // 14: agentaccess.v1.RequestPayload
+	(*PairingSecretPayload)(nil),             // 15: agentaccess.v1.PairingSecretPayload
+	(*StartCommand)(nil),                     // 16: agentaccess.v1.StartCommand
+	(*TerminalResize)(nil),                   // 17: agentaccess.v1.TerminalResize
+	(*TerminalOutput)(nil),                   // 18: agentaccess.v1.TerminalOutput
+	(*StdinInput)(nil),                       // 19: agentaccess.v1.StdinInput
+	(*CapturedURL)(nil),                      // 20: agentaccess.v1.CapturedURL
+	(*HTTPHeader)(nil),                       // 21: agentaccess.v1.HTTPHeader
+	(*LoopbackHTTPRequest)(nil),              // 22: agentaccess.v1.LoopbackHTTPRequest
+	(*LoopbackHTTPResponse)(nil),             // 23: agentaccess.v1.LoopbackHTTPResponse
+	(*CommandExited)(nil),                    // 24: agentaccess.v1.CommandExited
+	(*AbortAttempt)(nil),                     // 25: agentaccess.v1.AbortAttempt
+	(*SessionFrame)(nil),                     // 26: agentaccess.v1.SessionFrame
+	(*WireFrame)(nil),                        // 27: agentaccess.v1.WireFrame
+	(*AuthRequestRecord)(nil),                // 28: agentaccess.v1.AuthRequestRecord
+	(*CreateRequestRequest)(nil),             // 29: agentaccess.v1.CreateRequestRequest
+	(*ListRequestsResponse)(nil),             // 30: agentaccess.v1.ListRequestsResponse
+	(*ReadyRequest)(nil),                     // 31: agentaccess.v1.ReadyRequest
+	(*ReadyResponse)(nil),                    // 32: agentaccess.v1.ReadyResponse
+	(*SnoozeRequest)(nil),                    // 33: agentaccess.v1.SnoozeRequest
+	(*RegisterAccountKeyRequest)(nil),        // 34: agentaccess.v1.RegisterAccountKeyRequest
+	(*RegisterAccountKeyResponse)(nil),       // 35: agentaccess.v1.RegisterAccountKeyResponse
+	(*DeviceRecord)(nil),                     // 36: agentaccess.v1.DeviceRecord
+	(*HostRecord)(nil),                       // 37: agentaccess.v1.HostRecord
+	(*RegisterDeviceRequest)(nil),            // 38: agentaccess.v1.RegisterDeviceRequest
+	(*RegisterDeviceResponse)(nil),           // 39: agentaccess.v1.RegisterDeviceResponse
+	(*ListDevicesResponse)(nil),              // 40: agentaccess.v1.ListDevicesResponse
+	(*UpdatePresenceRequest)(nil),            // 41: agentaccess.v1.UpdatePresenceRequest
+	(*PairingInitRequest)(nil),               // 42: agentaccess.v1.PairingInitRequest
+	(*PairingInitResponse)(nil),              // 43: agentaccess.v1.PairingInitResponse
+	(*PairingSessionView)(nil),               // 44: agentaccess.v1.PairingSessionView
+	(*PairingApproveRequest)(nil),            // 45: agentaccess.v1.PairingApproveRequest
+	(*PairingApproveResponse)(nil),           // 46: agentaccess.v1.PairingApproveResponse
+	(*PairingPollResponse)(nil),              // 47: agentaccess.v1.PairingPollResponse
+	(*DevSessionRequest)(nil),                // 48: agentaccess.v1.DevSessionRequest
+	(*DevSessionResponse)(nil),               // 49: agentaccess.v1.DevSessionResponse
+	(*EntitlementStatus)(nil),                // 50: agentaccess.v1.EntitlementStatus
+	(*AppleAuthRequest)(nil),                 // 51: agentaccess.v1.AppleAuthRequest
+	(*AppleAuthResponse)(nil),                // 52: agentaccess.v1.AppleAuthResponse
+	(*UpdateAPNsTokenRequest)(nil),           // 53: agentaccess.v1.UpdateAPNsTokenRequest
+	(*VerifyAppStoreTransactionRequest)(nil), // 54: agentaccess.v1.VerifyAppStoreTransactionRequest
+	(*DeleteAccountRequest)(nil),             // 55: agentaccess.v1.DeleteAccountRequest
 }
 var file_agentaccess_proto_depIdxs = []int32{
 	3,  // 0: agentaccess.v1.ErrorResponse.code:type_name -> agentaccess.v1.ErrorCode
@@ -3516,11 +3859,14 @@ var file_agentaccess_proto_depIdxs = []int32{
 	37, // 30: agentaccess.v1.ListDevicesResponse.hosts:type_name -> agentaccess.v1.HostRecord
 	5,  // 31: agentaccess.v1.UpdatePresenceRequest.status:type_name -> agentaccess.v1.MacPresenceStatus
 	37, // 32: agentaccess.v1.PairingApproveResponse.host:type_name -> agentaccess.v1.HostRecord
-	33, // [33:33] is the sub-list for method output_type
-	33, // [33:33] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	4,  // 33: agentaccess.v1.AppleAuthRequest.platform:type_name -> agentaccess.v1.DevicePlatform
+	36, // 34: agentaccess.v1.AppleAuthResponse.device:type_name -> agentaccess.v1.DeviceRecord
+	50, // 35: agentaccess.v1.AppleAuthResponse.entitlement:type_name -> agentaccess.v1.EntitlementStatus
+	36, // [36:36] is the sub-list for method output_type
+	36, // [36:36] is the sub-list for method input_type
+	36, // [36:36] is the sub-list for extension type_name
+	36, // [36:36] is the sub-list for extension extendee
+	0,  // [0:36] is the sub-list for field type_name
 }
 
 func init() { file_agentaccess_proto_init() }
@@ -3557,7 +3903,7 @@ func file_agentaccess_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agentaccess_proto_rawDesc), len(file_agentaccess_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   44,
+			NumMessages:   50,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

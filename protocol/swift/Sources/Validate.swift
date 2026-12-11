@@ -144,16 +144,14 @@ private final class WireOneofState {
 private func validateWireOneofs(data: Data, messageName: String) throws {
     let bytes = [UInt8](data)
     let state = WireOneofState()
-    try validateWireOneofs(bytes: bytes[...], messageName: messageName, state: state, stopGroupField: nil)
+    try validateWireOneofs(bytes: bytes[...], messageName: messageName, state: state)
 }
 
-@discardableResult
 private func validateWireOneofs(
     bytes: ArraySlice<UInt8>,
     messageName: String,
-    state: WireOneofState,
-    stopGroupField: Int?
-) throws -> ArraySlice<UInt8>.Index {
+    state: WireOneofState
+) throws {
     let schema = WireOneofSchema.byMessageName[messageName]
     var idx = bytes.startIndex
     let end = bytes.endIndex
@@ -167,11 +165,8 @@ private func validateWireOneofs(
         }
         let fieldNumber = Int(fieldNumber64)
 
-        if wireType == 4 {
-            guard let expectedGroup = stopGroupField, expectedGroup == fieldNumber else {
-                throw ProtocolValidationError("decode protobuf: unexpected end-group tag")
-            }
-            return idx
+        if wireType == 3 || wireType == 4 {
+            throw ProtocolValidationError("decode protobuf: group wire type \(wireType) is not permitted")
         }
 
         if let oneofIndex = schema?.oneofByField[fieldNumber] {
@@ -208,15 +203,8 @@ private func validateWireOneofs(
                     state.children[fieldNumber] = created
                     childState = created
                 }
-                try validateWireOneofs(bytes: subSlice, messageName: child.messageName, state: childState, stopGroupField: nil)
+                try validateWireOneofs(bytes: subSlice, messageName: child.messageName, state: childState)
             }
-        case 3:
-            idx = try validateWireOneofs(
-                bytes: bytes[idx..<end],
-                messageName: "",
-                state: WireOneofState(),
-                stopGroupField: fieldNumber
-            )
         case 5:
             guard end - idx >= 4 else {
                 throw ProtocolValidationError("decode protobuf: truncated 32-bit field")
@@ -226,11 +214,6 @@ private func validateWireOneofs(
             throw ProtocolValidationError("decode protobuf: invalid wire type \(wireType)")
         }
     }
-
-    if stopGroupField != nil {
-        throw ProtocolValidationError("decode protobuf: unterminated group")
-    }
-    return idx
 }
 
 private func readVarint(bytes: ArraySlice<UInt8>, idx: inout ArraySlice<UInt8>.Index) throws -> UInt64 {
@@ -755,6 +738,54 @@ public func validateListDevicesResponse(_ r: Agentaccess_V1_ListDevicesResponse)
             throw ProtocolValidationError("hosts[\(i)]: \(error)")
         }
     }
+}
+
+public func validateEntitlementStatus(_ e: Agentaccess_V1_EntitlementStatus) throws {
+    try StrictProtobuf.checkNoUnknownFields(e)
+    guard e.entitledUntil >= 0 else {
+        throw ProtocolValidationError("entitled_until must be >= 0")
+    }
+    if e.active {
+        guard e.entitledUntil > 0 else {
+            throw ProtocolValidationError("entitled_until must be > 0 when active")
+        }
+    }
+}
+
+public func validateAppleAuthRequest(_ r: Agentaccess_V1_AppleAuthRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("identity_token", r.identityToken)
+    try requireNonEmpty("device_name", r.deviceName)
+    try validateDevicePlatform(r.platform)
+}
+
+public func validateAppleAuthResponse(_ r: Agentaccess_V1_AppleAuthResponse) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("user_id", r.userID)
+    guard r.hasDevice else {
+        throw ProtocolValidationError("device record is required")
+    }
+    try validateDeviceRecord(r.device)
+    try requireNonEmpty("device_token", r.deviceToken)
+    guard r.hasEntitlement else {
+        throw ProtocolValidationError("entitlement status is required")
+    }
+    try validateEntitlementStatus(r.entitlement)
+}
+
+public func validateUpdateAPNsTokenRequest(_ r: Agentaccess_V1_UpdateAPNsTokenRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("apns_token", r.apnsToken)
+}
+
+public func validateVerifyAppStoreTransactionRequest(_ r: Agentaccess_V1_VerifyAppStoreTransactionRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("signed_transaction_jws", r.signedTransactionJws)
+}
+
+public func validateDeleteAccountRequest(_ r: Agentaccess_V1_DeleteAccountRequest) throws {
+    try StrictProtobuf.checkNoUnknownFields(r)
+    try requireNonEmpty("authorization_code", r.authorizationCode)
 }
 
 public func isTerminalState(_ s: Agentaccess_V1_RequestState) -> Bool {

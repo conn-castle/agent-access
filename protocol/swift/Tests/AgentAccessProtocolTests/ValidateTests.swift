@@ -168,6 +168,37 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     }
 }
 
+@Test func strictProtobufRejectsWireGroupTags() throws {
+    let deepStartGroup = Data(repeating: 0x0B, count: 5000)
+    let singleStartGroup = Data([0x0B])
+    let singleEndGroup = Data([0x0C])
+
+    let valid = makeValidRequestPayload()
+    let validRaw = try valid.serializedData()
+    let reqWithGroup = validRaw + makeVarintTag(fieldNumber: 99, wireType: 3)
+
+    var baseNoProj = valid
+    baseNoProj.clearProject()
+    var nestedProjectGroup = try baseNoProj.serializedData()
+    appendLengthDelimited(fieldNumber: 3, payload: deepStartGroup, to: &nestedProjectGroup)
+
+    for payload in [deepStartGroup, singleStartGroup, singleEndGroup, reqWithGroup, nestedProjectGroup] {
+        #expect(throws: ProtocolValidationError.self) {
+            _ = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: payload, validate: validateRequestPayload)
+        }
+    }
+
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: deepStartGroup) {
+            try validateSessionFrame($0, dir: .appToHost)
+        }
+    }
+
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try StrictProtobuf.decode(Agentaccess_V1_WireFrame.self, from: deepStartGroup, validate: validateWireFrame)
+    }
+}
+
 @Test func wireFrameAndSessionFrameNoncesAndResponses() throws {
     let hostNonce = Data(repeating: 0xAA, count: 32)
     let appNonce = Data(repeating: 0xBB, count: 32)
@@ -223,4 +254,241 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     badURL.url = "http://"
     badURL.source = "shim"
     #expect(throws: Error.self) { try validateCapturedURL(badURL) }
+}
+
+@Test func phase2And3MessagesValidationAndStrictDecode() throws {
+    var unknownField = Data()
+    appendLengthDelimited(fieldNumber: 99, payload: Data("unknown".utf8), to: &unknownField)
+
+    // 1. EntitlementStatus
+    var inactiveZero = Agentaccess_V1_EntitlementStatus()
+    inactiveZero.active = false
+    inactiveZero.entitledUntil = 0
+    try validateEntitlementStatus(inactiveZero)
+
+    var inactivePast = Agentaccess_V1_EntitlementStatus()
+    inactivePast.active = false
+    inactivePast.entitledUntil = 1_700_000_000
+    try validateEntitlementStatus(inactivePast)
+
+    var active = Agentaccess_V1_EntitlementStatus()
+    active.active = true
+    active.entitledUntil = 1_700_086_400
+    let activeRaw = try active.serializedData()
+    let decodedActive = try StrictProtobuf.decode(
+        Agentaccess_V1_EntitlementStatus.self,
+        from: activeRaw,
+        validate: validateEntitlementStatus
+    )
+    #expect(decodedActive == active)
+
+    var activeZero = Agentaccess_V1_EntitlementStatus()
+    activeZero.active = true
+    activeZero.entitledUntil = 0
+    #expect(throws: Error.self) { try validateEntitlementStatus(activeZero) }
+
+    var activeNegative = Agentaccess_V1_EntitlementStatus()
+    activeNegative.active = true
+    activeNegative.entitledUntil = -1
+    #expect(throws: Error.self) { try validateEntitlementStatus(activeNegative) }
+
+    var inactiveNegative = Agentaccess_V1_EntitlementStatus()
+    inactiveNegative.active = false
+    inactiveNegative.entitledUntil = -10
+    #expect(throws: Error.self) { try validateEntitlementStatus(inactiveNegative) }
+
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_EntitlementStatus.self,
+            from: activeRaw + unknownField,
+            validate: validateEntitlementStatus
+        )
+    }
+
+    // 2. AppleAuthRequest
+    for platform in [Agentaccess_V1_DevicePlatform.macos, .ios, .ipados] {
+        var req = Agentaccess_V1_AppleAuthRequest()
+        req.identityToken = "id-token-jwt"
+        req.deviceName = "iPhone 16 Pro"
+        req.platform = platform
+        let raw = try req.serializedData()
+        let decoded = try StrictProtobuf.decode(
+            Agentaccess_V1_AppleAuthRequest.self,
+            from: raw,
+            validate: validateAppleAuthRequest
+        )
+        #expect(decoded == req)
+    }
+
+    var badTokenReq = Agentaccess_V1_AppleAuthRequest()
+    badTokenReq.identityToken = "  "
+    badTokenReq.deviceName = "Mac"
+    badTokenReq.platform = .macos
+    #expect(throws: Error.self) { try validateAppleAuthRequest(badTokenReq) }
+
+    var badDeviceNameReq = Agentaccess_V1_AppleAuthRequest()
+    badDeviceNameReq.identityToken = "tok"
+    badDeviceNameReq.deviceName = ""
+    badDeviceNameReq.platform = .ios
+    #expect(throws: Error.self) { try validateAppleAuthRequest(badDeviceNameReq) }
+
+    var unspecifiedPlatformReq = Agentaccess_V1_AppleAuthRequest()
+    unspecifiedPlatformReq.identityToken = "tok"
+    unspecifiedPlatformReq.deviceName = "Mac"
+    unspecifiedPlatformReq.platform = .unspecified
+    #expect(throws: Error.self) { try validateAppleAuthRequest(unspecifiedPlatformReq) }
+
+    var unknownEnumPlatformReq = Agentaccess_V1_AppleAuthRequest()
+    unknownEnumPlatformReq.identityToken = "tok"
+    unknownEnumPlatformReq.deviceName = "Mac"
+    unknownEnumPlatformReq.platform = .UNRECOGNIZED(99)
+    #expect(throws: Error.self) { try validateAppleAuthRequest(unknownEnumPlatformReq) }
+    let unknownEnumRaw = try unknownEnumPlatformReq.serializedData()
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_AppleAuthRequest.self,
+            from: unknownEnumRaw,
+            validate: validateAppleAuthRequest
+        )
+    }
+
+    var validAppleReq = Agentaccess_V1_AppleAuthRequest()
+    validAppleReq.identityToken = "tok"
+    validAppleReq.deviceName = "Mac"
+    validAppleReq.platform = .macos
+    let validAppleReqRaw = try validAppleReq.serializedData()
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_AppleAuthRequest.self,
+            from: validAppleReqRaw + unknownField,
+            validate: validateAppleAuthRequest
+        )
+    }
+
+    // 3. AppleAuthResponse
+    var dev = Agentaccess_V1_DeviceRecord()
+    dev.id = "dev-1"
+    dev.name = "iPhone"
+    dev.platform = .ios
+    dev.createdAt = 1_700_000_000
+
+    var resp = Agentaccess_V1_AppleAuthResponse()
+    resp.userID = "user-uuid-1"
+    resp.device = dev
+    resp.deviceToken = "dev-token-1"
+    resp.entitlement = active
+
+    let respRaw = try resp.serializedData()
+    let decodedResp = try StrictProtobuf.decode(
+        Agentaccess_V1_AppleAuthResponse.self,
+        from: respRaw,
+        validate: validateAppleAuthResponse
+    )
+    #expect(decodedResp == resp)
+
+    var badUserResp = resp
+    badUserResp.userID = " "
+    #expect(throws: Error.self) { try validateAppleAuthResponse(badUserResp) }
+
+    var missingDeviceResp = resp
+    missingDeviceResp.clearDevice()
+    #expect(throws: Error.self) { try validateAppleAuthResponse(missingDeviceResp) }
+
+    var badDeviceResp = resp
+    badDeviceResp.device.id = ""
+    #expect(throws: Error.self) { try validateAppleAuthResponse(badDeviceResp) }
+
+    var badDeviceTokenResp = resp
+    badDeviceTokenResp.deviceToken = "\t"
+    #expect(throws: Error.self) { try validateAppleAuthResponse(badDeviceTokenResp) }
+
+    var missingEntitlementResp = resp
+    missingEntitlementResp.clearEntitlement()
+    #expect(throws: Error.self) { try validateAppleAuthResponse(missingEntitlementResp) }
+    let missingEntitlementRaw = try missingEntitlementResp.serializedData()
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_AppleAuthResponse.self,
+            from: missingEntitlementRaw,
+            validate: validateAppleAuthResponse
+        )
+    }
+
+    var badEntitlementResp = resp
+    badEntitlementResp.entitlement = activeZero
+    #expect(throws: Error.self) { try validateAppleAuthResponse(badEntitlementResp) }
+
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_AppleAuthResponse.self,
+            from: respRaw + unknownField,
+            validate: validateAppleAuthResponse
+        )
+    }
+
+    // 4. UpdateAPNsTokenRequest
+    var apnsReq = Agentaccess_V1_UpdateAPNsTokenRequest()
+    apnsReq.apnsToken = "deadbeef"
+    let apnsRaw = try apnsReq.serializedData()
+    let decodedAPNs = try StrictProtobuf.decode(
+        Agentaccess_V1_UpdateAPNsTokenRequest.self,
+        from: apnsRaw,
+        validate: validateUpdateAPNsTokenRequest
+    )
+    #expect(decodedAPNs == apnsReq)
+
+    var emptyAPNs = Agentaccess_V1_UpdateAPNsTokenRequest()
+    emptyAPNs.apnsToken = "  "
+    #expect(throws: Error.self) { try validateUpdateAPNsTokenRequest(emptyAPNs) }
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_UpdateAPNsTokenRequest.self,
+            from: apnsRaw + unknownField,
+            validate: validateUpdateAPNsTokenRequest
+        )
+    }
+
+    // 5. VerifyAppStoreTransactionRequest
+    var verifyReq = Agentaccess_V1_VerifyAppStoreTransactionRequest()
+    verifyReq.signedTransactionJws = "eyJhbGciOiJFUzI1NiJ9.payload.sig"
+    let verifyRaw = try verifyReq.serializedData()
+    let decodedVerify = try StrictProtobuf.decode(
+        Agentaccess_V1_VerifyAppStoreTransactionRequest.self,
+        from: verifyRaw,
+        validate: validateVerifyAppStoreTransactionRequest
+    )
+    #expect(decodedVerify == verifyReq)
+
+    var emptyVerify = Agentaccess_V1_VerifyAppStoreTransactionRequest()
+    emptyVerify.signedTransactionJws = ""
+    #expect(throws: Error.self) { try validateVerifyAppStoreTransactionRequest(emptyVerify) }
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_VerifyAppStoreTransactionRequest.self,
+            from: verifyRaw + unknownField,
+            validate: validateVerifyAppStoreTransactionRequest
+        )
+    }
+
+    // 6. DeleteAccountRequest
+    var delReq = Agentaccess_V1_DeleteAccountRequest()
+    delReq.authorizationCode = "c123456"
+    let delRaw = try delReq.serializedData()
+    let decodedDel = try StrictProtobuf.decode(
+        Agentaccess_V1_DeleteAccountRequest.self,
+        from: delRaw,
+        validate: validateDeleteAccountRequest
+    )
+    #expect(decodedDel == delReq)
+
+    var emptyDel = Agentaccess_V1_DeleteAccountRequest()
+    emptyDel.authorizationCode = "\n"
+    #expect(throws: Error.self) { try validateDeleteAccountRequest(emptyDel) }
+    #expect(throws: Error.self) {
+        _ = try StrictProtobuf.decode(
+            Agentaccess_V1_DeleteAccountRequest.self,
+            from: delRaw + unknownField,
+            validate: validateDeleteAccountRequest
+        )
+    }
 }

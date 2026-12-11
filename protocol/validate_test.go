@@ -244,6 +244,71 @@ func TestUnmarshalStrictRejectsDuplicateOrConflictingOneofs(t *testing.T) {
 	}
 }
 
+func TestUnmarshalStrictRejectsWireGroupTags(t *testing.T) {
+	deepStartGroup := bytes.Repeat([]byte{0x0B}, 5000)
+	singleStartGroup := []byte{0x0B}
+	singleEndGroup := []byte{0x0C}
+
+	validReqRaw, err := proto.Marshal(validRequestPayload())
+	if err != nil {
+		t.Fatalf("marshal validRequestPayload: %v", err)
+	}
+	reqWithGroup := append(append([]byte{}, validReqRaw...), protowire.AppendTag(nil, 99, protowire.StartGroupType)...)
+
+	baseReq := validRequestPayload()
+	baseReq.Project = nil
+	baseReqRaw, err := proto.Marshal(baseReq)
+	if err != nil {
+		t.Fatalf("marshal baseReq: %v", err)
+	}
+	nestedProjectGroup := append([]byte{}, baseReqRaw...)
+	nestedProjectGroup = protowire.AppendTag(nestedProjectGroup, 3, protowire.BytesType)
+	nestedProjectGroup = protowire.AppendBytes(nestedProjectGroup, deepStartGroup)
+
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		fn   func([]byte) error
+	}{
+		{"deep 5000 StartGroup on RequestPayload", deepStartGroup, func(b []byte) error {
+			var m pb.RequestPayload
+			return UnmarshalStrict(b, &m, ValidateRequestPayload)
+		}},
+		{"single StartGroup on RequestPayload", singleStartGroup, func(b []byte) error {
+			var m pb.RequestPayload
+			return UnmarshalStrict(b, &m, ValidateRequestPayload)
+		}},
+		{"single EndGroup on RequestPayload", singleEndGroup, func(b []byte) error {
+			var m pb.RequestPayload
+			return UnmarshalStrict(b, &m, ValidateRequestPayload)
+		}},
+		{"valid prefix + StartGroup on RequestPayload", reqWithGroup, func(b []byte) error {
+			var m pb.RequestPayload
+			return UnmarshalStrict(b, &m, ValidateRequestPayload)
+		}},
+		{"nested 5000 StartGroup inside Project", nestedProjectGroup, func(b []byte) error {
+			var m pb.RequestPayload
+			return UnmarshalStrict(b, &m, ValidateRequestPayload)
+		}},
+		{"deep 5000 StartGroup on SessionFrame", deepStartGroup, func(b []byte) error {
+			var m pb.SessionFrame
+			return UnmarshalStrict(b, &m, func(f *pb.SessionFrame) error {
+				return ValidateSessionFrame(f, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST)
+			})
+		}},
+		{"deep 5000 StartGroup on WireFrame", deepStartGroup, func(b []byte) error {
+			var m pb.WireFrame
+			return UnmarshalStrict(b, &m, ValidateWireFrame)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(tc.raw); err == nil {
+				t.Fatalf("expected UnmarshalStrict to reject %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestValidateWireAndSessionFrames(t *testing.T) {
 	env := &pb.EncryptedEnvelope{
 		Version:    EnvelopeVersionV1,
@@ -950,5 +1015,225 @@ func TestValidateRegisterAccountKeyRequest(t *testing.T) {
 		if err := ValidateRegisterAccountKeyRequest(tc.req); err == nil {
 			t.Fatalf("ValidateRegisterAccountKeyRequest(%s) expected error", tc.name)
 		}
+	}
+}
+
+func TestValidatePhase2And3Messages(t *testing.T) {
+	// EntitlementStatus
+	for _, valid := range []*pb.EntitlementStatus{
+		{Active: false, EntitledUntil: 0},
+		{Active: false, EntitledUntil: 1700000000},
+		{Active: true, EntitledUntil: 1700000000},
+	} {
+		if err := ValidateEntitlementStatus(valid); err != nil {
+			t.Fatalf("expected valid EntitlementStatus (%+v), got %v", valid, err)
+		}
+		raw, err := proto.Marshal(valid)
+		if err != nil {
+			t.Fatalf("marshal EntitlementStatus: %v", err)
+		}
+		var decoded pb.EntitlementStatus
+		if err := UnmarshalStrict(raw, &decoded, ValidateEntitlementStatus); err != nil {
+			t.Fatalf("expected strict unmarshal of EntitlementStatus to succeed, got %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		status *pb.EntitlementStatus
+	}{
+		{"nil", nil},
+		{"active with zero entitled_until", &pb.EntitlementStatus{Active: true, EntitledUntil: 0}},
+		{"active with negative entitled_until", &pb.EntitlementStatus{Active: true, EntitledUntil: -1}},
+		{"inactive with negative entitled_until", &pb.EntitlementStatus{Active: false, EntitledUntil: -10}},
+	} {
+		if err := ValidateEntitlementStatus(tc.status); err == nil {
+			t.Fatalf("ValidateEntitlementStatus(%s) expected error", tc.name)
+		}
+	}
+
+	// AppleAuthRequest
+	for _, plat := range []pb.DevicePlatform{
+		pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+		pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		pb.DevicePlatform_DEVICE_PLATFORM_IPADOS,
+	} {
+		req := &pb.AppleAuthRequest{
+			IdentityToken: "id-token-jwt",
+			DeviceName:    "iPhone 16 Pro",
+			Platform:      plat,
+		}
+		if err := ValidateAppleAuthRequest(req); err != nil {
+			t.Fatalf("expected valid AppleAuthRequest (%v), got %v", plat, err)
+		}
+		raw, err := proto.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal AppleAuthRequest: %v", err)
+		}
+		var decoded pb.AppleAuthRequest
+		if err := UnmarshalStrict(raw, &decoded, ValidateAppleAuthRequest); err != nil {
+			t.Fatalf("expected strict unmarshal of AppleAuthRequest to succeed, got %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		req  *pb.AppleAuthRequest
+	}{
+		{"nil", nil},
+		{"empty identity_token", &pb.AppleAuthRequest{IdentityToken: "  ", DeviceName: "iPhone", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS}},
+		{"empty device_name", &pb.AppleAuthRequest{IdentityToken: "tok", DeviceName: "", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS}},
+		{"unspecified platform", &pb.AppleAuthRequest{IdentityToken: "tok", DeviceName: "iPhone", Platform: pb.DevicePlatform_DEVICE_PLATFORM_UNSPECIFIED}},
+		{"unknown platform", &pb.AppleAuthRequest{IdentityToken: "tok", DeviceName: "iPhone", Platform: pb.DevicePlatform(99)}},
+	} {
+		if err := ValidateAppleAuthRequest(tc.req); err == nil {
+			t.Fatalf("ValidateAppleAuthRequest(%s) expected error", tc.name)
+		}
+	}
+
+	// AppleAuthResponse
+	validDev := &pb.DeviceRecord{
+		Id:        "dev-1",
+		Name:      "iPhone",
+		Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		CreatedAt: 1700000000,
+	}
+	validEnt := &pb.EntitlementStatus{Active: true, EntitledUntil: 1700086400}
+	validAuthResp := &pb.AppleAuthResponse{
+		UserId:      "user-uuid-1",
+		Device:      validDev,
+		DeviceToken: "dev-token-1",
+		Entitlement: validEnt,
+	}
+	if err := ValidateAppleAuthResponse(validAuthResp); err != nil {
+		t.Fatalf("expected valid AppleAuthResponse, got %v", err)
+	}
+	authRespRaw, err := proto.Marshal(validAuthResp)
+	if err != nil {
+		t.Fatalf("marshal AppleAuthResponse: %v", err)
+	}
+	var decodedAuthResp pb.AppleAuthResponse
+	if err := UnmarshalStrict(authRespRaw, &decodedAuthResp, ValidateAppleAuthResponse); err != nil {
+		t.Fatalf("expected strict unmarshal of AppleAuthResponse to succeed, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		resp *pb.AppleAuthResponse
+	}{
+		{"nil", nil},
+		{"empty user_id", &pb.AppleAuthResponse{UserId: " ", Device: validDev, DeviceToken: "tok", Entitlement: validEnt}},
+		{"nil device", &pb.AppleAuthResponse{UserId: "u1", Device: nil, DeviceToken: "tok", Entitlement: validEnt}},
+		{"invalid device", &pb.AppleAuthResponse{UserId: "u1", Device: &pb.DeviceRecord{Id: "", Name: "iPhone", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS, CreatedAt: 1}, DeviceToken: "tok", Entitlement: validEnt}},
+		{"empty device_token", &pb.AppleAuthResponse{UserId: "u1", Device: validDev, DeviceToken: "", Entitlement: validEnt}},
+		{"nil entitlement", &pb.AppleAuthResponse{UserId: "u1", Device: validDev, DeviceToken: "tok", Entitlement: nil}},
+		{"invalid entitlement", &pb.AppleAuthResponse{UserId: "u1", Device: validDev, DeviceToken: "tok", Entitlement: &pb.EntitlementStatus{Active: true, EntitledUntil: 0}}},
+	} {
+		if err := ValidateAppleAuthResponse(tc.resp); err == nil {
+			t.Fatalf("ValidateAppleAuthResponse(%s) expected error", tc.name)
+		}
+	}
+
+	// UpdateAPNsTokenRequest
+	apnsReq := &pb.UpdateAPNsTokenRequest{ApnsToken: "deadbeef"}
+	if err := ValidateUpdateAPNsTokenRequest(apnsReq); err != nil {
+		t.Fatalf("expected valid UpdateAPNsTokenRequest, got %v", err)
+	}
+	apnsRaw, _ := proto.Marshal(apnsReq)
+	var decodedAPNs pb.UpdateAPNsTokenRequest
+	if err := UnmarshalStrict(apnsRaw, &decodedAPNs, ValidateUpdateAPNsTokenRequest); err != nil {
+		t.Fatalf("expected strict unmarshal of UpdateAPNsTokenRequest to succeed, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  *pb.UpdateAPNsTokenRequest
+	}{
+		{"nil", nil},
+		{"empty apns_token", &pb.UpdateAPNsTokenRequest{ApnsToken: ""}},
+		{"whitespace apns_token", &pb.UpdateAPNsTokenRequest{ApnsToken: "  \t "}},
+	} {
+		if err := ValidateUpdateAPNsTokenRequest(tc.req); err == nil {
+			t.Fatalf("ValidateUpdateAPNsTokenRequest(%s) expected error", tc.name)
+		}
+	}
+
+	// VerifyAppStoreTransactionRequest
+	verifyReq := &pb.VerifyAppStoreTransactionRequest{SignedTransactionJws: "eyJhbGciOiJFUzI1NiJ9.payload.sig"}
+	if err := ValidateVerifyAppStoreTransactionRequest(verifyReq); err != nil {
+		t.Fatalf("expected valid VerifyAppStoreTransactionRequest, got %v", err)
+	}
+	verifyRaw, _ := proto.Marshal(verifyReq)
+	var decodedVerify pb.VerifyAppStoreTransactionRequest
+	if err := UnmarshalStrict(verifyRaw, &decodedVerify, ValidateVerifyAppStoreTransactionRequest); err != nil {
+		t.Fatalf("expected strict unmarshal of VerifyAppStoreTransactionRequest to succeed, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  *pb.VerifyAppStoreTransactionRequest
+	}{
+		{"nil", nil},
+		{"empty signed_transaction_jws", &pb.VerifyAppStoreTransactionRequest{SignedTransactionJws: ""}},
+		{"whitespace signed_transaction_jws", &pb.VerifyAppStoreTransactionRequest{SignedTransactionJws: "   "}},
+	} {
+		if err := ValidateVerifyAppStoreTransactionRequest(tc.req); err == nil {
+			t.Fatalf("ValidateVerifyAppStoreTransactionRequest(%s) expected error", tc.name)
+		}
+	}
+
+	// DeleteAccountRequest
+	delReq := &pb.DeleteAccountRequest{AuthorizationCode: "c123456"}
+	if err := ValidateDeleteAccountRequest(delReq); err != nil {
+		t.Fatalf("expected valid DeleteAccountRequest, got %v", err)
+	}
+	delRaw, _ := proto.Marshal(delReq)
+	var decodedDel pb.DeleteAccountRequest
+	if err := UnmarshalStrict(delRaw, &decodedDel, ValidateDeleteAccountRequest); err != nil {
+		t.Fatalf("expected strict unmarshal of DeleteAccountRequest to succeed, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  *pb.DeleteAccountRequest
+	}{
+		{"nil", nil},
+		{"empty authorization_code", &pb.DeleteAccountRequest{AuthorizationCode: ""}},
+		{"whitespace authorization_code", &pb.DeleteAccountRequest{AuthorizationCode: "\n\t"}},
+	} {
+		if err := ValidateDeleteAccountRequest(tc.req); err == nil {
+			t.Fatalf("ValidateDeleteAccountRequest(%s) expected error", tc.name)
+		}
+	}
+
+	// Strict unknown field rejection across new messages
+	var unk []byte
+	unk = protowire.AppendTag(unk, 99, protowire.BytesType)
+	unk = protowire.AppendString(unk, "unknown")
+
+	entRaw, _ := proto.Marshal(validEnt)
+	var badEnt pb.EntitlementStatus
+	if err := UnmarshalStrict(append(entRaw, unk...), &badEnt, ValidateEntitlementStatus); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in EntitlementStatus")
+	}
+
+	appleReqRaw, _ := proto.Marshal(&pb.AppleAuthRequest{IdentityToken: "t", DeviceName: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS})
+	var badAppleReq pb.AppleAuthRequest
+	if err := UnmarshalStrict(append(appleReqRaw, unk...), &badAppleReq, ValidateAppleAuthRequest); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in AppleAuthRequest")
+	}
+
+	var badAuthResp pb.AppleAuthResponse
+	if err := UnmarshalStrict(append(authRespRaw, unk...), &badAuthResp, ValidateAppleAuthResponse); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in AppleAuthResponse")
+	}
+
+	var badAPNs pb.UpdateAPNsTokenRequest
+	if err := UnmarshalStrict(append(apnsRaw, unk...), &badAPNs, ValidateUpdateAPNsTokenRequest); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in UpdateAPNsTokenRequest")
+	}
+
+	var badVerify pb.VerifyAppStoreTransactionRequest
+	if err := UnmarshalStrict(append(verifyRaw, unk...), &badVerify, ValidateVerifyAppStoreTransactionRequest); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in VerifyAppStoreTransactionRequest")
+	}
+
+	var badDel pb.DeleteAccountRequest
+	if err := UnmarshalStrict(append(delRaw, unk...), &badDel, ValidateDeleteAccountRequest); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject unknown field in DeleteAccountRequest")
 	}
 }

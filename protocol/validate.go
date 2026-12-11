@@ -60,6 +60,9 @@ func validateWireOneofsWithState(data []byte, md protoreflect.MessageDescriptor,
 			return fmt.Errorf("decode protobuf: %w", protowire.ParseError(tagLen))
 		}
 		b = b[tagLen:]
+		if typ == protowire.StartGroupType || typ == protowire.EndGroupType {
+			return fmt.Errorf("decode protobuf: group wire type %d is not permitted", typ)
+		}
 		valLen := protowire.ConsumeFieldValue(num, typ, b)
 		if valLen < 0 {
 			return fmt.Errorf("decode protobuf: %w", protowire.ParseError(valLen))
@@ -826,6 +829,75 @@ func ValidateListDevicesResponse(r *pb.ListDevicesResponse) error {
 		}
 	}
 	return nil
+}
+
+// ValidateEntitlementStatus validates an EntitlementStatus payload.
+func ValidateEntitlementStatus(e *pb.EntitlementStatus) error {
+	if e == nil {
+		return errors.New("entitlement status is required")
+	}
+	if e.EntitledUntil < 0 {
+		return errors.New("entitled_until must be >= 0")
+	}
+	if e.Active && e.EntitledUntil <= 0 {
+		return errors.New("entitled_until must be > 0 when active")
+	}
+	return nil
+}
+
+// ValidateAppleAuthRequest validates POST /v1/auth/apple.
+func ValidateAppleAuthRequest(r *pb.AppleAuthRequest) error {
+	if r == nil {
+		return errors.New("apple auth request is required")
+	}
+	if err := requireNonEmpty("identity_token", r.IdentityToken); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("device_name", r.DeviceName); err != nil {
+		return err
+	}
+	return validateDevicePlatform(r.Platform)
+}
+
+// ValidateAppleAuthResponse validates POST /v1/auth/apple response.
+func ValidateAppleAuthResponse(r *pb.AppleAuthResponse) error {
+	if r == nil {
+		return errors.New("apple auth response is required")
+	}
+	if err := requireNonEmpty("user_id", r.UserId); err != nil {
+		return err
+	}
+	if err := ValidateDeviceRecord(r.Device); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("device_token", r.DeviceToken); err != nil {
+		return err
+	}
+	return ValidateEntitlementStatus(r.Entitlement)
+}
+
+// ValidateUpdateAPNsTokenRequest validates PUT /v1/devices/{id}/apns-token.
+func ValidateUpdateAPNsTokenRequest(r *pb.UpdateAPNsTokenRequest) error {
+	if r == nil {
+		return errors.New("update apns token request is required")
+	}
+	return requireNonEmpty("apns_token", r.ApnsToken)
+}
+
+// ValidateVerifyAppStoreTransactionRequest validates POST /v1/billing/appstore/verify.
+func ValidateVerifyAppStoreTransactionRequest(r *pb.VerifyAppStoreTransactionRequest) error {
+	if r == nil {
+		return errors.New("verify app store transaction request is required")
+	}
+	return requireNonEmpty("signed_transaction_jws", r.SignedTransactionJws)
+}
+
+// ValidateDeleteAccountRequest validates POST /v1/account/delete.
+func ValidateDeleteAccountRequest(r *pb.DeleteAccountRequest) error {
+	if r == nil {
+		return errors.New("delete account request is required")
+	}
+	return requireNonEmpty("authorization_code", r.AuthorizationCode)
 }
 
 // IsTerminalState reports whether s is a terminal request state.

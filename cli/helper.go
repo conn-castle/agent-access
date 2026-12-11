@@ -290,6 +290,14 @@ func normalizeLoopbackPath(p string) string {
 	return p
 }
 
+func requestTargetPath(pathAndQuery string) string {
+	path := pathAndQuery
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	return normalizeLoopbackPath(path)
+}
+
 func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -322,28 +330,23 @@ func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) {
 	if !strings.EqualFold(ru.Scheme, "http") || ru.User != nil {
 		return
 	}
-	host := strings.ToLower(ru.Hostname())
-	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-		return
-	}
-	portStr := ru.Port()
-	if portStr == "" {
-		return
-	}
-	port, err := parseStrictPort(portStr)
+	host, port, err := parseLoopbackAuthority(ru.Host)
 	if err != nil {
 		return
 	}
 	p.allowedTargets[loopbackTarget{
 		host: host,
 		port: port,
-		path: normalizeLoopbackPath(ru.Path),
+		path: normalizeLoopbackPath(ru.EscapedPath()),
 	}] = struct{}{}
 }
 
 func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
 	if req == nil {
 		return errors.New("loopback request is required")
+	}
+	if !strings.HasPrefix(req.PathAndQuery, "/") {
+		return fmt.Errorf("loopback replay rejected: path_and_query must start with '/', got %q", req.PathAndQuery)
 	}
 	authHost, authPort, err := parseLoopbackAuthority(req.HostHeader)
 	if err != nil {
@@ -359,11 +362,7 @@ func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
 		return errors.New("loopback replay rejected: no auth URL captured in active attempt")
 	}
 	if len(p.allowedTargets) > 0 {
-		path := req.PathAndQuery
-		if idx := strings.IndexAny(path, "?#"); idx >= 0 {
-			path = path[:idx]
-		}
-		path = normalizeLoopbackPath(path)
+		path := requestTargetPath(req.PathAndQuery)
 		if _, ok := p.allowedTargets[loopbackTarget{host: authHost, port: req.Port, path: path}]; !ok {
 			return fmt.Errorf("loopback replay rejected: host %q port %d path %q is not bound to captured redirect_uri", authHost, req.Port, path)
 		}
