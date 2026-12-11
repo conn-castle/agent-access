@@ -1,0 +1,82 @@
+# OS and editor artifacts
+.DS_Store
+
+# Local environment secrets and signing/APNs keys
+/.env
+/.env.*
+!/.env.example
+*.p8
+*.pem
+*.p12
+*.mobileprovision
+
+# Build outputs (see Makefile clean)
+/bin/
+/dist/
+
+# Go test and coverage outputs
+coverage.out
+coverage.html
+
+# Swift and Xcode local state and build outputs
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Node, AWS CDK, and Cloudflare Pages local outputs
+node_modules/
+cdk.out/
+*.tsbuildinfo
+.wrangler/
+
+# >>> agent-layer
+# Template hash: 09e06ee0842cf061f4503be86f36257b668a783e7bc938c67dff1f73c314a032
+# Managed by Agent Layer. To customize, edit .agent-layer/gitignore.block
+# and re-run `al sync` to apply changes.
+
+# Optional: keep uncommented to ignore .agent-layer/ config.
+# /.agent-layer/
+# Keep working and cache ignored even when .agent-layer/ is tracked (no trailing
+# slash so symlinks in linked Git worktrees are ignored as well as directories).
+/.agent-layer/working
+/.agent-layer/cache
+# Optional: uncomment to ignore docs/agent-layer/ project memory.
+# Edit .agent-layer/gitignore.block (not .gitignore) to change this entry.
+/docs/agent-layer/
+
+# Agent Layer-generated instruction shims
+/AGENTS.md
+/.github/copilot-instructions.md
+
+# Agent Layer-generated client configs + artifacts
+# These may contain resolved secrets from .agent-layer/.env — keep gitignored.
+/.agent/
+/.agents/
+/.mcp.json
+/.mcp.json.tmp-*
+/.codex/
+/.copilot/
+/.gemini/
+/.grok/
+/.grok-config/
+/.muse/hooks.json
+/.muse/agent-layer-policy.json
+/.muse-config/
+/.muse-data/
+
+# Antigravity workspace marker (auto-created by agy; symlinks store per-user paths)
+/.antigravitycli/
+
+# Antigravity repo-local data dir (al sync regenerates managed files)
+/.agy/
+/.claude/
+/.claude-config/
+/.vscode/mcp.json
+# Optional: keep uncommented to ignore VS Code settings.
+/.vscode/settings.json
+
+# Grove local state
+/grove/
+# <<< agent-layer
