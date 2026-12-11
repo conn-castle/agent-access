@@ -109,19 +109,22 @@ type ddbAppleSubItem struct {
 }
 
 type ddbOrigTxItem struct {
-	PK                 string `dynamodbav:"pk"`
-	SK                 string `dynamodbav:"sk"`
-	GSI1PK             string `dynamodbav:"gsi1_pk"`
-	GSI1SK             string `dynamodbav:"gsi1_sk"`
-	EntityType         string `dynamodbav:"entity_type"`
-	OriginalTxID       string `dynamodbav:"original_tx_id"`
-	UserID             string `dynamodbav:"user_id"`
-	EntitledUntil      int64  `dynamodbav:"entitled_until"`
-	EntitledUntilNS    int64  `dynamodbav:"entitled_until_ns"`
-	Revoked            bool   `dynamodbav:"revoked"`
-	LastSignedDate     int64  `dynamodbav:"last_signed_date"`
-	LastSignedDateNS   int64  `dynamodbav:"last_signed_date_ns"`
-	LastRequeriedUntil int64  `dynamodbav:"last_requeried_until"`
+	PK                  string `dynamodbav:"pk"`
+	SK                  string `dynamodbav:"sk"`
+	GSI1PK              string `dynamodbav:"gsi1_pk"`
+	GSI1SK              string `dynamodbav:"gsi1_sk"`
+	EntityType          string `dynamodbav:"entity_type"`
+	OriginalTxID        string `dynamodbav:"original_tx_id"`
+	UserID              string `dynamodbav:"user_id"`
+	EntitledUntil       int64  `dynamodbav:"entitled_until"`
+	EntitledUntilNS     int64  `dynamodbav:"entitled_until_ns"`
+	Revoked             bool   `dynamodbav:"revoked"`
+	LastSignedDate      int64  `dynamodbav:"last_signed_date"`
+	LastSignedDateNS    int64  `dynamodbav:"last_signed_date_ns"`
+	LastRequeriedUntil  int64  `dynamodbav:"last_requeried_until"`
+	LastRequeryAt       int64  `dynamodbav:"last_requery_at"`
+	LastRequeryAtNS     int64  `dynamodbav:"last_requery_at_ns"`
+	RequeryClaimVersion uint64 `dynamodbav:"requery_claim_version"`
 }
 
 type ddbUserChainItem struct {
@@ -165,18 +168,21 @@ type ddbTokenItem struct {
 }
 
 type ddbDeviceItem struct {
-	PK          string `dynamodbav:"pk"`
-	SK          string `dynamodbav:"sk"`
-	GSI2PK      string `dynamodbav:"gsi2_pk"`
-	GSI2SK      string `dynamodbav:"gsi2_sk"`
-	EntityType  string `dynamodbav:"entity_type"`
-	DeviceID    string `dynamodbav:"device_id"`
-	UserID      string `dynamodbav:"user_id"`
-	Name        string `dynamodbav:"name"`
-	Platform    int32  `dynamodbav:"platform"`
-	APNSToken   string `dynamodbav:"apns_token,omitempty"`
-	CreatedAt   int64  `dynamodbav:"created_at"`
-	CreatedAtNS int64  `dynamodbav:"created_at_ns"`
+	PK              string `dynamodbav:"pk"`
+	SK              string `dynamodbav:"sk"`
+	GSI2PK          string `dynamodbav:"gsi2_pk"`
+	GSI2SK          string `dynamodbav:"gsi2_sk"`
+	EntityType      string `dynamodbav:"entity_type"`
+	DeviceID        string `dynamodbav:"device_id"`
+	UserID          string `dynamodbav:"user_id"`
+	Name            string `dynamodbav:"name"`
+	Platform        int32  `dynamodbav:"platform"`
+	APNSToken       string `dynamodbav:"apns_token,omitempty"`
+	APNsGeneration  uint64 `dynamodbav:"apns_gen,omitempty"`
+	APNsUpdatedAtMS int64  `dynamodbav:"apns_updated_at_ms,omitempty"`
+	TokenHash       []byte `dynamodbav:"token_hash,omitempty"`
+	CreatedAt       int64  `dynamodbav:"created_at"`
+	CreatedAtNS     int64  `dynamodbav:"created_at_ns"`
 }
 
 type ddbHostItem struct {
@@ -186,6 +192,7 @@ type ddbHostItem struct {
 	HostID      string `dynamodbav:"host_id"`
 	UserID      string `dynamodbav:"user_id"`
 	Name        string `dynamodbav:"name"`
+	TokenHash   []byte `dynamodbav:"token_hash,omitempty"`
 	CreatedAt   int64  `dynamodbav:"created_at"`
 	CreatedAtNS int64  `dynamodbav:"created_at_ns"`
 }
@@ -214,8 +221,6 @@ type ddbRequestItem struct {
 	SK                string  `dynamodbav:"sk"`
 	GSI1PK            string  `dynamodbav:"gsi1_pk,omitempty"`
 	GSI1SK            string  `dynamodbav:"gsi1_sk,omitempty"`
-	GSI2PK            string  `dynamodbav:"gsi2_pk,omitempty"`
-	GSI2SK            string  `dynamodbav:"gsi2_sk,omitempty"`
 	GSI3PK            string  `dynamodbav:"gsi3_pk"`
 	GSI3SK            string  `dynamodbav:"gsi3_sk"`
 	EntityType        string  `dynamodbav:"entity_type"`
@@ -251,7 +256,6 @@ func activeRequestSK(reqID string) string { return "ACTREQ#" + reqID }
 func pairingPK(lookupID string) string    { return "PAIRING#" + lookupID }
 func requestPK(requestID string) string   { return "REQ#" + requestID }
 func metaSK() string                      { return "META" }
-func userActiveReqsPK(uid string) string  { return "USER#" + uid + "#ACTIVE_REQS" }
 func userAllReqsPK(uid string) string     { return "USER#" + uid + "#REQS" }
 func deviceGSI2PK(devID string) string    { return "DEVICE#" + devID }
 func requestSortSK(createdAt int64, id string) string {
@@ -335,13 +339,19 @@ func (item *ddbAccountItem) toAccountRecord() *AccountRecord {
 }
 
 func (item *ddbDeviceItem) toStoredDevice() *StoredDevice {
+	var apnsUpdatedAt time.Time
+	if item.APNsUpdatedAtMS > 0 {
+		apnsUpdatedAt = time.UnixMilli(item.APNsUpdatedAtMS).UTC()
+	}
 	return &StoredDevice{
-		ID:        item.DeviceID,
-		UserID:    item.UserID,
-		Name:      item.Name,
-		Platform:  pb.DevicePlatform(item.Platform),
-		APNSToken: item.APNSToken,
-		CreatedAt: secNSToTime(item.CreatedAt, item.CreatedAtNS),
+		ID:             item.DeviceID,
+		UserID:         item.UserID,
+		Name:           item.Name,
+		Platform:       pb.DevicePlatform(item.Platform),
+		APNSToken:      item.APNSToken,
+		APNsGeneration: item.APNsGeneration,
+		APNsUpdatedAt:  apnsUpdatedAt,
+		CreatedAt:      secNSToTime(item.CreatedAt, item.CreatedAtNS),
 	}
 }
 
@@ -362,26 +372,32 @@ func (item *ddbOrigTxItem) toEntitlementChain() *EntitlementChain {
 		Revoked:               item.Revoked,
 		LastSignedDate:        secNSToTime(item.LastSignedDate, item.LastSignedDateNS),
 		LastRequeriedUntil:    item.LastRequeriedUntil,
+		LastRequeryAt:         secNSToTime(item.LastRequeryAt, item.LastRequeryAtNS),
+		RequeryClaimVersion:   item.RequeryClaimVersion,
 	}
 }
 
 func chainToDDBItem(ch *EntitlementChain) ddbOrigTxItem {
 	euSec, euNS := timeToSecNS(ch.EntitledUntil)
 	sdSec, sdNS := timeToSecNS(ch.LastSignedDate)
+	lraSec, lraNS := timeToSecNS(ch.LastRequeryAt)
 	return ddbOrigTxItem{
-		PK:                 origTxPK(ch.OriginalTransactionID),
-		SK:                 metaSK(),
-		GSI1PK:             userPK(ch.OwnerUserID),
-		GSI1SK:             origTxPK(ch.OriginalTransactionID),
-		EntityType:         ddbEntityOrigTx,
-		OriginalTxID:       ch.OriginalTransactionID,
-		UserID:             ch.OwnerUserID,
-		EntitledUntil:      euSec,
-		EntitledUntilNS:    euNS,
-		Revoked:            ch.Revoked,
-		LastSignedDate:     sdSec,
-		LastSignedDateNS:   sdNS,
-		LastRequeriedUntil: ch.LastRequeriedUntil,
+		PK:                  origTxPK(ch.OriginalTransactionID),
+		SK:                  metaSK(),
+		GSI1PK:              userPK(ch.OwnerUserID),
+		GSI1SK:              origTxPK(ch.OriginalTransactionID),
+		EntityType:          ddbEntityOrigTx,
+		OriginalTxID:        ch.OriginalTransactionID,
+		UserID:              ch.OwnerUserID,
+		EntitledUntil:       euSec,
+		EntitledUntilNS:     euNS,
+		Revoked:             ch.Revoked,
+		LastSignedDate:      sdSec,
+		LastSignedDateNS:    sdNS,
+		LastRequeriedUntil:  ch.LastRequeriedUntil,
+		LastRequeryAt:       lraSec,
+		LastRequeryAtNS:     lraNS,
+		RequeryClaimVersion: ch.RequeryClaimVersion,
 	}
 }
 
@@ -442,8 +458,6 @@ func requestToDDBItem(rec *pb.AuthRequestRecord) *ddbRequestItem {
 	if !protocol.IsTerminalState(rec.State) {
 		item.GSI1PK = ddbNonTerminalRequestsPK
 		item.GSI1SK = requestSortSK(rec.CreatedAt, rec.Id)
-		item.GSI2PK = userActiveReqsPK(rec.UserId)
-		item.GSI2SK = requestSortSK(rec.CreatedAt, rec.Id)
 	}
 	if rec.Payload != nil {
 		item.PayloadPresent = true
@@ -733,31 +747,61 @@ func (s *DynamoDBStore) DeleteAccount(ctx context.Context, userID string) error 
 		return ErrNotFound
 	}
 
-	// Delete ACCOUNT base item FIRST so LookupToken immediately rejects all
-	// tokens for this user even before token/device/request sweeps finish.
+	// Delete ACCOUNT and APPLE_SUB atomically FIRST so LookupToken immediately rejects all
+	// tokens for this user and no stale APPLE_SUB mapping is left behind if deletion fails transiently.
 	if acct != nil {
-		if _, delErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-			TableName: &s.tableName,
-			Key:       ddbKey(userPK(userID), accountSK()),
-		}); delErr != nil {
-			return delErr
-		}
 		if acct.AppleSubject != "" {
-			_, delErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-				TableName:           &s.tableName,
-				Key:                 ddbKey(appleSubPK(acct.AppleSubject), metaSK()),
-				ConditionExpression: aws.String("user_id = :uid"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{
-					":uid": &types.AttributeValueMemberS{Value: userID},
+			_, delErr := s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+				TransactItems: []types.TransactWriteItem{
+					{
+						Delete: &types.Delete{
+							TableName:           &s.tableName,
+							Key:                 ddbKey(userPK(userID), accountSK()),
+							ConditionExpression: aws.String("attribute_exists(pk)"),
+						},
+					},
+					{
+						Delete: &types.Delete{
+							TableName:           &s.tableName,
+							Key:                 ddbKey(appleSubPK(acct.AppleSubject), metaSK()),
+							ConditionExpression: aws.String("user_id = :uid"),
+							ExpressionAttributeValues: map[string]types.AttributeValue{
+								":uid": &types.AttributeValueMemberS{Value: userID},
+							},
+						},
+					},
 				},
 			})
-			if delErr != nil && !isConditionFailed(delErr) {
+			if delErr != nil {
+				tce, ok := isTransactionCanceled(delErr)
+				if !ok {
+					return delErr
+				}
+				if reasonIsConditionFailed(tce, 1) && !reasonIsConditionFailed(tce, 0) {
+					if _, acctDelErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+						TableName:           &s.tableName,
+						Key:                 ddbKey(userPK(userID), accountSK()),
+						ConditionExpression: aws.String("attribute_exists(pk)"),
+					}); acctDelErr != nil && !isConditionFailed(acctDelErr) {
+						return acctDelErr
+					}
+				} else if !reasonIsConditionFailed(tce, 0) {
+					return delErr
+				}
+			}
+		} else {
+			if _, delErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+				TableName:           &s.tableName,
+				Key:                 ddbKey(userPK(userID), accountSK()),
+				ConditionExpression: aws.String("attribute_exists(pk)"),
+			}); delErr != nil && !isConditionFailed(delErr) {
 				return delErr
 			}
 		}
 	}
 
 	origTxIDs := make(map[string]struct{})
+	reqIDs := make(map[string]struct{})
 	seenKeys := make(map[string]struct{})
 	var toDelete []map[string]types.AttributeValue
 	addDeleteKey := func(pk, sk string) {
@@ -781,8 +825,14 @@ func (s *DynamoDBStore) DeleteAccount(ctx context.Context, userID string) error 
 				origTxIDs[txID] = struct{}{}
 			}
 		case ddbEntityActiveReq:
-			if reqID := attrString(raw["request_id"]); reqID != "" {
-				addDeleteKey(requestPK(reqID), metaSK())
+			if ptrUID := attrString(raw["user_id"]); ptrUID == "" || ptrUID == userID {
+				reqID := attrString(raw["request_id"])
+				if reqID == "" {
+					reqID = strings.TrimPrefix(sk, "ACTREQ#")
+				}
+				if reqID != "" {
+					reqIDs[reqID] = struct{}{}
+				}
 			}
 		}
 		addDeleteKey(pk, sk)
@@ -791,22 +841,48 @@ func (s *DynamoDBStore) DeleteAccount(ctx context.Context, userID string) error 
 	for _, raw := range gsi1Items {
 		entity := attrString(raw["entity_type"])
 		if entity == ddbEntityOrigTx {
-			if txID := attrString(raw["original_tx_id"]); txID != "" {
-				origTxIDs[txID] = struct{}{}
+			if uid := attrString(raw["user_id"]); uid == "" || uid == userID {
+				if txID := attrString(raw["original_tx_id"]); txID != "" {
+					origTxIDs[txID] = struct{}{}
+				}
 			}
 			continue
 		}
-		addDeleteKey(attrString(raw["pk"]), attrString(raw["sk"]))
+		if uid := attrString(raw["user_id"]); uid == "" || uid == userID {
+			addDeleteKey(attrString(raw["pk"]), attrString(raw["sk"]))
+		}
 	}
 
 	for _, raw := range reqItems {
-		addDeleteKey(attrString(raw["pk"]), attrString(raw["sk"]))
+		if uid := attrString(raw["user_id"]); uid == "" || uid == userID {
+			reqID := attrString(raw["id"])
+			if reqID == "" {
+				reqID = strings.TrimPrefix(attrString(raw["pk"]), "REQ#")
+			}
+			if reqID != "" {
+				reqIDs[reqID] = struct{}{}
+			}
+		}
 	}
 
 	for txID := range origTxIDs {
 		_, delErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
 			TableName:           &s.tableName,
 			Key:                 ddbKey(origTxPK(txID), metaSK()),
+			ConditionExpression: aws.String("user_id = :uid"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":uid": &types.AttributeValueMemberS{Value: userID},
+			},
+		})
+		if delErr != nil && !isConditionFailed(delErr) {
+			return delErr
+		}
+	}
+
+	for reqID := range reqIDs {
+		_, delErr := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+			TableName:           &s.tableName,
+			Key:                 ddbKey(requestPK(reqID), metaSK()),
 			ConditionExpression: aws.String("user_id = :uid"),
 			ExpressionAttributeValues: map[string]types.AttributeValue{
 				":uid": &types.AttributeValueMemberS{Value: userID},
@@ -847,6 +923,7 @@ func (s *DynamoDBStore) SignInWithApple(
 	}
 
 	var userID string
+	var staleSubUserID string
 	var acct *ddbAccountItem
 
 	subOut, err := s.client.GetItem(ctx, &dynamodb.GetItemInput{
@@ -867,6 +944,10 @@ func (s *DynamoDBStore) SignInWithApple(
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return "", nil, "", nil, err
 		}
+		if acct == nil {
+			staleSubUserID = userID
+			userID = ""
+		}
 	}
 
 	nowSec, nowNS := timeToSecNS(now)
@@ -875,6 +956,9 @@ func (s *DynamoDBStore) SignInWithApple(
 			candidate, err := newUUIDv4()
 			if err != nil {
 				return "", nil, "", nil, err
+			}
+			if candidate == staleSubUserID {
+				continue
 			}
 			devID, err := randomID("dev")
 			if err != nil {
@@ -914,6 +998,7 @@ func (s *DynamoDBStore) SignInWithApple(
 				UserID:      candidate,
 				Name:        deviceName,
 				Platform:    int32(platform),
+				TokenHash:   bytes.Clone(tokenHash),
 				CreatedAt:   nowSec,
 				CreatedAtNS: nowNS,
 			})
@@ -936,37 +1021,54 @@ func (s *DynamoDBStore) SignInWithApple(
 				return "", nil, "", nil, err
 			}
 
-			_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-				TransactItems: []types.TransactWriteItem{
-					{
-						Put: &types.Put{
-							TableName:           &s.tableName,
-							Item:                subAV,
-							ConditionExpression: aws.String("attribute_not_exists(pk)"),
-						},
-					},
-					{
-						Put: &types.Put{
-							TableName:           &s.tableName,
-							Item:                acctAV,
-							ConditionExpression: aws.String("attribute_not_exists(pk)"),
-						},
-					},
-					{
-						Put: &types.Put{
-							TableName:           &s.tableName,
-							Item:                devAV,
-							ConditionExpression: aws.String("attribute_not_exists(pk)"),
-						},
-					},
-					{
-						Put: &types.Put{
-							TableName:           &s.tableName,
-							Item:                tokAV,
-							ConditionExpression: aws.String("attribute_not_exists(pk)"),
-						},
+			subPut := &types.Put{
+				TableName:           &s.tableName,
+				Item:                subAV,
+				ConditionExpression: aws.String("attribute_not_exists(pk)"),
+			}
+			if staleSubUserID != "" {
+				subPut.ConditionExpression = aws.String("attribute_not_exists(pk) OR user_id = :staleUID")
+				subPut.ExpressionAttributeValues = map[string]types.AttributeValue{
+					":staleUID": &types.AttributeValueMemberS{Value: staleSubUserID},
+				}
+			}
+
+			txItems := []types.TransactWriteItem{
+				{Put: subPut},
+				{
+					Put: &types.Put{
+						TableName:           &s.tableName,
+						Item:                acctAV,
+						ConditionExpression: aws.String("attribute_not_exists(pk)"),
 					},
 				},
+				{
+					Put: &types.Put{
+						TableName:           &s.tableName,
+						Item:                devAV,
+						ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					},
+				},
+				{
+					Put: &types.Put{
+						TableName:           &s.tableName,
+						Item:                tokAV,
+						ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					},
+				},
+			}
+			if staleSubUserID != "" {
+				txItems = append(txItems, types.TransactWriteItem{
+					ConditionCheck: &types.ConditionCheck{
+						TableName:           &s.tableName,
+						Key:                 ddbKey(userPK(staleSubUserID), accountSK()),
+						ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					},
+				})
+			}
+
+			_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+				TransactItems: txItems,
 			})
 			if err == nil {
 				devRec := &pb.DeviceRecord{
@@ -984,8 +1086,8 @@ func (s *DynamoDBStore) SignInWithApple(
 			if reasonIsConditionFailed(tce, 3) {
 				return "", nil, "", nil, ErrConflict
 			}
-			if reasonIsConditionFailed(tce, 0) {
-				// Concurrent first sign-in created the canonical apple_subject mapping.
+			if reasonIsConditionFailed(tce, 0) || (staleSubUserID != "" && reasonIsConditionFailed(tce, 4)) {
+				// Concurrent first sign-in or repair updated the canonical apple_subject mapping.
 				subOut, getErr := s.client.GetItem(ctx, &dynamodb.GetItemInput{
 					TableName:      &s.tableName,
 					Key:            ddbKey(appleSubPK(appleSubject), metaSK()),
@@ -1007,6 +1109,10 @@ func (s *DynamoDBStore) SignInWithApple(
 					if !errors.Is(getErr, ErrNotFound) {
 						return "", nil, "", nil, getErr
 					}
+					staleSubUserID = userID
+					userID = ""
+				} else {
+					staleSubUserID = ""
 				}
 				continue
 			}
@@ -1035,6 +1141,7 @@ func (s *DynamoDBStore) SignInWithApple(
 			UserID:      userID,
 			Name:        deviceName,
 			Platform:    int32(platform),
+			TokenHash:   bytes.Clone(tokenHash),
 			CreatedAt:   nowSec,
 			CreatedAtNS: nowNS,
 		}
@@ -1216,6 +1323,20 @@ func buildAccountRecomputeUpdate(
 	}
 }
 
+func requeryClaimVersionCondition(ver uint64) string {
+	if ver == 0 {
+		return "(attribute_not_exists(requery_claim_version) OR requery_claim_version = :curClaimVer)"
+	}
+	return "requery_claim_version = :curClaimVer"
+}
+
+func apnsGenCondition(gen uint64) string {
+	if gen == 0 {
+		return "(attribute_not_exists(apns_gen) OR apns_gen = :curGen)"
+	}
+	return "apns_gen = :curGen"
+}
+
 func (s *DynamoDBStore) VerifyOrRestoreEntitlement(
 	ctx context.Context,
 	userID, originalTxID, appAccountToken string,
@@ -1263,7 +1384,7 @@ func (s *DynamoDBStore) VerifyOrRestoreEntitlement(
 			}
 		}
 
-		updatedChain, changed := applyChainEntitlementUpdate(existingChain, userID, originalTxID, entitledUntil, revoked, signedDate, true)
+		updatedChain, changed := applyChainEntitlementUpdate(existingChain, userID, originalTxID, entitledUntil, revoked, signedDate, true, now)
 		if !changed {
 			if bound && boundUserID != userID {
 				return nil, ErrConflict
@@ -1307,12 +1428,13 @@ func (s *DynamoDBStore) VerifyOrRestoreEntitlement(
 				Put: &types.Put{
 					TableName:           &s.tableName,
 					Item:                txAV,
-					ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :curUID AND last_signed_date_ns = :curSDNS AND revoked = :curRev AND entitled_until_ns = :curEUNS"),
+					ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :curUID AND last_signed_date_ns = :curSDNS AND revoked = :curRev AND entitled_until_ns = :curEUNS AND " + requeryClaimVersionCondition(existingItem.RequeryClaimVersion)),
 					ExpressionAttributeValues: map[string]types.AttributeValue{
-						":curUID":  &types.AttributeValueMemberS{Value: boundUserID},
-						":curSDNS": &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.LastSignedDateNS, 10)},
-						":curRev":  &types.AttributeValueMemberBOOL{Value: existingItem.Revoked},
-						":curEUNS": &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.EntitledUntilNS, 10)},
+						":curUID":      &types.AttributeValueMemberS{Value: boundUserID},
+						":curSDNS":     &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.LastSignedDateNS, 10)},
+						":curRev":      &types.AttributeValueMemberBOOL{Value: existingItem.Revoked},
+						":curEUNS":     &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.EntitledUntilNS, 10)},
+						":curClaimVer": &types.AttributeValueMemberN{Value: strconv.FormatUint(existingItem.RequeryClaimVersion, 10)},
 					},
 				},
 			})
@@ -1383,6 +1505,23 @@ func (s *DynamoDBStore) GetEntitlementChain(ctx context.Context, originalTxID st
 	return item.toEntitlementChain(), nil
 }
 
+func (s *DynamoDBStore) ListUserEntitlementChains(ctx context.Context, userID string) ([]*EntitlementChain, error) {
+	if _, err := s.getAccountItem(ctx, userID); err != nil {
+		return nil, err
+	}
+	chains, err := s.listUserChains(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(chains, func(i, j int) bool {
+		if !chains[i].EntitledUntil.Equal(chains[j].EntitledUntil) {
+			return chains[i].EntitledUntil.After(chains[j].EntitledUntil)
+		}
+		return chains[i].OriginalTransactionID < chains[j].OriginalTransactionID
+	})
+	return chains, nil
+}
+
 func (s *DynamoDBStore) GetEntitlementStatus(ctx context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error) {
 	acct, err := s.getAccountItem(ctx, userID)
 	if err != nil {
@@ -1407,159 +1546,99 @@ func (s *DynamoDBStore) GetUserOriginalTransactionID(ctx context.Context, userID
 	return acct.OriginalTxID, nil
 }
 
-func (s *DynamoDBStore) TryClaimEntitlementRequery(ctx context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error) {
+func (s *DynamoDBStore) TryClaimEntitlementRequery(ctx context.Context, userID, originalTxID string, expiredUntil time.Time, now time.Time) (uint64, bool, error) {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if strings.TrimSpace(userID) == "" || originalTxID == "" {
+		return 0, false, ErrInvalidState
+	}
+	if _, err := s.getAccountItem(ctx, userID); err != nil {
+		return 0, false, err
+	}
 	expiredUnix := expiredUntil.Unix()
 	if expiredUnix <= 0 {
-		if _, err := s.getAccountItem(ctx, userID); err != nil {
-			return false, err
-		}
-		return false, nil
+		return 0, false, nil
 	}
-
-	acct, err := s.getAccountItem(ctx, userID)
+	origTx, err := s.getOrigTxItem(ctx, originalTxID)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
-	if acct.EntitledUntil != expiredUnix || acct.EntitledUntilNS > now.UnixNano() {
-		return false, nil
+	if origTx == nil || origTx.UserID != userID || origTx.Revoked {
+		return 0, false, nil
 	}
-	if acct.LastRequeriedUntil == expiredUnix {
-		return false, nil
+	if origTx.EntitledUntil != expiredUnix || origTx.EntitledUntilNS > now.UnixNano() {
+		return 0, false, nil
+	}
+	if origTx.LastRequeriedUntil == expiredUnix {
+		return 0, false, nil
 	}
 	nowSec, nowNS := timeToSecNS(now)
 	cutoffNS := now.Add(-entitlementRequeryRetryBackoff).UnixNano()
-	if acct.LastRequeryAtNS > cutoffNS {
-		return false, nil
+	if origTx.LastRequeryAtNS > cutoffNS {
+		return 0, false, nil
 	}
 
-	condExpr := accountVersionCondition(acct.EntitlementVersion) +
+	nextClaimVer := origTx.RequeryClaimVersion + 1
+	condExpr := "attribute_exists(pk) AND user_id = :uid AND revoked = :false" +
 		" AND entitled_until = :expUnix AND entitled_until_ns <= :nowNS AND last_requeried_until <> :expUnix" +
-		" AND (attribute_not_exists(last_requery_at_ns) OR last_requery_at_ns = :zero OR last_requery_at_ns <= :cutoffNS)"
-	exprVals := map[string]types.AttributeValue{
-		":expUnix":  &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
-		":nowSec":   &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
-		":nowNS":    &types.AttributeValueMemberN{Value: strconv.FormatInt(nowNS, 10)},
-		":cutoffNS": &types.AttributeValueMemberN{Value: strconv.FormatInt(cutoffNS, 10)},
-		":zero":     &types.AttributeValueMemberN{Value: "0"},
-		":curVer":   &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion, 10)},
-		":nextVer":  &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion+1, 10)},
-	}
-	acctUpdate := types.TransactWriteItem{
-		Update: &types.Update{
-			TableName:                 &s.tableName,
-			Key:                       ddbKey(userPK(userID), accountSK()),
-			UpdateExpression:          aws.String("SET last_requeried_until = :expUnix, last_requery_at = :nowSec, last_requery_at_ns = :nowNS, entitlement_version = :nextVer"),
-			ConditionExpression:       aws.String(condExpr),
-			ExpressionAttributeValues: exprVals,
-		},
-	}
-
-	if acct.OriginalTxID != "" {
-		if origTx, txErr := s.getOrigTxItem(ctx, acct.OriginalTxID); txErr == nil && origTx != nil && origTx.UserID == userID {
-			txItems := []types.TransactWriteItem{
-				acctUpdate,
-				{
-					Update: &types.Update{
-						TableName:           &s.tableName,
-						Key:                 ddbKey(origTxPK(acct.OriginalTxID), metaSK()),
-						UpdateExpression:    aws.String("SET last_requeried_until = :expUnix"),
-						ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :uid"),
-						ExpressionAttributeValues: map[string]types.AttributeValue{
-							":expUnix": &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
-							":uid":     &types.AttributeValueMemberS{Value: userID},
-						},
-					},
-				},
-			}
-			_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-				TransactItems: txItems,
-			})
-			if err == nil {
-				return true, nil
-			}
-			if _, ok := isTransactionCanceled(err); ok {
-				return false, nil
-			}
-			return false, err
-		}
-	}
-
+		" AND (attribute_not_exists(last_requery_at_ns) OR last_requery_at_ns = :zero OR last_requery_at_ns <= :cutoffNS)" +
+		" AND " + requeryClaimVersionCondition(origTx.RequeryClaimVersion)
 	_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                 acctUpdate.Update.TableName,
-		Key:                       acctUpdate.Update.Key,
-		UpdateExpression:          acctUpdate.Update.UpdateExpression,
-		ConditionExpression:       acctUpdate.Update.ConditionExpression,
-		ExpressionAttributeValues: acctUpdate.Update.ExpressionAttributeValues,
+		TableName:           &s.tableName,
+		Key:                 ddbKey(origTxPK(originalTxID), metaSK()),
+		UpdateExpression:    aws.String("SET last_requeried_until = :expUnix, last_requery_at = :nowSec, last_requery_at_ns = :nowNS, requery_claim_version = :nextVer"),
+		ConditionExpression: aws.String(condExpr),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":uid":         &types.AttributeValueMemberS{Value: userID},
+			":false":       &types.AttributeValueMemberBOOL{Value: false},
+			":expUnix":     &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
+			":nowSec":      &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
+			":nowNS":       &types.AttributeValueMemberN{Value: strconv.FormatInt(nowNS, 10)},
+			":cutoffNS":    &types.AttributeValueMemberN{Value: strconv.FormatInt(cutoffNS, 10)},
+			":zero":        &types.AttributeValueMemberN{Value: "0"},
+			":curClaimVer": &types.AttributeValueMemberN{Value: strconv.FormatUint(origTx.RequeryClaimVersion, 10)},
+			":nextVer":     &types.AttributeValueMemberN{Value: strconv.FormatUint(nextClaimVer, 10)},
+		},
 	})
 	if err == nil {
-		return true, nil
+		return nextClaimVer, true, nil
 	}
 	if isConditionFailed(err) {
-		return false, nil
+		return 0, false, nil
 	}
-	return false, err
+	return 0, false, err
 }
 
-func (s *DynamoDBStore) ReleaseEntitlementRequeryClaim(ctx context.Context, userID string, expiredUntil time.Time, now time.Time) error {
+func (s *DynamoDBStore) ReleaseEntitlementRequeryClaim(ctx context.Context, userID, originalTxID string, expiredUntil time.Time, claimVersion uint64, now time.Time) error {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if _, err := s.getAccountItem(ctx, userID); err != nil {
+		return err
+	}
 	expiredUnix := expiredUntil.Unix()
-	acct, err := s.getAccountItem(ctx, userID)
+	if originalTxID == "" || claimVersion == 0 || expiredUnix <= 0 {
+		return nil
+	}
+	origTx, err := s.getOrigTxItem(ctx, originalTxID)
 	if err != nil {
 		return err
 	}
-	if expiredUnix <= 0 || acct.EntitledUntil != expiredUnix || acct.LastRequeriedUntil != expiredUnix {
+	if origTx == nil || origTx.UserID != userID || origTx.EntitledUntil != expiredUnix || origTx.LastRequeriedUntil != expiredUnix || origTx.RequeryClaimVersion != claimVersion {
 		return nil
 	}
 	nowSec, nowNS := timeToSecNS(now)
-	acctUpdate := types.TransactWriteItem{
-		Update: &types.Update{
-			TableName:           &s.tableName,
-			Key:                 ddbKey(userPK(userID), accountSK()),
-			UpdateExpression:    aws.String("SET last_requeried_until = :zero, last_requery_at = :nowSec, last_requery_at_ns = :nowNS, entitlement_version = :nextVer"),
-			ConditionExpression: aws.String(accountVersionCondition(acct.EntitlementVersion) + " AND entitled_until = :expUnix AND last_requeried_until = :expUnix"),
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":zero":    &types.AttributeValueMemberN{Value: "0"},
-				":expUnix": &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
-				":nowSec":  &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
-				":nowNS":   &types.AttributeValueMemberN{Value: strconv.FormatInt(nowNS, 10)},
-				":curVer":  &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion, 10)},
-				":nextVer": &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion+1, 10)},
-			},
-		},
-	}
-
-	if acct.OriginalTxID != "" {
-		if origTx, txErr := s.getOrigTxItem(ctx, acct.OriginalTxID); txErr == nil && origTx != nil && origTx.UserID == userID && origTx.LastRequeriedUntil == expiredUnix {
-			_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-				TransactItems: []types.TransactWriteItem{
-					acctUpdate,
-					{
-						Update: &types.Update{
-							TableName:           &s.tableName,
-							Key:                 ddbKey(origTxPK(acct.OriginalTxID), metaSK()),
-							UpdateExpression:    aws.String("SET last_requeried_until = :zero"),
-							ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :uid AND last_requeried_until = :expUnix"),
-							ExpressionAttributeValues: map[string]types.AttributeValue{
-								":zero":    &types.AttributeValueMemberN{Value: "0"},
-								":uid":     &types.AttributeValueMemberS{Value: userID},
-								":expUnix": &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
-							},
-						},
-					},
-				},
-			})
-			if err == nil || func() bool { _, ok := isTransactionCanceled(err); return ok }() {
-				return nil
-			}
-			return err
-		}
-	}
-
 	_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                 acctUpdate.Update.TableName,
-		Key:                       acctUpdate.Update.Key,
-		UpdateExpression:          acctUpdate.Update.UpdateExpression,
-		ConditionExpression:       acctUpdate.Update.ConditionExpression,
-		ExpressionAttributeValues: acctUpdate.Update.ExpressionAttributeValues,
+		TableName:           &s.tableName,
+		Key:                 ddbKey(origTxPK(originalTxID), metaSK()),
+		UpdateExpression:    aws.String("SET last_requeried_until = :zero, last_requery_at = :nowSec, last_requery_at_ns = :nowNS, requery_claim_version = :nextVer"),
+		ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :uid AND entitled_until = :expUnix AND last_requeried_until = :expUnix AND requery_claim_version = :claimVer"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero":     &types.AttributeValueMemberN{Value: "0"},
+			":uid":      &types.AttributeValueMemberS{Value: userID},
+			":expUnix":  &types.AttributeValueMemberN{Value: strconv.FormatInt(expiredUnix, 10)},
+			":nowSec":   &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
+			":nowNS":    &types.AttributeValueMemberN{Value: strconv.FormatInt(nowNS, 10)},
+			":claimVer": &types.AttributeValueMemberN{Value: strconv.FormatUint(claimVersion, 10)},
+			":nextVer":  &types.AttributeValueMemberN{Value: strconv.FormatUint(claimVersion+1, 10)},
+		},
 	})
 	if err == nil || isConditionFailed(err) {
 		return nil
@@ -1567,90 +1646,64 @@ func (s *DynamoDBStore) ReleaseEntitlementRequeryClaim(ctx context.Context, user
 	return err
 }
 
-func (s *DynamoDBStore) ApplyEntitlementUpdate(ctx context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, now time.Time) (*pb.EntitlementStatus, error) {
+func (s *DynamoDBStore) ApplyEntitlementUpdate(
+	ctx context.Context,
+	userID, originalTxID string,
+	entitledUntil time.Time,
+	revoked bool,
+	signedDate time.Time,
+	claimVersion uint64,
+	notificationUUID string,
+	now time.Time,
+) (*pb.EntitlementStatus, error) {
 	originalTxID = strings.TrimSpace(originalTxID)
-	if userID == "" && originalTxID == "" {
+	if originalTxID == "" {
 		return nil, ErrInvalidState
 	}
-
-	if userID == "" {
-		existingItem, err := s.getOrigTxItem(ctx, originalTxID)
-		if err != nil {
-			return nil, err
-		}
-		if existingItem == nil {
-			return nil, ErrNotFound
-		}
-		userID = existingItem.UserID
-	}
+	notificationUUID = strings.TrimSpace(notificationUUID)
+	resolveOwner := userID == ""
 
 	for attempt := 0; attempt < 5; attempt++ {
-		acct, err := s.getAccountItem(ctx, userID)
-		if err != nil {
-			return nil, err
-		}
-
-		if originalTxID == "" {
-			var newEntitled time.Time
-			newLRU := acct.LastRequeriedUntil
-			newLRA := acct.LastRequeryAt
-			newLRANS := acct.LastRequeryAtNS
-			if revoked {
-				newEntitled = time.Time{}
-				newLRU = 0
-				newLRA = 0
-				newLRANS = 0
-			} else {
-				if entitledUntil.Unix() != acct.EntitledUntil {
-					newLRU = 0
-					newLRA = 0
-					newLRANS = 0
-				}
-				newEntitled = entitledUntil
-			}
-			newSec, newNS := timeToSecNS(newEntitled)
-			_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-				TableName:           &s.tableName,
-				Key:                 ddbKey(userPK(userID), accountSK()),
-				UpdateExpression:    aws.String("SET entitled_until = :eu, entitled_until_ns = :euns, last_requeried_until = :lru, last_requery_at = :lra, last_requery_at_ns = :lrans, entitlement_version = :nextVer"),
-				ConditionExpression: aws.String(accountVersionCondition(acct.EntitlementVersion)),
-				ExpressionAttributeValues: map[string]types.AttributeValue{
-					":eu":      &types.AttributeValueMemberN{Value: strconv.FormatInt(newSec, 10)},
-					":euns":    &types.AttributeValueMemberN{Value: strconv.FormatInt(newNS, 10)},
-					":lru":     &types.AttributeValueMemberN{Value: strconv.FormatInt(newLRU, 10)},
-					":lra":     &types.AttributeValueMemberN{Value: strconv.FormatInt(newLRA, 10)},
-					":lrans":   &types.AttributeValueMemberN{Value: strconv.FormatInt(newLRANS, 10)},
-					":curVer":  &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion, 10)},
-					":nextVer": &types.AttributeValueMemberN{Value: strconv.FormatInt(acct.EntitlementVersion+1, 10)},
-				},
-			})
-			if err == nil {
-				return entitlementStatus(newEntitled, now), nil
-			}
-			if isConditionFailed(err) {
-				continue
-			}
-			return nil, err
-		}
-
 		existingItem, err := s.getOrigTxItem(ctx, originalTxID)
 		if err != nil {
 			return nil, err
 		}
-		var existingChain *EntitlementChain
-		if existingItem != nil {
-			if existingItem.UserID != userID {
+
+		targetUserID := userID
+		if resolveOwner {
+			if existingItem == nil {
+				return nil, ErrNotFound
+			}
+			targetUserID = existingItem.UserID
+		} else if existingItem != nil && existingItem.UserID != targetUserID {
+			return nil, ErrConflict
+		}
+
+		acct, err := s.getAccountItem(ctx, targetUserID)
+		if err != nil {
+			return nil, err
+		}
+
+		if claimVersion > 0 {
+			if existingItem == nil || existingItem.RequeryClaimVersion != claimVersion {
 				return nil, ErrConflict
 			}
+		}
+
+		var existingChain *EntitlementChain
+		if existingItem != nil {
 			existingChain = existingItem.toEntitlementChain()
 		}
 
-		updatedChain, changed := applyChainEntitlementUpdate(existingChain, userID, originalTxID, entitledUntil, revoked, signedDate, false)
+		updatedChain, changed := applyChainEntitlementUpdate(existingChain, targetUserID, originalTxID, entitledUntil, revoked, signedDate, false, now)
 		if !changed {
 			return entitlementStatus(secNSToTime(acct.EntitledUntil, acct.EntitledUntilNS), now), nil
 		}
+		if claimVersion > 0 && existingItem != nil && updatedChain.RequeryClaimVersion == existingItem.RequeryClaimVersion {
+			updatedChain.RequeryClaimVersion++
+		}
 
-		userChains, err := s.listUserChains(ctx, userID)
+		userChains, err := s.listUserChains(ctx, targetUserID)
 		if err != nil {
 			return nil, err
 		}
@@ -1662,10 +1715,10 @@ func (s *DynamoDBStore) ApplyEntitlementUpdate(ctx context.Context, userID, orig
 			return nil, err
 		}
 		userChainAV, err := attributevalue.MarshalMap(ddbUserChainItem{
-			PK:           userPK(userID),
+			PK:           userPK(targetUserID),
 			SK:           chainSK(originalTxID),
 			EntityType:   ddbEntityUserChain,
-			UserID:       userID,
+			UserID:       targetUserID,
 			OriginalTxID: originalTxID,
 		})
 		if err != nil {
@@ -1682,16 +1735,18 @@ func (s *DynamoDBStore) ApplyEntitlementUpdate(ctx context.Context, userID, orig
 				},
 			})
 		} else {
+			condExpr := "attribute_exists(pk) AND user_id = :curUID AND last_signed_date_ns = :curSDNS AND revoked = :curRev AND entitled_until_ns = :curEUNS AND " + requeryClaimVersionCondition(existingItem.RequeryClaimVersion)
 			txItems = append(txItems, types.TransactWriteItem{
 				Put: &types.Put{
 					TableName:           &s.tableName,
 					Item:                txAV,
-					ConditionExpression: aws.String("attribute_exists(pk) AND user_id = :curUID AND last_signed_date_ns = :curSDNS AND revoked = :curRev AND entitled_until_ns = :curEUNS"),
+					ConditionExpression: aws.String(condExpr),
 					ExpressionAttributeValues: map[string]types.AttributeValue{
-						":curUID":  &types.AttributeValueMemberS{Value: userID},
-						":curSDNS": &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.LastSignedDateNS, 10)},
-						":curRev":  &types.AttributeValueMemberBOOL{Value: existingItem.Revoked},
-						":curEUNS": &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.EntitledUntilNS, 10)},
+						":curUID":      &types.AttributeValueMemberS{Value: targetUserID},
+						":curSDNS":     &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.LastSignedDateNS, 10)},
+						":curRev":      &types.AttributeValueMemberBOOL{Value: existingItem.Revoked},
+						":curEUNS":     &types.AttributeValueMemberN{Value: strconv.FormatInt(existingItem.EntitledUntilNS, 10)},
+						":curClaimVer": &types.AttributeValueMemberN{Value: strconv.FormatUint(existingItem.RequeryClaimVersion, 10)},
 					},
 				},
 			})
@@ -1706,47 +1761,61 @@ func (s *DynamoDBStore) ApplyEntitlementUpdate(ctx context.Context, userID, orig
 			buildAccountRecomputeUpdate(s.tableName, acct, bestTxID, bestUntil, chainLRU),
 		)
 
+		notifIdx := -1
+		if notificationUUID != "" {
+			notifAV, err := attributevalue.MarshalMap(ddbNotifItem{
+				PK:               notifPK(notificationUUID),
+				SK:               metaSK(),
+				EntityType:       ddbEntityNotif,
+				NotificationUUID: notificationUUID,
+				TTL:              now.Add(7 * 24 * time.Hour).Unix(),
+			})
+			if err != nil {
+				return nil, err
+			}
+			notifIdx = len(txItems)
+			txItems = append(txItems, types.TransactWriteItem{
+				Put: &types.Put{
+					TableName:           &s.tableName,
+					Item:                notifAV,
+					ConditionExpression: aws.String("attribute_not_exists(pk)"),
+				},
+			})
+		}
+
 		_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 			TransactItems: txItems,
 		})
 		if err == nil {
 			return entitlementStatus(bestUntil, now), nil
 		}
-		if _, ok := isTransactionCanceled(err); ok {
+		if tce, ok := isTransactionCanceled(err); ok {
+			if notifIdx >= 0 && reasonIsConditionFailed(tce, notifIdx) {
+				ownerUID := targetUserID
+				if resolveOwner {
+					if curTx, txErr := s.getOrigTxItem(ctx, originalTxID); txErr == nil && curTx != nil {
+						ownerUID = curTx.UserID
+					}
+				}
+				if curAcct, acctErr := s.getAccountItem(ctx, ownerUID); acctErr == nil {
+					return entitlementStatus(secNSToTime(curAcct.EntitledUntil, curAcct.EntitledUntilNS), now), nil
+				}
+				return entitlementStatus(secNSToTime(acct.EntitledUntil, acct.EntitledUntilNS), now), nil
+			}
+			if claimVersion > 0 && reasonIsConditionFailed(tce, 0) {
+				curTx, getErr := s.getOrigTxItem(ctx, originalTxID)
+				if getErr != nil {
+					return nil, getErr
+				}
+				if curTx == nil || curTx.UserID != targetUserID || curTx.RequeryClaimVersion != claimVersion {
+					return nil, ErrConflict
+				}
+			}
 			continue
 		}
 		return nil, err
 	}
 	return nil, ErrConflict
-}
-
-func (s *DynamoDBStore) RecordNotificationUUID(ctx context.Context, notificationUUID string, ttl time.Time) (bool, error) {
-	notificationUUID = strings.TrimSpace(notificationUUID)
-	if notificationUUID == "" {
-		return false, ErrInvalidState
-	}
-	av, err := attributevalue.MarshalMap(ddbNotifItem{
-		PK:               notifPK(notificationUUID),
-		SK:               metaSK(),
-		EntityType:       ddbEntityNotif,
-		NotificationUUID: notificationUUID,
-		TTL:              ttl.Unix(),
-	})
-	if err != nil {
-		return false, err
-	}
-	_, err = s.client.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName:           &s.tableName,
-		Item:                av,
-		ConditionExpression: aws.String("attribute_not_exists(pk)"),
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
 }
 
 func (s *DynamoDBStore) CreateUserSession(ctx context.Context, userID string, tokenHash []byte) error {
@@ -1842,6 +1911,45 @@ func (s *DynamoDBStore) LookupToken(ctx context.Context, tokenHash []byte) (*Aut
 		return nil, ErrUnauthorized
 	}
 
+	switch PrincipalKind(item.Kind) {
+	case PrincipalDevice:
+		var devFound bool
+		for _, raw := range found {
+			if attrString(raw["sk"]) == deviceSK(item.DeviceID) {
+				var devItem ddbDeviceItem
+				if err := attributevalue.UnmarshalMap(raw, &devItem); err != nil {
+					return nil, err
+				}
+				if len(devItem.TokenHash) == 0 || subtle.ConstantTimeCompare(devItem.TokenHash, tokenHash) != 1 {
+					return nil, ErrUnauthorized
+				}
+				devFound = true
+				break
+			}
+		}
+		if !devFound {
+			return nil, ErrUnauthorized
+		}
+	case PrincipalHost:
+		var hostFound bool
+		for _, raw := range found {
+			if attrString(raw["sk"]) == hostSK(item.HostID) {
+				var hostItem ddbHostItem
+				if err := attributevalue.UnmarshalMap(raw, &hostItem); err != nil {
+					return nil, err
+				}
+				if len(hostItem.TokenHash) == 0 || subtle.ConstantTimeCompare(hostItem.TokenHash, tokenHash) != 1 {
+					return nil, ErrUnauthorized
+				}
+				hostFound = true
+				break
+			}
+		}
+		if !hostFound {
+			return nil, ErrUnauthorized
+		}
+	}
+
 	return &AuthPrincipal{
 		Kind:     PrincipalKind(item.Kind),
 		UserID:   item.UserID,
@@ -1855,19 +1963,41 @@ func (s *DynamoDBStore) CreateDevice(ctx context.Context, dev *StoredDevice, tok
 	createdSec, createdNS := timeToSecNS(dev.CreatedAt)
 	tokHex := tokenKey(tokenHash)
 
+	apnsGen := dev.APNsGeneration
+	var apnsUpdatedAtMS int64
+	if dev.APNSToken != "" {
+		if apnsGen == 0 {
+			apnsGen = 1
+		}
+		updatedAt := dev.APNsUpdatedAt
+		if updatedAt.IsZero() {
+			if !dev.CreatedAt.IsZero() {
+				updatedAt = dev.CreatedAt
+			} else {
+				updatedAt = time.Now().UTC()
+			}
+		}
+		apnsUpdatedAtMS = updatedAt.UnixMilli()
+	} else if !dev.APNsUpdatedAt.IsZero() {
+		apnsUpdatedAtMS = dev.APNsUpdatedAt.UnixMilli()
+	}
+
 	devAV, err := attributevalue.MarshalMap(ddbDeviceItem{
-		PK:          userPK(dev.UserID),
-		SK:          deviceSK(dev.ID),
-		GSI2PK:      deviceGSI2PK(dev.ID),
-		GSI2SK:      userPK(dev.UserID),
-		EntityType:  ddbEntityDevice,
-		DeviceID:    dev.ID,
-		UserID:      dev.UserID,
-		Name:        dev.Name,
-		Platform:    int32(dev.Platform),
-		APNSToken:   dev.APNSToken,
-		CreatedAt:   createdSec,
-		CreatedAtNS: createdNS,
+		PK:              userPK(dev.UserID),
+		SK:              deviceSK(dev.ID),
+		GSI2PK:          deviceGSI2PK(dev.ID),
+		GSI2SK:          userPK(dev.UserID),
+		EntityType:      ddbEntityDevice,
+		DeviceID:        dev.ID,
+		UserID:          dev.UserID,
+		Name:            dev.Name,
+		Platform:        int32(dev.Platform),
+		APNSToken:       dev.APNSToken,
+		APNsGeneration:  apnsGen,
+		APNsUpdatedAtMS: apnsUpdatedAtMS,
+		TokenHash:       bytes.Clone(tokenHash),
+		CreatedAt:       createdSec,
+		CreatedAtNS:     createdNS,
 	})
 	if err != nil {
 		return err
@@ -1960,10 +2090,14 @@ func (s *DynamoDBStore) CreateDevice(ctx context.Context, dev *StoredDevice, tok
 	return ErrConflict
 }
 
-func (s *DynamoDBStore) UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string) error {
+func (s *DynamoDBStore) UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string, now time.Time) error {
 	if strings.TrimSpace(apnsToken) == "" {
 		return ErrInvalidState
 	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	updatedAtMS := now.UnixMilli()
 	for attempt := 0; attempt < 5; attempt++ {
 		if _, err := s.getAccountItem(ctx, userID); err != nil {
 			return err
@@ -1972,28 +2106,32 @@ func (s *DynamoDBStore) UpdateDeviceAPNsToken(ctx context.Context, userID, devic
 		if err != nil {
 			return err
 		}
-		var targetFound bool
+		var targetDev *StoredDevice
 		var clearIDs []string
 		for _, d := range devs {
 			if d.ID == deviceID {
-				targetFound = true
+				targetDev = d
 			} else if d.APNSToken == apnsToken {
 				clearIDs = append(clearIDs, d.ID)
 			}
 		}
-		if !targetFound {
+		if targetDev == nil {
 			return ErrNotFound
 		}
+		nextGen := targetDev.APNsGeneration + 1
 
 		txItems := []types.TransactWriteItem{
 			{
 				Update: &types.Update{
 					TableName:           &s.tableName,
 					Key:                 ddbKey(userPK(userID), deviceSK(deviceID)),
-					UpdateExpression:    aws.String("SET apns_token = :tok"),
-					ConditionExpression: aws.String("attribute_exists(pk)"),
+					UpdateExpression:    aws.String("SET apns_token = :tok, apns_gen = :nextGen, apns_updated_at_ms = :updatedMS"),
+					ConditionExpression: aws.String("attribute_exists(pk) AND " + apnsGenCondition(targetDev.APNsGeneration)),
 					ExpressionAttributeValues: map[string]types.AttributeValue{
-						":tok": &types.AttributeValueMemberS{Value: apnsToken},
+						":tok":       &types.AttributeValueMemberS{Value: apnsToken},
+						":curGen":    &types.AttributeValueMemberN{Value: strconv.FormatUint(targetDev.APNsGeneration, 10)},
+						":nextGen":   &types.AttributeValueMemberN{Value: strconv.FormatUint(nextGen, 10)},
+						":updatedMS": &types.AttributeValueMemberN{Value: strconv.FormatInt(updatedAtMS, 10)},
 					},
 				},
 			},
@@ -2023,42 +2161,48 @@ func (s *DynamoDBStore) UpdateDeviceAPNsToken(ctx context.Context, userID, devic
 			return err
 		}
 		if reasonIsConditionFailed(tce, 0) {
-			return ErrNotFound
+			curOut, getErr := s.client.GetItem(ctx, &dynamodb.GetItemInput{
+				TableName:      &s.tableName,
+				Key:            ddbKey(userPK(userID), deviceSK(deviceID)),
+				ConsistentRead: aws.Bool(true),
+			})
+			if getErr != nil {
+				return getErr
+			}
+			if len(curOut.Item) == 0 {
+				return ErrNotFound
+			}
+			continue
 		}
 		// Concurrent APNs token update on duplicate device; retry.
 	}
 	return ErrConflict
 }
 
-func (s *DynamoDBStore) ClearDeviceAPNsToken(ctx context.Context, deviceID, expectedToken string) error {
-	if strings.TrimSpace(expectedToken) == "" {
+func (s *DynamoDBStore) ClearDeviceAPNsToken(ctx context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(deviceID) == "" || strings.TrimSpace(expectedToken) == "" {
 		return nil
 	}
-	items, err := s.queryAll(ctx, &dynamodb.QueryInput{
-		TableName:              &s.tableName,
-		IndexName:              aws.String(ddbGSI2Name),
-		KeyConditionExpression: aws.String("gsi2_pk = :gpk"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":gpk": &types.AttributeValueMemberS{Value: deviceGSI2PK(deviceID)},
-		},
-	})
-	if err != nil {
-		return err
+	condExpr := "attribute_exists(pk) AND entity_type = :device AND user_id = :uid AND apns_token = :expected AND " + apnsGenCondition(expectedGen)
+	exprVals := map[string]types.AttributeValue{
+		":device":   &types.AttributeValueMemberS{Value: ddbEntityDevice},
+		":uid":      &types.AttributeValueMemberS{Value: userID},
+		":expected": &types.AttributeValueMemberS{Value: expectedToken},
+		":curGen":   &types.AttributeValueMemberN{Value: strconv.FormatUint(expectedGen, 10)},
 	}
-	for _, raw := range items {
-		_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:           &s.tableName,
-			Key:                 ddbKey(attrString(raw["pk"]), attrString(raw["sk"])),
-			UpdateExpression:    aws.String("REMOVE apns_token"),
-			ConditionExpression: aws.String("attribute_exists(pk) AND entity_type = :device AND apns_token = :expected"),
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":device":   &types.AttributeValueMemberS{Value: ddbEntityDevice},
-				":expected": &types.AttributeValueMemberS{Value: expectedToken},
-			},
-		})
-		if err != nil && !isConditionFailed(err) {
-			return err
-		}
+	if eventTimestampMs > 0 {
+		condExpr += " AND (attribute_not_exists(apns_updated_at_ms) OR apns_updated_at_ms <= :eventTS)"
+		exprVals[":eventTS"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(eventTimestampMs, 10)}
+	}
+	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &s.tableName,
+		Key:                       ddbKey(userPK(userID), deviceSK(deviceID)),
+		UpdateExpression:          aws.String("REMOVE apns_token"),
+		ConditionExpression:       aws.String(condExpr),
+		ExpressionAttributeValues: exprVals,
+	})
+	if err != nil && !isConditionFailed(err) {
+		return err
 	}
 	return nil
 }
@@ -2343,6 +2487,7 @@ func (s *DynamoDBStore) ApprovePairingSession(ctx context.Context, lookupID stri
 		HostID:      host.ID,
 		UserID:      host.UserID,
 		Name:        host.Name,
+		TokenHash:   bytes.Clone(hostTokenHash),
 		CreatedAt:   createdSec,
 		CreatedAtNS: createdNS,
 	})
@@ -2368,6 +2513,13 @@ func (s *DynamoDBStore) ApprovePairingSession(ctx context.Context, lookupID stri
 
 	_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
+			{
+				ConditionCheck: &types.ConditionCheck{
+					TableName:           &s.tableName,
+					Key:                 ddbKey(userPK(host.UserID), accountSK()),
+					ConditionExpression: aws.String("attribute_exists(pk)"),
+				},
+			},
 			{
 				Put: &types.Put{
 					TableName:           &s.tableName,
@@ -2410,7 +2562,10 @@ func (s *DynamoDBStore) ApprovePairingSession(ctx context.Context, lookupID stri
 	if !ok {
 		return err
 	}
-	if reasonIsConditionFailed(tce, 2) {
+	if reasonIsConditionFailed(tce, 0) {
+		return ErrNotFound
+	}
+	if reasonIsConditionFailed(tce, 3) {
 		cur, getErr := s.getPairingItem(ctx, lookupID)
 		if getErr != nil {
 			return getErr
@@ -2421,7 +2576,7 @@ func (s *DynamoDBStore) ApprovePairingSession(ctx context.Context, lookupID stri
 		}
 		return ErrConflict
 	}
-	if reasonIsConditionFailed(tce, 0) || reasonIsConditionFailed(tce, 1) {
+	if reasonIsConditionFailed(tce, 1) || reasonIsConditionFailed(tce, 2) {
 		return ErrConflict
 	}
 	return err
@@ -2471,6 +2626,13 @@ func (s *DynamoDBStore) CreateRequest(ctx context.Context, rec *pb.AuthRequestRe
 	}
 	txItems := []types.TransactWriteItem{
 		{
+			ConditionCheck: &types.ConditionCheck{
+				TableName:           &s.tableName,
+				Key:                 ddbKey(userPK(rec.UserId), accountSK()),
+				ConditionExpression: aws.String("attribute_exists(pk)"),
+			},
+		},
+		{
 			Put: &types.Put{
 				TableName:           &s.tableName,
 				Item:                av,
@@ -2506,7 +2668,10 @@ func (s *DynamoDBStore) CreateRequest(ctx context.Context, rec *pb.AuthRequestRe
 		return nil
 	}
 	if tce, ok := isTransactionCanceled(err); ok {
-		if reasonIsConditionFailed(tce, 0) || reasonIsConditionFailed(tce, 1) {
+		if reasonIsConditionFailed(tce, 0) {
+			return ErrNotFound
+		}
+		if reasonIsConditionFailed(tce, 1) || reasonIsConditionFailed(tce, 2) {
 			return ErrConflict
 		}
 	}
@@ -2540,14 +2705,22 @@ func (s *DynamoDBStore) ListActiveRequests(ctx context.Context, userID string, n
 		return nil, nil
 	}
 
+	var stalePtrKeys []map[string]types.AttributeValue
 	keys := make([]map[string]types.AttributeValue, 0, len(ptrs))
+	ptrSKByReqID := make(map[string]string, len(ptrs))
 	for _, raw := range ptrs {
+		sk := attrString(raw["sk"])
+		if ptrUID := attrString(raw["user_id"]); ptrUID != "" && ptrUID != userID {
+			stalePtrKeys = append(stalePtrKeys, ddbKey(attrString(raw["pk"]), sk))
+			continue
+		}
 		reqID := attrString(raw["request_id"])
 		if reqID == "" {
-			reqID = strings.TrimPrefix(attrString(raw["sk"]), "ACTREQ#")
+			reqID = strings.TrimPrefix(sk, "ACTREQ#")
 		}
 		if reqID != "" {
 			keys = append(keys, ddbKey(requestPK(reqID), metaSK()))
+			ptrSKByReqID[reqID] = sk
 		}
 	}
 	rawReqs, err := s.batchGetConsistent(ctx, keys)
@@ -2561,11 +2734,20 @@ func (s *DynamoDBStore) ListActiveRequests(ctx context.Context, userID string, n
 		if err := attributevalue.UnmarshalMap(raw, &item); err != nil {
 			return nil, err
 		}
+		if item.UserID != userID {
+			if sk, ok := ptrSKByReqID[item.ID]; ok {
+				stalePtrKeys = append(stalePtrKeys, ddbKey(userPK(userID), sk))
+			}
+			continue
+		}
 		rec := item.toAuthRequestRecord()
 		applyExpiryInPlace(rec, now)
 		if !protocol.IsTerminalState(rec.State) {
 			out = append(out, rec)
 		}
+	}
+	if len(stalePtrKeys) > 0 {
+		_ = s.batchDeleteKeys(ctx, stalePtrKeys)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt == out[j].CreatedAt {
@@ -2719,7 +2901,7 @@ func (s *DynamoDBStore) CompleteRequest(ctx context.Context, requestID string, a
 				Update: &types.Update{
 					TableName:        &s.tableName,
 					Key:              ddbKey(requestPK(requestID), metaSK()),
-					UpdateExpression: aws.String("SET #state = :completed REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk, gsi2_pk, gsi2_sk"),
+					UpdateExpression: aws.String("SET #state = :completed REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
 					ConditionExpression: aws.String(
 						"attribute_exists(pk) AND #state = :inProgress AND attempt = :attempt AND expires_at > :nowSec",
 					),
@@ -2891,7 +3073,7 @@ func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID strin
 				Update: &types.Update{
 					TableName:        &s.tableName,
 					Key:              ddbKey(requestPK(requestID), metaSK()),
-					UpdateExpression: aws.String("SET #state = :denied REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk, gsi2_pk, gsi2_sk"),
+					UpdateExpression: aws.String("SET #state = :denied REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
 					ConditionExpression: aws.String(
 						"attribute_exists(pk) AND user_id = :uid AND (#state = :pending OR #state = :snoozed OR #state = :inProgress) AND expires_at > :nowSec",
 					),
@@ -2958,7 +3140,7 @@ func (s *DynamoDBStore) CancelRequest(ctx context.Context, userID, hostID, reque
 				Update: &types.Update{
 					TableName:        &s.tableName,
 					Key:              ddbKey(requestPK(requestID), metaSK()),
-					UpdateExpression: aws.String("SET #state = :cancelled REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk, gsi2_pk, gsi2_sk"),
+					UpdateExpression: aws.String("SET #state = :cancelled REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
 					ConditionExpression: aws.String(
 						"attribute_exists(pk) AND user_id = :uid AND host_id = :hid AND (#state = :pending OR #state = :snoozed OR #state = :inProgress) AND expires_at > :nowSec",
 					),
@@ -3023,7 +3205,7 @@ func (s *DynamoDBStore) ExpireRequest(ctx context.Context, requestID string, now
 				Update: &types.Update{
 					TableName:        &s.tableName,
 					Key:              ddbKey(requestPK(requestID), metaSK()),
-					UpdateExpression: aws.String("SET #state = :expired REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk, gsi2_pk, gsi2_sk"),
+					UpdateExpression: aws.String("SET #state = :expired REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
 					ConditionExpression: aws.String(
 						"attribute_exists(pk) AND (#state = :pending OR #state = :snoozed OR #state = :inProgress) AND expires_at <= :nowSec",
 					),

@@ -277,7 +277,13 @@ export class AgentAccessStack extends cdk.Stack {
     // CloudWatch Alarms
     const ecsRunningTasksLowAlarm = new cloudwatch.Alarm(this, 'EcsRunningTasksLowAlarm', {
       alarmDescription: 'Alerts when ECS running task count drops below 1.',
-      metric: service.metric('RunningTaskCount', {
+      metric: new cloudwatch.Metric({
+        namespace: 'ECS/ContainerInsights',
+        metricName: 'RunningTaskCount',
+        dimensionsMap: {
+          ClusterName: cluster.clusterName,
+          ServiceName: service.serviceName,
+        },
         period: cdk.Duration.minutes(1),
         statistic: 'Minimum',
       }),

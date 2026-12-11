@@ -198,8 +198,18 @@ test('CloudWatch LogGroup, MetricFilters, SNS AlertTopic, and Alarms are configu
 
   // ECS running task count < 1 (missing data breaching)
   template.hasResourceProperties('AWS::CloudWatch::Alarm', {
-    Namespace: 'AWS/ECS',
+    Namespace: 'ECS/ContainerInsights',
     MetricName: 'RunningTaskCount',
+    Dimensions: Match.arrayWith([
+      {
+        Name: 'ClusterName',
+        Value: { Ref: Match.stringLikeRegexp('^RelayCluster') },
+      },
+      {
+        Name: 'ServiceName',
+        Value: { 'Fn::GetAtt': [Match.stringLikeRegexp('^RelayService'), 'Name'] },
+      },
+    ]),
     Statistic: 'Minimum',
     Threshold: 1,
     ComparisonOperator: 'LessThanThreshold',

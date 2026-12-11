@@ -212,6 +212,9 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 		case "/3/device/gone-token-secret":
 			w.WriteHeader(http.StatusGone)
 			_, _ = w.Write([]byte(`{"reason":"Unregistered","timestamp":1700000000000}`))
+		case "/3/device/gone-token-notimestamp":
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"reason":"Unregistered"}`))
 		case "/3/device/bad-token-secret":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"reason":"BadDeviceToken"}`))
@@ -230,8 +233,11 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	type unregEvent struct {
-		deviceID  string
-		sentToken string
+		userID      string
+		deviceID    string
+		sentToken   string
+		apnsGen     uint64
+		timestampMs int64
 	}
 	var mu sync.Mutex
 	var unregistered []unregEvent
@@ -244,9 +250,15 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 		EndpointOverride: ts.URL,
 		Logger:           logger,
 		TLSClientConfig:  testTLSConfigForServer(t, ts),
-		OnUnregistered: func(_ context.Context, deviceID, sentToken string) {
+		OnUnregistered: func(_ context.Context, userID, deviceID, sentToken string, apnsGen uint64, apns410TimestampMs int64) {
 			mu.Lock()
-			unregistered = append(unregistered, unregEvent{deviceID: deviceID, sentToken: sentToken})
+			unregistered = append(unregistered, unregEvent{
+				userID:      userID,
+				deviceID:    deviceID,
+				sentToken:   sentToken,
+				apnsGen:     apnsGen,
+				timestampMs: apns410TimestampMs,
+			})
 			mu.Unlock()
 		},
 	})
@@ -257,7 +269,8 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	const rawReqID = "req-raw-sensitive-id"
 	notifier.NotifyMac("user-1", rawReqID, []string{"mac-1"})
 	notifier.NotifyMobilePush("user-1", rawReqID, []*StoredDevice{
-		{ID: "dev-gone", APNSToken: "gone-token-secret"},
+		{ID: "dev-gone", APNSToken: "gone-token-secret", APNsGeneration: 42},
+		{ID: "dev-gone-no-ts", APNSToken: "gone-token-notimestamp", APNsGeneration: 7},
 		{ID: "dev-bad", APNSToken: "bad-token-secret"},
 		{ID: "dev-other", APNSToken: "other-400"},
 		{ID: "dev-ok", APNSToken: "ok-token"},
@@ -267,8 +280,10 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	got := append([]unregEvent(nil), unregistered...)
 	mu.Unlock()
 
-	if len(got) != 1 || got[0].deviceID != "dev-gone" || got[0].sentToken != "gone-token-secret" {
-		t.Fatalf("expected only dev-gone with sentToken=gone-token-secret unregistered, got %+v", got)
+	if len(got) != 2 ||
+		got[0] != (unregEvent{userID: "user-1", deviceID: "dev-gone", sentToken: "gone-token-secret", apnsGen: 42, timestampMs: 1700000000000}) ||
+		got[1] != (unregEvent{userID: "user-1", deviceID: "dev-gone-no-ts", sentToken: "gone-token-notimestamp", apnsGen: 7, timestampMs: 0}) {
+		t.Fatalf("unexpected unregistered events: %+v", got)
 	}
 
 	logs := logBuf.String()
@@ -278,7 +293,7 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	if !strings.Contains(logs, `"reason":"bad_device_token"`) {
 		t.Fatalf("expected reason=bad_device_token in logs, got: %s", logs)
 	}
-	for _, secret := range []string{rawReqID, "gone-token-secret", "bad-token-secret", "other-400", "ok-token"} {
+	for _, secret := range []string{rawReqID, "gone-token-secret", "gone-token-notimestamp", "bad-token-secret", "other-400", "ok-token"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("logs leaked sensitive value %q: %s", secret, logs)
 		}

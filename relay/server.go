@@ -42,6 +42,7 @@ type VerifiedTransaction struct {
 	EntitledUntil         time.Time
 	ProductID             string
 	Revoked               bool
+	Active                bool
 	Environment           string
 	SignedDate            time.Time
 }
@@ -564,7 +565,7 @@ func (s *Server) handleUpdateAPNsToken(w http.ResponseWriter, r *http.Request, p
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
 		return
 	}
-	if err := s.store.UpdateDeviceAPNsToken(r.Context(), principal.UserID, deviceID, req.ApnsToken); err != nil {
+	if err := s.store.UpdateDeviceAPNsToken(r.Context(), principal.UserID, deviceID, req.ApnsToken, s.clock.Now()); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
@@ -656,34 +657,35 @@ func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unexpected app store product_id")
 		return
 	}
+	if tx.Environment != "" && latest.Environment != "" && tx.Environment != latest.Environment {
+		s.logAppleVerifyError(op, "environment_mismatch")
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "app store transaction environment mismatch")
+		return
+	}
 
+	now := s.clock.Now()
 	effectiveEntitledUntil := latest.EntitledUntil
 	effectiveRevoked := latest.Revoked
+	effectiveActive := latest.Active && !effectiveRevoked && !effectiveEntitledUntil.IsZero() && now.Before(effectiveEntitledUntil)
 	effectiveSignedDate := latest.SignedDate
 	if effectiveSignedDate.IsZero() {
 		effectiveSignedDate = tx.SignedDate
 	}
-	// If the submitted JWS has a newer signedDate than the reconciled API response,
-	// keep the submitted state unless the reconciled status is revoked.
-	if !tx.SignedDate.IsZero() && !latest.SignedDate.IsZero() && tx.SignedDate.After(latest.SignedDate) && !latest.Revoked {
-		effectiveEntitledUntil = tx.EntitledUntil
-		effectiveRevoked = tx.Revoked
-		effectiveSignedDate = tx.SignedDate
+	if effectiveRevoked {
+		effectiveEntitledUntil = time.Time{}
+		effectiveActive = false
+	} else if !effectiveActive && (effectiveEntitledUntil.IsZero() || effectiveEntitledUntil.After(now)) {
+		effectiveEntitledUntil = now
 	}
 	appAccountToken := strings.TrimSpace(tx.AppAccountToken)
 	if appAccountToken == "" {
 		appAccountToken = strings.TrimSpace(latest.AppAccountToken)
 	}
 
-	now := s.clock.Now()
-	if allowTransfer && (effectiveRevoked || effectiveEntitledUntil.IsZero() || !now.Before(effectiveEntitledUntil)) {
+	if allowTransfer && !effectiveActive {
 		s.logAppleVerifyError(op, "inactive_or_revoked_restore")
 		s.writeError(w, http.StatusPaymentRequired, pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE, "cannot restore inactive or revoked subscription")
 		return
-	}
-
-	if effectiveRevoked {
-		effectiveEntitledUntil = time.Time{}
 	}
 	ent, err := s.store.VerifyOrRestoreEntitlement(
 		r.Context(),
@@ -736,8 +738,11 @@ func (s *Server) ensureCurrentEntitlement(ctx context.Context, userID string) (*
 		close(call.done)
 	}()
 
+	leaderCtx, leaderCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer leaderCancel()
+
 	now = s.clock.Now()
-	ent, err = s.store.GetEntitlementStatus(ctx, userID, now)
+	ent, err = s.store.GetEntitlementStatus(leaderCtx, userID, now)
 	if err != nil {
 		call.err = err
 		return nil, err
@@ -747,56 +752,113 @@ func (s *Server) ensureCurrentEntitlement(ctx context.Context, userID string) (*
 		return ent, nil
 	}
 
-	originalTxID, err := s.store.GetUserOriginalTransactionID(ctx, userID)
+	chains, err := s.store.ListUserEntitlementChains(leaderCtx, userID)
 	if err != nil {
 		call.err = err
 		return nil, err
 	}
-	if strings.TrimSpace(originalTxID) == "" {
-		call.ent = ent
-		return ent, nil
+
+	releaseClaim := func(txID string, expiredUntil time.Time, claimVer uint64) {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.store.ReleaseEntitlementRequeryClaim(releaseCtx, userID, txID, expiredUntil, claimVer, s.clock.Now())
 	}
-	expiredUntil := time.Unix(ent.EntitledUntil, 0).UTC()
-	claimed, err := s.store.TryClaimEntitlementRequery(ctx, userID, expiredUntil, now)
-	if err != nil {
-		call.err = err
-		return nil, err
+
+	var lastErr error
+	var latestStatus *pb.EntitlementStatus
+	for _, ch := range chains {
+		if ch == nil || ch.Revoked || ch.EntitledUntil.IsZero() || ch.EntitledUntil.Unix() <= 0 {
+			continue
+		}
+		checkNow := s.clock.Now()
+		if checkNow.Before(ch.EntitledUntil) {
+			if refreshed, getErr := s.store.GetEntitlementStatus(leaderCtx, userID, checkNow); getErr == nil && refreshed.Active {
+				call.ent = refreshed
+				return refreshed, nil
+			}
+			continue
+		}
+
+		expiredUntil := ch.EntitledUntil
+		claimVer, claimed, claimErr := s.store.TryClaimEntitlementRequery(leaderCtx, userID, ch.OriginalTransactionID, expiredUntil, checkNow)
+		if claimErr != nil {
+			lastErr = claimErr
+			continue
+		}
+		if !claimed {
+			continue
+		}
+
+		tx, queryErr := s.appStoreVerifier.QueryLatestTransaction(leaderCtx, ch.OriginalTransactionID)
+		if queryErr != nil || tx == nil {
+			s.logAppleVerifyError("expiry_requery", classifyAppleErrorCategory(queryErr))
+			if !errors.Is(queryErr, ErrNotFound) {
+				releaseClaim(ch.OriginalTransactionID, expiredUntil, claimVer)
+			}
+			if errors.Is(queryErr, ErrUpstreamApple) || errors.Is(queryErr, context.DeadlineExceeded) || errors.Is(queryErr, context.Canceled) {
+				lastErr = queryErr
+				if lastErr == nil {
+					lastErr = ErrUpstreamApple
+				}
+			}
+			continue
+		}
+		if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
+			s.logAppleVerifyError("expiry_requery", "unexpected_product_id")
+			continue
+		}
+
+		saveNow := s.clock.Now()
+		effectiveEntitledUntil := tx.EntitledUntil
+		effectiveRevoked := tx.Revoked
+		if effectiveRevoked {
+			effectiveEntitledUntil = time.Time{}
+		} else if !tx.Active && (effectiveEntitledUntil.IsZero() || effectiveEntitledUntil.After(saveNow)) {
+			effectiveEntitledUntil = saveNow
+		}
+
+		updated, saveErr := s.store.ApplyEntitlementUpdate(
+			leaderCtx,
+			userID,
+			ch.OriginalTransactionID,
+			effectiveEntitledUntil,
+			effectiveRevoked,
+			tx.SignedDate,
+			claimVer,
+			"",
+			saveNow,
+		)
+		if saveErr != nil {
+			releaseClaim(ch.OriginalTransactionID, expiredUntil, claimVer)
+			if !errors.Is(saveErr, ErrConflict) {
+				lastErr = saveErr
+			}
+			continue
+		}
+		latestStatus = updated
+		if updated.Active {
+			call.ent = updated
+			return updated, nil
+		}
 	}
-	if !claimed {
-		if refreshed, getErr := s.store.GetEntitlementStatus(ctx, userID, now); getErr == nil {
+
+	if refreshed, getErr := s.store.GetEntitlementStatus(leaderCtx, userID, s.clock.Now()); getErr == nil {
+		if refreshed.Active {
 			call.ent = refreshed
 			return refreshed, nil
 		}
-		call.ent = ent
-		return ent, nil
+		latestStatus = refreshed
 	}
-	tx, err := s.appStoreVerifier.QueryLatestTransaction(ctx, originalTxID)
-	if err != nil || tx == nil {
-		s.logAppleVerifyError("expiry_requery", classifyAppleErrorCategory(err))
-		if !errors.Is(err, ErrNotFound) {
-			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.store.ReleaseEntitlementRequeryClaim(releaseCtx, userID, expiredUntil, s.clock.Now())
-			cancel()
-		}
-		if errors.Is(err, ErrUpstreamApple) {
-			call.err = err
-			return nil, err
-		}
-		call.ent = ent
-		return ent, nil
+	if lastErr != nil {
+		call.err = lastErr
+		return nil, lastErr
 	}
-	if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
-		s.logAppleVerifyError("expiry_requery", "unexpected_product_id")
-		call.ent = ent
-		return ent, nil
+	if latestStatus != nil {
+		call.ent = latestStatus
+		return latestStatus, nil
 	}
-	updated, err := s.store.ApplyEntitlementUpdate(ctx, userID, originalTxID, tx.EntitledUntil, tx.Revoked, tx.SignedDate, s.clock.Now())
-	if err != nil {
-		call.err = err
-		return nil, err
-	}
-	call.ent = updated
-	return updated, nil
+	call.ent = ent
+	return ent, nil
 }
 
 func (s *Server) handleBillingStatus(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -880,23 +942,17 @@ func (s *Server) handleAppleNotificationWebhook(w http.ResponseWriter, r *http.R
 	}
 
 	now := s.clock.Now()
-	if strings.TrimSpace(notif.NotificationUUID) != "" {
-		recorded, err := s.store.RecordNotificationUUID(r.Context(), notif.NotificationUUID, now.Add(7*24*time.Hour))
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
-		if !recorded {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
+	entitledUntil := tx.EntitledUntil
+	if revoked {
+		entitledUntil = time.Time{}
+	} else if !tx.Active && entitledUntil.After(now) {
+		entitledUntil = now
 	}
-
 	signedDate := notif.SignedDate
 	if tx.SignedDate.After(signedDate) {
 		signedDate = tx.SignedDate
 	}
-	if _, err := s.store.ApplyEntitlementUpdate(r.Context(), "", tx.OriginalTransactionID, tx.EntitledUntil, revoked, signedDate, now); err != nil {
+	if _, err := s.store.ApplyEntitlementUpdate(r.Context(), "", tx.OriginalTransactionID, entitledUntil, revoked, signedDate, 0, notif.NotificationUUID, now); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			s.logger.Info("ignoring app store notification for unknown transaction",
 				slog.String("notification_type", notif.NotificationType),
@@ -1701,6 +1757,7 @@ func (v devAppStoreVerifier) parseSignedTransaction(signedJWS string) (*Verified
 			EntitledUntil:         entitledUntil,
 			ProductID:             productID,
 			Revoked:               revoked,
+			Active:                !revoked && !entitledUntil.IsZero() && now.Before(entitledUntil),
 			Environment:           "Sandbox",
 			SignedDate:            now,
 		}, nil
@@ -1743,12 +1800,14 @@ func (v devAppStoreVerifier) parseSignedTransaction(signedJWS string) (*Verified
 		if env == "" {
 			env = "Sandbox"
 		}
+		revoked := claims.RevocationDate > 0
 		return &VerifiedTransaction{
 			OriginalTransactionID: txID,
 			AppAccountToken:       strings.TrimSpace(claims.AppAccountToken),
 			EntitledUntil:         entitledUntil,
 			ProductID:             strings.TrimSpace(claims.ProductID),
-			Revoked:               claims.RevocationDate > 0,
+			Revoked:               revoked,
+			Active:                !revoked && !entitledUntil.IsZero() && now.Before(entitledUntil),
 			Environment:           env,
 			SignedDate:            signedDate,
 		}, nil
@@ -1792,6 +1851,7 @@ func (v devAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalT
 		OriginalTransactionID: txID,
 		EntitledUntil:         now.Add(365 * 24 * time.Hour),
 		ProductID:             "dev.agentaccess.pro.yearly",
+		Active:                true,
 		Environment:           "Sandbox",
 		SignedDate:            now,
 	}, nil
@@ -1840,6 +1900,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPaylo
 				EntitledUntil:         entitledUntil,
 				ProductID:             "dev.agentaccess.pro.yearly",
 				Revoked:               revoked,
+				Active:                !revoked && !entitledUntil.IsZero() && now.Before(entitledUntil),
 				Environment:           "Sandbox",
 				SignedDate:            now,
 			}
@@ -1915,8 +1976,11 @@ func (v devAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPaylo
 			}
 		}
 	}
-	if tx != nil && (notifType == "REFUND" || notifType == "REVOKE") {
-		tx.Revoked = true
+	if tx != nil {
+		if notifType == "REFUND" || notifType == "REVOKE" {
+			tx.Revoked = true
+		}
+		tx.Active = !tx.Revoked && !tx.EntitledUntil.IsZero() && now.Before(tx.EntitledUntil)
 	}
 
 	return &AppStoreNotification{

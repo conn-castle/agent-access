@@ -27,12 +27,15 @@ import (
 // UpdateExpression, ReturnValues, Query pagination, Batch operations, and
 // atomic TransactWriteItems with CancellationReasons.
 type memDynamoDB struct {
-	mu          sync.Mutex
-	tableName   string
-	items       map[string]map[string]types.AttributeValue // pk + "\x00" + sk -> item
-	queryPage   int                                        // optional page cap for testing pagination
-	lagGSIs     bool
-	gsiSnapshot map[string]map[string]types.AttributeValue
+	mu               sync.Mutex
+	tableName        string
+	items            map[string]map[string]types.AttributeValue // pk + "\x00" + sk -> item
+	queryPage        int                                        // optional page cap for testing pagination
+	lagGSIs          bool
+	gsiSnapshot      map[string]map[string]types.AttributeValue
+	failNextTransact error
+	failNextGetKey   string
+	failNextGetErr   error
 }
 
 func newMemDynamoDB(tableName string) *memDynamoDB {
@@ -105,6 +108,12 @@ func (m *memDynamoDB) GetItem(_ context.Context, params *dynamodb.GetItemInput, 
 	}
 	pk, sk, err := keyStrings(params.Key)
 	if err != nil {
+		return nil, err
+	}
+	if m.failNextGetErr != nil && (m.failNextGetKey == "" || m.failNextGetKey == memCompositeKey(pk, sk)) {
+		err := m.failNextGetErr
+		m.failNextGetErr = nil
+		m.failNextGetKey = ""
 		return nil, err
 	}
 	item := m.items[memCompositeKey(pk, sk)]
@@ -344,6 +353,12 @@ func (m *memDynamoDB) BatchWriteItem(_ context.Context, params *dynamodb.BatchWr
 func (m *memDynamoDB) TransactWriteItems(_ context.Context, params *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.failNextTransact != nil {
+		err := m.failNextTransact
+		m.failNextTransact = nil
+		return nil, err
+	}
 
 	staged := make(map[string]map[string]types.AttributeValue, len(m.items))
 	for k, v := range m.items {
@@ -982,7 +997,7 @@ func TestDynamoDBStoreEntitlementVerifyRestoreRequeryAndWebhook(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			claimed, err := store.TryClaimEntitlementRequery(ctx, userB, t1, expiredNow)
+			_, claimed, err := store.TryClaimEntitlementRequery(ctx, userB, "tx-shared-1", t1, expiredNow)
 			if err != nil {
 				t.Errorf("TryClaimEntitlementRequery error: %v", err)
 				return
@@ -1001,11 +1016,11 @@ func TestDynamoDBStoreEntitlementVerifyRestoreRequeryAndWebhook(t *testing.T) {
 
 	// ApplyEntitlementUpdate via originalTxID extends and then revokes.
 	t2 := expiredNow.Add(30 * 24 * time.Hour)
-	updated, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, false, expiredNow, expiredNow)
+	updated, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, false, expiredNow, 0, "", expiredNow)
 	if err != nil || !updated.Active || updated.EntitledUntil != t2.Unix() {
 		t.Fatalf("ApplyEntitlementUpdate renew: %+v err=%v", updated, err)
 	}
-	revoked, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, true, expiredNow.Add(time.Second), expiredNow)
+	revoked, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, true, expiredNow.Add(time.Second), 0, "", expiredNow)
 	if err != nil || revoked.Active || revoked.EntitledUntil != 0 {
 		t.Fatalf("ApplyEntitlementUpdate revoke: %+v err=%v", revoked, err)
 	}
@@ -1051,7 +1066,8 @@ func TestDynamoDBStoreDevicesAPNsPairingAndDeleteAccount(t *testing.T) {
 		t.Fatalf("expected APNs uniqueness on CreateDevice, got %+v, %+v", devs[0], devs[1])
 	}
 
-	if err := store.UpdateDeviceAPNsToken(ctx, "user-dev", "dev-1", "apns-tok-shared"); err != nil {
+	tUpdate := now.Add(5 * time.Second)
+	if err := store.UpdateDeviceAPNsToken(ctx, "user-dev", "dev-1", "apns-tok-shared", tUpdate); err != nil {
 		t.Fatalf("UpdateDeviceAPNsToken: %v", err)
 	}
 	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-dev")
@@ -1059,22 +1075,22 @@ func TestDynamoDBStoreDevicesAPNsPairingAndDeleteAccount(t *testing.T) {
 		t.Fatalf("expected APNs uniqueness on UpdateDeviceAPNsToken, got %+v, %+v", devs[0], devs[1])
 	}
 
-	// ClearDeviceAPNsToken uses GSI2 lookup by deviceID alone and requires expectedToken match.
-	if err := store.ClearDeviceAPNsToken(ctx, "dev-1", "different-token"); err != nil {
+	// ClearDeviceAPNsToken checks userID, expectedToken, expectedGen, and timestamp.
+	if err := store.ClearDeviceAPNsToken(ctx, "user-dev", "dev-1", "different-token", devs[0].APNsGeneration, tUpdate.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken mismatch: %v", err)
 	}
 	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-dev")
 	if devs[0].APNSToken != "apns-tok-shared" {
 		t.Fatalf("expected APNs token preserved on mismatch, got %q", devs[0].APNSToken)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, "dev-1", "apns-tok-shared"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "user-dev", "dev-1", "apns-tok-shared", devs[0].APNsGeneration, tUpdate.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken: %v", err)
 	}
 	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-dev")
 	if devs[0].APNSToken != "" {
 		t.Fatalf("expected cleared APNs token, got %q", devs[0].APNSToken)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, "dev-nonexistent", "apns-tok-shared"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "user-dev", "dev-nonexistent", "apns-tok-shared", 1, tUpdate.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken missing device: %v", err)
 	}
 
@@ -1176,6 +1192,10 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
+	if err := store.EnsureAccount(ctx, "user-req", now.Add(time.Hour), now); err != nil {
+		t.Fatalf("EnsureAccount: %v", err)
+	}
+
 	rec := &pb.AuthRequestRecord{
 		Id:         "req-1",
 		UserId:     "user-req",
@@ -1203,6 +1223,9 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	wantTTL := rec.ExpiresAt + requestTTLGraceSeconds
 	if ttlAV, ok := rawReq["ttl"].(*types.AttributeValueMemberN); !ok || ttlAV.Value != strconv.FormatInt(wantTTL, 10) {
 		t.Fatalf("expected request ttl=%d, got %+v", wantTTL, rawReq["ttl"])
+	}
+	if _, hasGSI2 := rawReq["gsi2_pk"]; hasGSI2 {
+		t.Fatal("expected gsi2_pk not written on request item")
 	}
 
 	// Concurrent TryAcquireReadyLock: exactly 1 device wins, others get ErrAlreadyInProgress.
@@ -1421,4 +1444,197 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 	if rec.State != pb.RequestState_REQUEST_STATE_DENIED {
 		t.Fatalf("expected DENIED state, got %v", rec.State)
 	}
+}
+
+type hookTransactDDB struct {
+	*memDynamoDB
+	beforeTransact func()
+}
+
+func (h *hookTransactDDB) TransactWriteItems(ctx context.Context, params *dynamodb.TransactWriteItemsInput, optFns ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if h.beforeTransact != nil {
+		fn := h.beforeTransact
+		h.beforeTransact = nil
+		fn()
+	}
+	return h.memDynamoDB.TransactWriteItems(ctx, params, optFns...)
+}
+
+func TestDynamoDBStoreRound2Hardening(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	t.Run("getOrigTxItem_errors_propagated_on_claim_and_release", func(t *testing.T) {
+		store, ddb := newTestDDBStore(t)
+		tExp := now.Add(-time.Minute)
+		if err := store.EnsureAccount(ctx, "user-err", time.Time{}, now); err != nil {
+			t.Fatalf("EnsureAccount: %v", err)
+		}
+		if _, err := store.VerifyOrRestoreEntitlement(ctx, "user-err", "tx-err", "user-err", tExp, false, tExp, false, now); err != nil {
+			t.Fatalf("verify: %v", err)
+		}
+
+		ddb.mu.Lock()
+		ddb.failNextGetKey = memCompositeKey(origTxPK("tx-err"), metaSK())
+		ddb.failNextGetErr = errors.New("ddb read timeout")
+		ddb.mu.Unlock()
+		if _, _, err := store.TryClaimEntitlementRequery(ctx, "user-err", "tx-err", tExp, now); err == nil {
+			t.Fatal("expected TryClaimEntitlementRequery to propagate getOrigTxItem error")
+		}
+
+		claimVer, claimed, err := store.TryClaimEntitlementRequery(ctx, "user-err", "tx-err", tExp, now)
+		if err != nil || !claimed {
+			t.Fatalf("TryClaimEntitlementRequery: claimed=%v err=%v", claimed, err)
+		}
+
+		ddb.mu.Lock()
+		ddb.failNextGetKey = memCompositeKey(origTxPK("tx-err"), metaSK())
+		ddb.failNextGetErr = errors.New("ddb read timeout")
+		ddb.mu.Unlock()
+		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-err", "tx-err", tExp, claimVer, now); err == nil {
+			t.Fatal("expected ReleaseEntitlementRequeryClaim to propagate getOrigTxItem error")
+		}
+	})
+
+	t.Run("create_request_and_approve_pairing_require_account", func(t *testing.T) {
+		store, _ := newTestDDBStore(t)
+		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         "req-no-acct",
+			UserId:     "missing-user",
+			HostId:     "host-1",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound when creating request for missing account, got %v", err)
+		}
+
+		_, pollHash, _ := e2ee.GenerateOpaqueToken()
+		_, hostTokHash, _ := e2ee.GenerateOpaqueToken()
+		if err := store.CreatePairingSession(ctx, &PairingSession{
+			LookupID:         "pair-no-acct",
+			HostEphemeralPub: []byte("pub-1234567890123456789012345678"),
+			PubMAC:           []byte("mac-1234567890123456789012345678"),
+			HostName:         "box",
+			PollTokenHash:    pollHash,
+			ExpiresAt:        now.Add(10 * time.Minute),
+		}); err != nil {
+			t.Fatalf("CreatePairingSession: %v", err)
+		}
+		if err := store.ApprovePairingSession(ctx, "pair-no-acct", &StoredHost{
+			ID:        "host-no-acct",
+			UserID:    "missing-user",
+			Name:      "box",
+			CreatedAt: now,
+		}, hostTokHash, []byte("enc"), []byte("ct"), now); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound when approving pairing for missing account, got %v", err)
+		}
+	})
+
+	t.Run("mismatched_active_request_pointer_isolated_in_list_and_delete", func(t *testing.T) {
+		store, ddb := newTestDDBStore(t)
+		if err := store.EnsureAccount(ctx, "user-iso-a", now.Add(time.Hour), now); err != nil {
+			t.Fatalf("EnsureAccount A: %v", err)
+		}
+		if err := store.EnsureAccount(ctx, "user-iso-b", now.Add(time.Hour), now); err != nil {
+			t.Fatalf("EnsureAccount B: %v", err)
+		}
+		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         "req-of-b",
+			UserId:     "user-iso-b",
+			HostId:     "host-b",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("CreateRequest B: %v", err)
+		}
+
+		// Inject a mismatched ACTREQ# pointer under user-iso-a pointing to req-of-b (with user_id=user-iso-a).
+		ddb.mu.Lock()
+		ddb.items[memCompositeKey(userPK("user-iso-a"), activeRequestSK("req-of-b"))] = map[string]types.AttributeValue{
+			"pk":          &types.AttributeValueMemberS{Value: userPK("user-iso-a")},
+			"sk":          &types.AttributeValueMemberS{Value: activeRequestSK("req-of-b")},
+			"entity_type": &types.AttributeValueMemberS{Value: ddbEntityActiveReq},
+			"request_id":  &types.AttributeValueMemberS{Value: "req-of-b"},
+			"user_id":     &types.AttributeValueMemberS{Value: "user-iso-a"},
+		}
+		ddb.mu.Unlock()
+
+		activeA, err := store.ListActiveRequests(ctx, "user-iso-a", now)
+		if err != nil || len(activeA) != 0 {
+			t.Fatalf("expected mismatched ACTREQ# skipped in ListActiveRequests(A), got active=%+v err=%v", activeA, err)
+		}
+		if ddb.getRawItem(userPK("user-iso-a"), activeRequestSK("req-of-b")) != nil {
+			t.Fatal("expected mismatched ACTREQ# pointer deleted during ListActiveRequests")
+		}
+
+		// Re-inject mismatched pointer and delete user-iso-a: user-iso-b's request MUST survive!
+		ddb.mu.Lock()
+		ddb.items[memCompositeKey(userPK("user-iso-a"), activeRequestSK("req-of-b"))] = map[string]types.AttributeValue{
+			"pk":          &types.AttributeValueMemberS{Value: userPK("user-iso-a")},
+			"sk":          &types.AttributeValueMemberS{Value: activeRequestSK("req-of-b")},
+			"entity_type": &types.AttributeValueMemberS{Value: ddbEntityActiveReq},
+			"request_id":  &types.AttributeValueMemberS{Value: "req-of-b"},
+			"user_id":     &types.AttributeValueMemberS{Value: "user-iso-a"},
+		}
+		ddb.mu.Unlock()
+		if err := store.DeleteAccount(ctx, "user-iso-a"); err != nil {
+			t.Fatalf("DeleteAccount(A): %v", err)
+		}
+		gotB, err := store.GetRequest(ctx, "req-of-b", now)
+		if err != nil || gotB.UserId != "user-iso-b" {
+			t.Fatalf("expected user-iso-b's request preserved after DeleteAccount(A), got rec=%+v err=%v", gotB, err)
+		}
+	})
+
+	t.Run("webhook_resolves_new_owner_on_concurrent_restore_conflict", func(t *testing.T) {
+		rawDDB := newMemDynamoDB("agent-access-test")
+		hookDDB := &hookTransactDDB{memDynamoDB: rawDDB}
+		store, err := NewDynamoDBStore(hookDDB, "agent-access-test")
+		if err != nil {
+			t.Fatalf("NewDynamoDBStore: %v", err)
+		}
+		baseStore, err := NewDynamoDBStore(rawDDB, "agent-access-test")
+		if err != nil {
+			t.Fatalf("NewDynamoDBStore base: %v", err)
+		}
+
+		if err := baseStore.EnsureAccount(ctx, "user-owner-a", time.Time{}, now); err != nil {
+			t.Fatalf("EnsureAccount A: %v", err)
+		}
+		if err := baseStore.EnsureAccount(ctx, "user-owner-b", time.Time{}, now); err != nil {
+			t.Fatalf("EnsureAccount B: %v", err)
+		}
+		t1 := now.Add(24 * time.Hour)
+		if _, err := baseStore.VerifyOrRestoreEntitlement(ctx, "user-owner-a", "tx-race-owner", "user-owner-a", t1, false, now, false, now); err != nil {
+			t.Fatalf("seed tx-race-owner on A: %v", err)
+		}
+
+		// Right before webhook ApplyEntitlementUpdate commits its TransactWriteItems for A,
+		// simulate a concurrent /restore transferring tx-race-owner from A to B!
+		hookDDB.beforeTransact = func() {
+			if _, err := baseStore.VerifyOrRestoreEntitlement(ctx, "user-owner-b", "tx-race-owner", "user-owner-a", t1, false, now.Add(time.Second), true, now); err != nil {
+				t.Errorf("concurrent restore transfer failed: %v", err)
+			}
+		}
+
+		t2 := now.Add(60 * 24 * time.Hour)
+		ent, err := store.ApplyEntitlementUpdate(ctx, "", "tx-race-owner", t2, false, now.Add(2*time.Second), 0, "notif-concurrent-transfer", now)
+		if err != nil || !ent.Active || ent.EntitledUntil != t2.Unix() {
+			t.Fatalf("expected webhook ApplyEntitlementUpdate to resolve new owner B and succeed, got ent=%+v err=%v", ent, err)
+		}
+		entB, _ := baseStore.GetEntitlementStatus(ctx, "user-owner-b", now)
+		if !entB.Active || entB.EntitledUntil != t2.Unix() {
+			t.Fatalf("expected B entitled to t2 (%d), got %+v", t2.Unix(), entB)
+		}
+		entA, _ := baseStore.GetEntitlementStatus(ctx, "user-owner-a", now)
+		if entA.Active || entA.EntitledUntil != 0 {
+			t.Fatalf("expected A inactive after transfer, got %+v", entA)
+		}
+	})
 }

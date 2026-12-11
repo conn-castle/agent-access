@@ -293,23 +293,33 @@ func TestBuildRelayRuntime(t *testing.T) {
 		}, []byte("01234567890123456789012345678901")); err != nil {
 			t.Fatalf("CreateDevice: %v", err)
 		}
+		if err := store.UpdateDeviceAPNsToken(ctx, "user-apns", "dev-ios-1", "current-apns-tok", now.Add(time.Second)); err != nil {
+			t.Fatalf("UpdateDeviceAPNsToken: %v", err)
+		}
 
 		cb := onUnregisteredDeviceToken(store, logger)
-		// Mismatched token must not clear current token.
-		cb(ctx, "dev-ios-1", "different-token")
-		devs, err := func() ([]*relay.StoredDevice, error) {
-			d, _, err := store.ListDevicesAndHosts(ctx, "user-apns")
-			return d, err
-		}()
+		devs, _, err := store.ListDevicesAndHosts(ctx, "user-apns")
+		if err != nil || len(devs) != 1 {
+			t.Fatalf("ListDevicesAndHosts: devs=%+v err=%v", devs, err)
+		}
+		curGen := devs[0].APNsGeneration
+		updatedMS := devs[0].APNsUpdatedAt.UnixMilli()
+
+		// Mismatched userID, token, generation, or older timestamp must NOT clear current token.
+		cb(ctx, "other-user", "dev-ios-1", "current-apns-tok", curGen, updatedMS)
+		cb(ctx, "user-apns", "dev-ios-1", "different-token", curGen, updatedMS)
+		cb(ctx, "user-apns", "dev-ios-1", "current-apns-tok", curGen-1, updatedMS)
+		cb(ctx, "user-apns", "dev-ios-1", "current-apns-tok", curGen, updatedMS-1)
+		devs, _, err = store.ListDevicesAndHosts(ctx, "user-apns")
 		if err != nil {
 			t.Fatalf("ListDevicesAndHosts: %v", err)
 		}
-		if len(devs) != 1 || devs[0].APNSToken != "stale-apns-tok" {
-			t.Fatalf("expected APNSToken preserved on mismatch, got %+v", devs)
+		if len(devs) != 1 || devs[0].APNSToken != "current-apns-tok" {
+			t.Fatalf("expected APNSToken preserved on stale/mismatched 410, got %+v", devs)
 		}
 
-		// Matching token clears it.
-		cb(ctx, "dev-ios-1", "stale-apns-tok")
+		// Matching userID, token, generation, and timestamp >= APNsUpdatedAt clears it.
+		cb(ctx, "user-apns", "dev-ios-1", "current-apns-tok", curGen, updatedMS)
 		devs, _, err = store.ListDevicesAndHosts(ctx, "user-apns")
 		if err != nil {
 			t.Fatalf("ListDevicesAndHosts: %v", err)

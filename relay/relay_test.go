@@ -3620,7 +3620,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		AppAccountToken:       authResp.UserId,
 		EntitledUntil:         t1,
 		ProductID:             cfg.ExpectedProductID,
-		Environment:           "Production",
+		Active:                true,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
@@ -3661,7 +3662,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		OriginalTransactionID: "tx-requery-1",
 		EntitledUntil:         t2,
 		ProductID:             cfg.ExpectedProductID,
-		Environment:           "Production",
+		Active:                true,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
@@ -3727,7 +3729,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		AppAccountToken:       authResp.UserId,
 		EntitledUntil:         t3,
 		ProductID:             cfg.ExpectedProductID,
-		Environment:           "Production",
+		Active:                true,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
@@ -3743,7 +3746,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		OriginalTransactionID: "tx-requery-1",
 		EntitledUntil:         t4,
 		ProductID:             cfg.ExpectedProductID,
-		Environment:           "Production",
+		Active:                true,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
@@ -3769,22 +3773,31 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDevicesAndHosts: %v", err)
 	}
-	var found bool
+	var iosDev *StoredDevice
 	for _, d := range devs {
 		if d.ID == iosID {
-			found = true
+			iosDev = d
 			if d.APNSToken != "apns-token-iphone" {
 				t.Fatalf("expected initial apns-token-iphone, got %q", d.APNSToken)
 			}
 		}
 	}
-	if !found {
+	if iosDev == nil {
 		t.Fatalf("missing ios device %s", iosID)
 	}
 
-	// Mismatched expected token does NOT clear current token.
-	if err := store.ClearDeviceAPNsToken(ctx, iosID, "stale-other-token"); err != nil {
+	// Mismatched expected token, userID, generation, or timestamp does NOT clear current token.
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", iosID, "stale-other-token", iosDev.APNsGeneration, iosDev.APNsUpdatedAt.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken mismatch: %v", err)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, "other-user", iosID, "apns-token-iphone", iosDev.APNsGeneration, iosDev.APNsUpdatedAt.UnixMilli()); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken wrong user: %v", err)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", iosID, "apns-token-iphone", iosDev.APNsGeneration+1, iosDev.APNsUpdatedAt.UnixMilli()); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken wrong gen: %v", err)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", iosID, "apns-token-iphone", iosDev.APNsGeneration, iosDev.APNsUpdatedAt.Add(-time.Millisecond).UnixMilli()); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken stale ts: %v", err)
 	}
 	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-1")
 	for _, d := range devs {
@@ -3794,7 +3807,7 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	}
 
 	// ClearDeviceAPNsToken removes stale token on 410 Unregistered while keeping device active.
-	if err := store.ClearDeviceAPNsToken(ctx, iosID, "apns-token-iphone"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", iosID, "apns-token-iphone", iosDev.APNsGeneration, iosDev.APNsUpdatedAt.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken: %v", err)
 	}
 	devs, _, err = store.ListDevicesAndHosts(ctx, "user-1")
@@ -3811,10 +3824,10 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("revoke device status %d", code)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, iosID, "apns-token-iphone"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", iosID, "apns-token-iphone", iosDev.APNsGeneration, iosDev.APNsUpdatedAt.UnixMilli()); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on deleted device failed: %v", err)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, "dev_does_not_exist", "apns-token-iphone"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "user-1", "dev_does_not_exist", "apns-token-iphone", 1, 0); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on unknown device failed: %v", err)
 	}
 }
@@ -3865,7 +3878,8 @@ func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testi
 		EntitledUntil:         time.Time{},
 		ProductID:             cfg.ExpectedProductID,
 		Revoked:               true,
-		Environment:           "Production",
+		Active:                false,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now().Add(time.Second),
 	}
 	verifier.mu.Unlock()
@@ -3892,7 +3906,8 @@ func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testi
 		EntitledUntil:         future,
 		ProductID:             cfg.ExpectedProductID,
 		Revoked:               false,
-		Environment:           "Production",
+		Active:                true,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
@@ -3910,7 +3925,8 @@ func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testi
 		EntitledUntil:         clk.Now().Add(-time.Minute),
 		ProductID:             cfg.ExpectedProductID,
 		Revoked:               false,
-		Environment:           "Production",
+		Active:                false,
+		Environment:           "Sandbox",
 		SignedDate:            clk.Now().Add(time.Second),
 	}
 	verifier.mu.Unlock()
@@ -4011,6 +4027,7 @@ func TestConcurrentExpiryRequerySingleflightAndTransientBackoff(t *testing.T) {
 		OriginalTransactionID: "tx-sf-1",
 		EntitledUntil:         t2,
 		ProductID:             cfg.ExpectedProductID,
+		Active:                true,
 		Environment:           "Production",
 		SignedDate:            clk.Now(),
 	}
@@ -4073,6 +4090,7 @@ func TestConcurrentExpiryRequerySingleflightAndTransientBackoff(t *testing.T) {
 		OriginalTransactionID: "tx-sf-1",
 		EntitledUntil:         t3,
 		ProductID:             cfg.ExpectedProductID,
+		Active:                true,
 		Environment:           "Production",
 		SignedDate:            clk.Now(),
 	}
@@ -4212,6 +4230,7 @@ func TestAppleVerifyErrorLoggingAndUpstream503Mapping(t *testing.T) {
 			OriginalTransactionID: "tx-dedupe",
 			EntitledUntil:         t2,
 			ProductID:             cfg.ExpectedProductID,
+			Active:                true,
 			SignedDate:            clk.Now().Add(time.Minute),
 		},
 	}
@@ -4319,5 +4338,282 @@ func TestWebSocketKeepalivePingLoop(t *testing.T) {
 		if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected quiet WS session kept alive through keepalive pings, got %v", err)
 		}
+	}
+}
+
+type multiTxAppStoreVerifier struct {
+	mu           sync.Mutex
+	clock        Clock
+	txByID       map[string]*VerifiedTransaction
+	errByID      map[string]error
+	queriedOrder []string
+	startedCh    chan struct{}
+	releaseCh    chan struct{}
+}
+
+func (m *multiTxAppStoreVerifier) VerifySignedTransaction(ctx context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	return devAppStoreVerifier{clock: m.clock}.VerifySignedTransaction(ctx, signedJWS)
+}
+
+func (m *multiTxAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+	return devAppStoreVerifier{clock: m.clock}.VerifyNotificationV2(ctx, signedPayload)
+}
+
+func (m *multiTxAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalTransactionID string) (*VerifiedTransaction, error) {
+	m.mu.Lock()
+	m.queriedOrder = append(m.queriedOrder, originalTransactionID)
+	started := m.startedCh
+	release := m.releaseCh
+	m.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.errByID[originalTransactionID]; err != nil {
+		return nil, err
+	}
+	if tx := m.txByID[originalTransactionID]; tx != nil {
+		cp := *tx
+		return &cp, nil
+	}
+	return nil, ErrNotFound
+}
+
+type failingApplyStore struct {
+	Store
+	mu           sync.Mutex
+	failApply    bool
+	applyErr     error
+	releaseCalls int
+}
+
+func (f *failingApplyStore) ApplyEntitlementUpdate(ctx context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, claimVersion uint64, notificationUUID string, now time.Time) (*pb.EntitlementStatus, error) {
+	f.mu.Lock()
+	shouldFail := f.failApply
+	err := f.applyErr
+	f.mu.Unlock()
+	if shouldFail {
+		return nil, err
+	}
+	return f.Store.ApplyEntitlementUpdate(ctx, userID, originalTxID, entitledUntil, revoked, signedDate, claimVersion, notificationUUID, now)
+}
+
+func (f *failingApplyStore) ReleaseEntitlementRequeryClaim(ctx context.Context, userID, originalTxID string, expiredUntil time.Time, claimVersion uint64, now time.Time) error {
+	f.mu.Lock()
+	f.releaseCalls++
+	f.mu.Unlock()
+	return f.Store.ReleaseEntitlementRequeryClaim(ctx, userID, originalTxID, expiredUntil, claimVersion, now)
+}
+
+func TestAuthoritativeAppStoreReconciliationEnvAndShorten(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	verifier := &multiTxAppStoreVerifier{
+		clock:   clk,
+		txByID:  make(map[string]*VerifiedTransaction),
+		errByID: make(map[string]error),
+	}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = devAppleAuthVerifier{}
+	cfg.AppStoreVerifier = verifier
+	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+	var authA pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-auth-reconcile",
+		DeviceName:    "iPhone",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authA); code != http.StatusOK {
+		t.Fatalf("authA status %d", code)
+	}
+
+	future := clk.Now().Add(30 * 24 * time.Hour)
+
+	// 1. Environment mismatch between submitted JWS (Sandbox) and reconciled Server API (Production) -> 400!
+	verifier.mu.Lock()
+	verifier.txByID["tx-env-mismatch"] = &VerifiedTransaction{
+		OriginalTransactionID: "tx-env-mismatch",
+		AppAccountToken:       authA.UserId,
+		EntitledUntil:         future,
+		ProductID:             cfg.ExpectedProductID,
+		Active:                true,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-env-mismatch:" + authA.UserId + ":" + formatInt64(future.Unix()),
+	}, &errResp); code != http.StatusBadRequest || errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+		t.Fatalf("expected 400 INVALID_REQUEST on environment mismatch, got code=%d err=%+v", code, &errResp)
+	}
+
+	// 2. Seed tx-1 active (+30d) and tx-2 active (+10d), then reconcile tx-1 as billing-retry/inactive
+	//    using a submitted JWS with NEWER signedDate and future expiresDate: reconciled inactive MUST win and clear tx-1,
+	//    while preserving unrelated active tx-2!
+	t1 := clk.Now().Add(30 * 24 * time.Hour)
+	t2 := clk.Now().Add(10 * 24 * time.Hour)
+	if _, err := store.VerifyOrRestoreEntitlement(context.Background(), authA.UserId, "tx-1", authA.UserId, t1, false, clk.Now(), false, clk.Now()); err != nil {
+		t.Fatalf("seed tx-1: %v", err)
+	}
+	if _, err := store.VerifyOrRestoreEntitlement(context.Background(), authA.UserId, "tx-2", authA.UserId, t2, false, clk.Now(), false, clk.Now()); err != nil {
+		t.Fatalf("seed tx-2: %v", err)
+	}
+
+	// Advance clock so submitted dev-jws has SignedDate = clk.Now() (+5m), while reconciled API has older SignedDate (-1m) and Active=false.
+	clk.Advance(5 * time.Minute)
+	verifier.mu.Lock()
+	verifier.txByID["tx-1"] = &VerifiedTransaction{
+		OriginalTransactionID: "tx-1",
+		AppAccountToken:       authA.UserId,
+		EntitledUntil:         clk.Now(),
+		ProductID:             cfg.ExpectedProductID,
+		Revoked:               false,
+		Active:                false,
+		Environment:           "Sandbox",
+		SignedDate:            clk.Now().Add(-time.Minute),
+	}
+	verifier.mu.Unlock()
+
+	var statusAfterVerify pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-1:" + authA.UserId + ":" + formatInt64(future.Unix()),
+	}, &statusAfterVerify); code != http.StatusOK {
+		t.Fatalf("verify tx-1 status %d", code)
+	}
+	// tx-1 shortened to inactive, so account falls back to tx-2 (+10d)!
+	if !statusAfterVerify.Active || statusAfterVerify.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected tx-1 shortened and account falling back to tx-2 (%d), got %+v", t2.Unix(), &statusAfterVerify)
+	}
+	ch1, _ := store.GetEntitlementChain(context.Background(), "tx-1")
+	if ch1 == nil || ch1.EntitledUntil.After(clk.Now()) {
+		t.Fatalf("expected tx-1 chain shortened to <= now, got %+v", ch1)
+	}
+}
+
+func TestMultiChainExpiryRequeryLeaderCancelAndStoreSaveRelease(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	baseStore := NewMemoryStore()
+	fStore := &failingApplyStore{Store: baseStore}
+	verifier := &multiTxAppStoreVerifier{
+		clock:   clk,
+		txByID:  make(map[string]*VerifiedTransaction),
+		errByID: make(map[string]error),
+	}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = devAppleAuthVerifier{}
+	cfg.AppStoreVerifier = verifier
+	srv := NewServer(fStore, clk, &recordingNotifier{}, nil, cfg)
+
+	var authResp pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-mc-rq",
+		DeviceName:    "iPhone",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authResp); code != http.StatusOK {
+		t.Fatalf("apple sign-in status %d", code)
+	}
+
+	// User owns two expired chains: tx-a (expired at -1m) and tx-b (expired at -2m).
+	tAExp := clk.Now().Add(-time.Minute)
+	tBExp := clk.Now().Add(-2 * time.Minute)
+	if _, err := baseStore.VerifyOrRestoreEntitlement(context.Background(), authResp.UserId, "tx-a", authResp.UserId, tAExp, false, tAExp, false, clk.Now()); err != nil {
+		t.Fatalf("seed tx-a: %v", err)
+	}
+	if _, err := baseStore.VerifyOrRestoreEntitlement(context.Background(), authResp.UserId, "tx-b", authResp.UserId, tBExp, false, tBExp, false, clk.Now()); err != nil {
+		t.Fatalf("seed tx-b: %v", err)
+	}
+
+	// 1. Store ApplyEntitlementUpdate fails transiently -> ReleaseEntitlementRequeryClaim MUST be called!
+	tRenew := clk.Now().Add(30 * 24 * time.Hour)
+	verifier.mu.Lock()
+	verifier.txByID["tx-a"] = &VerifiedTransaction{
+		OriginalTransactionID: "tx-a",
+		EntitledUntil:         tAExp,
+		ProductID:             cfg.ExpectedProductID,
+		Active:                false,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.txByID["tx-b"] = &VerifiedTransaction{
+		OriginalTransactionID: "tx-b",
+		EntitledUntil:         tRenew,
+		ProductID:             cfg.ExpectedProductID,
+		Active:                true,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
+
+	fStore.mu.Lock()
+	fStore.failApply = true
+	fStore.applyErr = errors.New("transient store save error")
+	fStore.mu.Unlock()
+
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, nil); code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when store save fails, got %d", code)
+	}
+	fStore.mu.Lock()
+	releases := fStore.releaseCalls
+	fStore.failApply = false
+	fStore.mu.Unlock()
+	if releases != 2 {
+		t.Fatalf("expected ReleaseEntitlementRequeryClaim called for both failed saves, got %d", releases)
+	}
+
+	// 2. After 10s backoff, cancel leader HTTP context mid-flight: singleflight leader MUST complete
+	//    via context.WithoutCancel, check tx-a (expired) AND tx-b (renewed!), and deliver active to follower!
+	clk.Advance(11 * time.Second)
+	startedCh := make(chan struct{}, 4)
+	releaseCh := make(chan struct{})
+	verifier.mu.Lock()
+	verifier.startedCh = startedCh
+	verifier.releaseCh = releaseCh
+	verifier.queriedOrder = nil
+	verifier.mu.Unlock()
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := srv.ensureCurrentEntitlement(leaderCtx, authResp.UserId)
+		leaderDone <- err
+	}()
+
+	<-startedCh
+	followerDone := make(chan *pb.EntitlementStatus, 1)
+	go func() {
+		ent, err := srv.ensureCurrentEntitlement(context.Background(), authResp.UserId)
+		if err != nil {
+			t.Errorf("follower ensureCurrentEntitlement failed: %v", err)
+		}
+		followerDone <- ent
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Cancel leader's request context BEFORE Apple finishes!
+	cancelLeader()
+	close(releaseCh)
+
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader should complete via context.WithoutCancel, got %v", err)
+	}
+	followerEnt := <-followerDone
+	if followerEnt == nil || !followerEnt.Active || followerEnt.EntitledUntil != tRenew.Unix() {
+		t.Fatalf("expected follower to receive renewed tx-b (%d), got %+v", tRenew.Unix(), followerEnt)
+	}
+	verifier.mu.Lock()
+	queried := append([]string(nil), verifier.queriedOrder...)
+	verifier.mu.Unlock()
+	if len(queried) != 2 || queried[0] != "tx-a" || queried[1] != "tx-b" {
+		t.Fatalf("expected both tx-a and tx-b queried in order, got %v", queried)
 	}
 }

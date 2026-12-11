@@ -25,6 +25,7 @@ const (
 	defaultAppStoreSandboxURL    = "https://api.storekit.sandbox.itunes.apple.com"
 	appStoreJWTAudience          = "appstoreconnect-v1"
 	appStoreNotFoundErrorCode    = 4040010
+	maxAppStoreSignedDateSkew    = 5 * time.Minute
 )
 
 var (
@@ -176,6 +177,11 @@ func (v *RealAppStoreVerifier) verifySignedTransactionDetails(signedJWS string) 
 	if claims.SignedDate <= 0 {
 		return nil, time.Time{}, time.Time{}, errors.New("app store transaction missing signedDate")
 	}
+	now := v.clock.Now()
+	signedDate := msToTime(claims.SignedDate)
+	if signedDate.After(now.Add(maxAppStoreSignedDateSkew)) {
+		return nil, time.Time{}, time.Time{}, errors.New("app store transaction signedDate is in the future")
+	}
 	if strings.TrimSpace(claims.BundleID) != v.cfg.BundleID {
 		return nil, time.Time{}, time.Time{}, fmt.Errorf("unexpected app store bundleId %q", claims.BundleID)
 	}
@@ -198,15 +204,17 @@ func (v *RealAppStoreVerifier) verifySignedTransactionDetails(signedJWS string) 
 	expiresAt := msToTime(claims.ExpiresDate)
 	graceAt := msToTime(claims.GracePeriodExpiresDate)
 	entitledUntil := maxTime(expiresAt, graceAt)
+	revoked := claims.RevocationDate > 0
 
 	tx := &VerifiedTransaction{
 		OriginalTransactionID: origTxID,
 		AppAccountToken:       strings.TrimSpace(claims.AppAccountToken),
 		EntitledUntil:         entitledUntil,
 		ProductID:             productID,
-		Revoked:               claims.RevocationDate > 0,
+		Revoked:               revoked,
+		Active:                !revoked && entitledUntil.After(now),
 		Environment:           env,
-		SignedDate:            msToTime(claims.SignedDate),
+		SignedDate:            signedDate,
 	}
 	return tx, expiresAt, graceAt, nil
 }
@@ -294,6 +302,7 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 			switch {
 			case item.Status == 5 || tx.Revoked:
 				tx.Revoked = true
+				tx.Active = false
 				tx.EntitledUntil = time.Time{}
 			case item.Status == 4:
 				tx.Revoked = false
@@ -302,14 +311,17 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 				if grace.After(now) && grace.After(tx.EntitledUntil) {
 					tx.EntitledUntil = grace
 				}
+				tx.Active = tx.EntitledUntil.After(now)
 			case item.Status == 2 || item.Status == 3:
 				tx.Revoked = false
+				tx.Active = false
 				tx.EntitledUntil = expiresAt
 				if tx.EntitledUntil.After(now) {
 					tx.EntitledUntil = now
 				}
 			case item.Status == 1:
 				tx.Revoked = false
+				tx.Active = true
 				tx.EntitledUntil = expiresAt
 			}
 
@@ -359,7 +371,11 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPay
 	if outer.SignedDate <= 0 {
 		return nil, errors.New("app store notification v2 missing signedDate")
 	}
+	now := v.clock.Now()
 	signedDate := msToTime(outer.SignedDate)
+	if signedDate.After(now.Add(maxAppStoreSignedDateSkew)) {
+		return nil, errors.New("app store notification v2 signedDate is in the future")
+	}
 	subtype := strings.TrimSpace(outer.Subtype)
 
 	if !isSupportedEntitlementNotificationType(notifType) {
@@ -414,10 +430,11 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPay
 		}
 	}
 
-	now := v.clock.Now()
+	now = v.clock.Now()
 	switch {
 	case notifType == "REFUND" || notifType == "REVOKE" || tx.Revoked:
 		tx.Revoked = true
+		tx.Active = false
 		tx.EntitledUntil = time.Time{}
 	case notifType == "EXPIRED" || notifType == "GRACE_PERIOD_EXPIRED":
 		expiry := maxTime(expiresAt, maxTime(txGraceAt, renewalGrace))
@@ -426,6 +443,7 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPay
 		}
 		tx.EntitledUntil = expiry
 		tx.Revoked = false
+		tx.Active = false
 	case notifType == "DID_FAIL_TO_RENEW":
 		tx.EntitledUntil = expiresAt
 		if subtype == "GRACE_PERIOD" {
@@ -435,6 +453,7 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPay
 			}
 		}
 		tx.Revoked = false
+		tx.Active = subtype == "GRACE_PERIOD" && tx.EntitledUntil.After(now)
 	default:
 		tx.EntitledUntil = expiresAt
 		grace := maxTime(txGraceAt, renewalGrace)
@@ -442,6 +461,7 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPay
 			tx.EntitledUntil = grace
 		}
 		tx.Revoked = false
+		tx.Active = tx.EntitledUntil.After(now)
 	}
 
 	return &AppStoreNotification{
@@ -502,12 +522,12 @@ func (v *RealAppStoreVerifier) fetchSubscriptionStatus(
 
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("app store server API request failed: %w", err)
+		return nil, false, fmt.Errorf("%w: app store server API request failed: %w", ErrUpstreamApple, err)
 	}
 	body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return nil, false, fmt.Errorf("read app store server API response: %w", readErr)
+		return nil, false, fmt.Errorf("%w: read app store server API response: %w", ErrUpstreamApple, readErr)
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
@@ -520,6 +540,12 @@ func (v *RealAppStoreVerifier) fetchSubscriptionStatus(
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.ErrorCode == appStoreNotFoundErrorCode {
 			return nil, false, nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			if apiErr.ErrorCode != 0 {
+				return nil, false, fmt.Errorf("%w: app store server API failed (status=%d errorCode=%d)", ErrUpstreamApple, resp.StatusCode, apiErr.ErrorCode)
+			}
+			return nil, false, fmt.Errorf("%w: app store server API failed (status=%d)", ErrUpstreamApple, resp.StatusCode)
 		}
 		if apiErr.ErrorCode != 0 {
 			return nil, false, fmt.Errorf("app store server API failed (status=%d errorCode=%d)", resp.StatusCode, apiErr.ErrorCode)

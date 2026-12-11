@@ -89,9 +89,9 @@ func defaultDynamoStoreFactory(ctx context.Context, tableName string) (relay.Sto
 	return relay.NewDynamoDBStore(client, tableName)
 }
 
-func onUnregisteredDeviceToken(store relay.Store, logger *slog.Logger) func(context.Context, string, string) {
-	return func(cbCtx context.Context, deviceID, sentToken string) {
-		if clearErr := store.ClearDeviceAPNsToken(cbCtx, deviceID, sentToken); clearErr != nil && logger != nil {
+func onUnregisteredDeviceToken(store relay.Store, logger *slog.Logger) func(context.Context, string, string, string, uint64, int64) {
+	return func(cbCtx context.Context, userID, deviceID, sentToken string, apnsGen uint64, apns410TimestampMs int64) {
+		if clearErr := store.ClearDeviceAPNsToken(cbCtx, userID, deviceID, sentToken, apnsGen, apns410TimestampMs); clearErr != nil && logger != nil {
 			logger.Warn("failed clearing unregistered apns token",
 				slog.String("device_id", deviceID),
 				slog.Any("error", clearErr),

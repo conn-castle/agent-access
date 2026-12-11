@@ -23,34 +23,38 @@ import (
 type MemoryStore struct {
 	mu sync.RWMutex
 
-	accounts      map[string]*AccountRecord
-	appleSubjects map[string]string              // appleSubject -> userID
-	chains        map[string]*EntitlementChain   // originalTransactionID -> chain
-	userChains    map[string]map[string]struct{} // userID -> set of originalTransactionID
-	notifications map[string]time.Time           // notificationUUID -> ttl
-	tokens        map[string]*AuthPrincipal      // hex(sha256(token)) -> principal
-	devices       map[string]*StoredDevice
-	hosts         map[string]*StoredHost
-	pairings      map[string]*PairingSession
-	requests      map[string]*pb.AuthRequestRecord
-	readyAt       map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
+	accounts          map[string]*AccountRecord
+	appleSubjects     map[string]string              // appleSubject -> userID
+	chains            map[string]*EntitlementChain   // originalTransactionID -> chain
+	userChains        map[string]map[string]struct{} // userID -> set of originalTransactionID
+	notifications     map[string]time.Time           // notificationUUID -> ttl
+	tokens            map[string]*AuthPrincipal      // hex(sha256(token)) -> principal
+	devices           map[string]*StoredDevice
+	deviceTokenHashes map[string][]byte // deviceID -> current sha256(token)
+	hosts             map[string]*StoredHost
+	hostTokenHashes   map[string][]byte // hostID -> current sha256(token)
+	pairings          map[string]*PairingSession
+	requests          map[string]*pb.AuthRequestRecord
+	readyAt           map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
 }
 
 const entitlementRequeryRetryBackoff = 10 * time.Second
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		accounts:      make(map[string]*AccountRecord),
-		appleSubjects: make(map[string]string),
-		chains:        make(map[string]*EntitlementChain),
-		userChains:    make(map[string]map[string]struct{}),
-		notifications: make(map[string]time.Time),
-		tokens:        make(map[string]*AuthPrincipal),
-		devices:       make(map[string]*StoredDevice),
-		hosts:         make(map[string]*StoredHost),
-		pairings:      make(map[string]*PairingSession),
-		requests:      make(map[string]*pb.AuthRequestRecord),
-		readyAt:       make(map[string]time.Time),
+		accounts:          make(map[string]*AccountRecord),
+		appleSubjects:     make(map[string]string),
+		chains:            make(map[string]*EntitlementChain),
+		userChains:        make(map[string]map[string]struct{}),
+		notifications:     make(map[string]time.Time),
+		tokens:            make(map[string]*AuthPrincipal),
+		devices:           make(map[string]*StoredDevice),
+		deviceTokenHashes: make(map[string][]byte),
+		hosts:             make(map[string]*StoredHost),
+		hostTokenHashes:   make(map[string][]byte),
+		pairings:          make(map[string]*PairingSession),
+		requests:          make(map[string]*pb.AuthRequestRecord),
+		readyAt:           make(map[string]time.Time),
 	}
 }
 
@@ -235,11 +239,13 @@ func (s *MemoryStore) DeleteAccount(_ context.Context, userID string) error {
 	for id, d := range s.devices {
 		if d.UserID == userID {
 			delete(s.devices, id)
+			delete(s.deviceTokenHashes, id)
 		}
 	}
 	for id, h := range s.hosts {
 		if h.UserID == userID {
 			delete(s.hosts, id)
+			delete(s.hostTokenHashes, id)
 		}
 	}
 	for id, r := range s.requests {
@@ -315,6 +321,7 @@ func (s *MemoryStore) SignInWithApple(
 		CreatedAt: now,
 	}
 	s.devices[devID] = dev
+	s.deviceTokenHashes[devID] = bytes.Clone(tokenHash)
 
 	s.tokens[k] = &AuthPrincipal{
 		Kind:     PrincipalDevice,
@@ -396,7 +403,7 @@ func (s *MemoryStore) VerifyOrRestoreEntitlement(
 		}
 	}
 
-	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, true)
+	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, true, now)
 	if !changed {
 		if bound && boundUserID != userID {
 			return nil, ErrConflict
@@ -443,6 +450,27 @@ func (s *MemoryStore) GetEntitlementChain(_ context.Context, originalTxID string
 	return cloneChain(ch), nil
 }
 
+func (s *MemoryStore) ListUserEntitlementChains(_ context.Context, userID string) ([]*EntitlementChain, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.accounts[userID]; !ok {
+		return nil, ErrNotFound
+	}
+	var out []*EntitlementChain
+	for txID := range s.userChains[userID] {
+		if ch := s.chains[txID]; ch != nil && ch.OwnerUserID == userID {
+			out = append(out, cloneChain(ch))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].EntitledUntil.Equal(out[j].EntitledUntil) {
+			return out[i].EntitledUntil.After(out[j].EntitledUntil)
+		}
+		return out[i].OriginalTransactionID < out[j].OriginalTransactionID
+	})
+	return out, nil
+}
+
 func (s *MemoryStore) GetEntitlementStatus(_ context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -477,75 +505,84 @@ func (s *MemoryStore) GetUserOriginalTransactionID(_ context.Context, userID str
 	return bestTxID, nil
 }
 
-func (s *MemoryStore) TryClaimEntitlementRequery(_ context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error) {
+func (s *MemoryStore) TryClaimEntitlementRequery(_ context.Context, userID, originalTxID string, expiredUntil time.Time, now time.Time) (uint64, bool, error) {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if strings.TrimSpace(userID) == "" || originalTxID == "" {
+		return 0, false, ErrInvalidState
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	acct, ok := s.accounts[userID]
-	if !ok {
-		return false, ErrNotFound
-	}
-	if acct.EntitledUntil.IsZero() || acct.EntitledUntil.Unix() <= 0 {
-		return false, nil
-	}
-	if now.Before(acct.EntitledUntil) {
-		return false, nil
+	if _, ok := s.accounts[userID]; !ok {
+		return 0, false, ErrNotFound
 	}
 	expiredUnix := expiredUntil.Unix()
-	if expiredUnix <= 0 || acct.EntitledUntil.Unix() != expiredUnix {
-		return false, nil
+	if expiredUnix <= 0 {
+		return 0, false, nil
 	}
-	if acct.LastRequeriedUntil == expiredUnix {
-		return false, nil
+	ch := s.chains[originalTxID]
+	if ch == nil || ch.OwnerUserID != userID || ch.Revoked {
+		return 0, false, nil
 	}
-	if !acct.LastRequeryAt.IsZero() && now.Before(acct.LastRequeryAt.Add(entitlementRequeryRetryBackoff)) {
-		return false, nil
+	if ch.EntitledUntil.IsZero() || ch.EntitledUntil.Unix() != expiredUnix || now.Before(ch.EntitledUntil) {
+		return 0, false, nil
 	}
-	acct.LastRequeriedUntil = expiredUnix
-	acct.LastRequeryAt = now
-	if acct.OriginalTransactionID != "" {
-		if ch := s.chains[acct.OriginalTransactionID]; ch != nil && ch.OwnerUserID == userID {
-			ch.LastRequeriedUntil = expiredUnix
-		}
+	if ch.LastRequeriedUntil == expiredUnix {
+		return 0, false, nil
 	}
-	return true, nil
+	if !ch.LastRequeryAt.IsZero() && now.Before(ch.LastRequeryAt.Add(entitlementRequeryRetryBackoff)) {
+		return 0, false, nil
+	}
+	ch.RequeryClaimVersion++
+	ch.LastRequeriedUntil = expiredUnix
+	ch.LastRequeryAt = now
+	return ch.RequeryClaimVersion, true, nil
 }
 
-func (s *MemoryStore) ReleaseEntitlementRequeryClaim(_ context.Context, userID string, expiredUntil time.Time, now time.Time) error {
+func (s *MemoryStore) ReleaseEntitlementRequeryClaim(_ context.Context, userID, originalTxID string, expiredUntil time.Time, claimVersion uint64, now time.Time) error {
+	originalTxID = strings.TrimSpace(originalTxID)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	acct, ok := s.accounts[userID]
-	if !ok {
+	if _, ok := s.accounts[userID]; !ok {
 		return ErrNotFound
 	}
 	expiredUnix := expiredUntil.Unix()
-	if expiredUnix <= 0 || acct.EntitledUntil.Unix() != expiredUnix || acct.LastRequeriedUntil != expiredUnix {
+	if originalTxID == "" || claimVersion == 0 || expiredUnix <= 0 {
 		return nil
 	}
-	acct.LastRequeriedUntil = 0
-	acct.LastRequeryAt = now
-	if acct.OriginalTransactionID != "" {
-		if ch := s.chains[acct.OriginalTransactionID]; ch != nil && ch.OwnerUserID == userID && ch.LastRequeriedUntil == expiredUnix {
-			ch.LastRequeriedUntil = 0
-		}
+	ch := s.chains[originalTxID]
+	if ch == nil || ch.OwnerUserID != userID || ch.EntitledUntil.Unix() != expiredUnix || ch.LastRequeriedUntil != expiredUnix || ch.RequeryClaimVersion != claimVersion {
+		return nil
 	}
+	ch.LastRequeriedUntil = 0
+	ch.LastRequeryAt = now
+	ch.RequeryClaimVersion++
 	return nil
 }
 
-func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, now time.Time) (*pb.EntitlementStatus, error) {
+func (s *MemoryStore) ApplyEntitlementUpdate(
+	_ context.Context,
+	userID, originalTxID string,
+	entitledUntil time.Time,
+	revoked bool,
+	signedDate time.Time,
+	claimVersion uint64,
+	notificationUUID string,
+	now time.Time,
+) (*pb.EntitlementStatus, error) {
 	originalTxID = strings.TrimSpace(originalTxID)
-	if userID == "" && originalTxID == "" {
+	if originalTxID == "" {
 		return nil, ErrInvalidState
 	}
+	notificationUUID = strings.TrimSpace(notificationUUID)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var existing *EntitlementChain
-	if originalTxID != "" {
-		existing = s.chains[originalTxID]
-	}
+	existing := s.chains[originalTxID]
 	if userID == "" {
 		if existing == nil {
 			return nil, ErrNotFound
@@ -556,51 +593,38 @@ func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, original
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if originalTxID == "" {
-		if revoked {
-			acct.EntitledUntil = time.Time{}
-			acct.LastRequeriedUntil = 0
-			acct.LastRequeryAt = time.Time{}
-		} else {
-			if entitledUntil.Unix() != acct.EntitledUntil.Unix() {
-				acct.LastRequeriedUntil = 0
-				acct.LastRequeryAt = time.Time{}
-			}
-			acct.EntitledUntil = entitledUntil
-		}
-		return entitlementStatus(acct.EntitledUntil, now), nil
-	}
-
 	if existing != nil && existing.OwnerUserID != userID {
 		return nil, ErrConflict
 	}
+	if notificationUUID != "" {
+		if _, exists := s.notifications[notificationUUID]; exists {
+			return entitlementStatus(acct.EntitledUntil, now), nil
+		}
+	}
+	if claimVersion > 0 {
+		if existing == nil || existing.RequeryClaimVersion != claimVersion {
+			return nil, ErrConflict
+		}
+	}
 
-	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, false)
+	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, false, now)
 	if !changed {
 		return entitlementStatus(acct.EntitledUntil, now), nil
+	}
+	if claimVersion > 0 && existing != nil && updated.RequeryClaimVersion == existing.RequeryClaimVersion {
+		updated.RequeryClaimVersion++
 	}
 	s.chains[originalTxID] = updated
 	if s.userChains[userID] == nil {
 		s.userChains[userID] = make(map[string]struct{})
 	}
 	s.userChains[userID][originalTxID] = struct{}{}
+	if notificationUUID != "" {
+		s.notifications[notificationUUID] = now.Add(7 * 24 * time.Hour)
+	}
 
 	s.recomputeAccountEntitlementLocked(userID)
 	return entitlementStatus(acct.EntitledUntil, now), nil
-}
-
-func (s *MemoryStore) RecordNotificationUUID(_ context.Context, notificationUUID string, ttl time.Time) (bool, error) {
-	notificationUUID = strings.TrimSpace(notificationUUID)
-	if notificationUUID == "" {
-		return false, ErrInvalidState
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.notifications[notificationUUID]; exists {
-		return false, nil
-	}
-	s.notifications[notificationUUID] = ttl
-	return true, nil
 }
 
 func (s *MemoryStore) CreateUserSession(_ context.Context, userID string, tokenHash []byte) error {
@@ -634,12 +658,12 @@ func (s *MemoryStore) LookupToken(_ context.Context, tokenHash []byte) (*AuthPri
 	case PrincipalUser:
 	case PrincipalDevice:
 		d, ok := s.devices[p.DeviceID]
-		if !ok || d.UserID != p.UserID {
+		if !ok || d.UserID != p.UserID || subtle.ConstantTimeCompare(s.deviceTokenHashes[p.DeviceID], tokenHash) != 1 {
 			return nil, ErrUnauthorized
 		}
 	case PrincipalHost:
 		h, ok := s.hosts[p.HostID]
-		if !ok || h.UserID != p.UserID {
+		if !ok || h.UserID != p.UserID || subtle.ConstantTimeCompare(s.hostTokenHashes[p.HostID], tokenHash) != 1 {
 			return nil, ErrUnauthorized
 		}
 	default:
@@ -662,14 +686,26 @@ func (s *MemoryStore) CreateDevice(_ context.Context, dev *StoredDevice, tokenHa
 	if _, exists := s.tokens[k]; exists {
 		return ErrConflict
 	}
-	if dev.APNSToken != "" {
+	cpDev := cloneDevice(dev)
+	if cpDev.APNSToken != "" {
+		if cpDev.APNsGeneration == 0 {
+			cpDev.APNsGeneration = 1
+		}
+		if cpDev.APNsUpdatedAt.IsZero() {
+			if !cpDev.CreatedAt.IsZero() {
+				cpDev.APNsUpdatedAt = cpDev.CreatedAt
+			} else {
+				cpDev.APNsUpdatedAt = time.Now().UTC()
+			}
+		}
 		for _, d := range s.devices {
 			if d.UserID == dev.UserID && d.APNSToken == dev.APNSToken {
 				d.APNSToken = ""
 			}
 		}
 	}
-	s.devices[dev.ID] = cloneDevice(dev)
+	s.devices[dev.ID] = cpDev
+	s.deviceTokenHashes[dev.ID] = bytes.Clone(tokenHash)
 	s.tokens[k] = &AuthPrincipal{
 		Kind:     PrincipalDevice,
 		UserID:   dev.UserID,
@@ -679,9 +715,12 @@ func (s *MemoryStore) CreateDevice(_ context.Context, dev *StoredDevice, tokenHa
 	return nil
 }
 
-func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID, apnsToken string) error {
+func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID, apnsToken string, now time.Time) error {
 	if strings.TrimSpace(apnsToken) == "" {
 		return ErrInvalidState
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -698,18 +737,25 @@ func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID,
 		}
 	}
 	dev.APNSToken = apnsToken
+	dev.APNsGeneration++
+	dev.APNsUpdatedAt = now
 	return nil
 }
 
-func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, deviceID, expectedToken string) error {
-	if strings.TrimSpace(expectedToken) == "" {
+func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(deviceID) == "" || strings.TrimSpace(expectedToken) == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if dev, ok := s.devices[deviceID]; ok && dev.APNSToken == expectedToken {
-		dev.APNSToken = ""
+	dev, ok := s.devices[deviceID]
+	if !ok || dev.UserID != userID || dev.APNSToken != expectedToken || dev.APNsGeneration != expectedGen {
+		return nil
 	}
+	if eventTimestampMs > 0 && !dev.APNsUpdatedAt.IsZero() && eventTimestampMs < dev.APNsUpdatedAt.UnixMilli() {
+		return nil
+	}
+	dev.APNSToken = ""
 	return nil
 }
 
@@ -739,6 +785,7 @@ func (s *MemoryStore) RevokeDeviceOrHost(_ context.Context, userID, targetID str
 	defer s.mu.Unlock()
 	if d, ok := s.devices[targetID]; ok && d.UserID == userID {
 		delete(s.devices, targetID)
+		delete(s.deviceTokenHashes, targetID)
 		for k, p := range s.tokens {
 			if p.Kind == PrincipalDevice && p.UserID == userID && p.DeviceID == targetID {
 				delete(s.tokens, k)
@@ -748,6 +795,7 @@ func (s *MemoryStore) RevokeDeviceOrHost(_ context.Context, userID, targetID str
 	}
 	if h, ok := s.hosts[targetID]; ok && h.UserID == userID {
 		delete(s.hosts, targetID)
+		delete(s.hostTokenHashes, targetID)
 		for k, p := range s.tokens {
 			if p.Kind == PrincipalHost && p.UserID == userID && p.HostID == targetID {
 				delete(s.tokens, k)
@@ -819,6 +867,9 @@ func (s *MemoryStore) ApprovePairingSession(_ context.Context, lookupID string, 
 	if p.Approved {
 		return ErrConflict
 	}
+	if _, ok := s.accounts[host.UserID]; !ok {
+		return ErrNotFound
+	}
 	if _, exists := s.hosts[host.ID]; exists {
 		return ErrConflict
 	}
@@ -827,6 +878,7 @@ func (s *MemoryStore) ApprovePairingSession(_ context.Context, lookupID string, 
 		return ErrConflict
 	}
 	s.hosts[host.ID] = cloneHost(host)
+	s.hostTokenHashes[host.ID] = bytes.Clone(hostTokenHash)
 	s.tokens[k] = &AuthPrincipal{
 		Kind:   PrincipalHost,
 		UserID: host.UserID,
@@ -865,6 +917,9 @@ func (s *MemoryStore) PollPairingSession(_ context.Context, lookupID string, pol
 func (s *MemoryStore) CreateRequest(_ context.Context, rec *pb.AuthRequestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.accounts[rec.UserId]; !ok {
+		return ErrNotFound
+	}
 	if _, exists := s.requests[rec.Id]; exists {
 		return ErrConflict
 	}

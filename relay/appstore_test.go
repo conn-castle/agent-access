@@ -238,11 +238,12 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		!tx.EntitledUntil.Equal(exp) ||
 		!tx.SignedDate.Equal(signedAt) ||
 		tx.Revoked ||
+		!tx.Active ||
 		tx.Environment != "Production" {
 		t.Fatalf("unexpected verified production tx: %+v", tx)
 	}
 
-	// 2. Sandbox transaction succeeds and gracePeriodExpiresDate extends EntitledUntil, revocationDate sets Revoked.
+	// 2. Sandbox transaction succeeds and gracePeriodExpiresDate extends EntitledUntil, revocationDate sets Revoked and Active=false.
 	sbxJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId":  "orig-tx-sbx",
 		"transactionId":          "tx-sbx-1",
@@ -259,8 +260,49 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifySignedTransaction(Sandbox): %v", err)
 	}
-	if !sbxTx.EntitledUntil.Equal(grace) || !sbxTx.Revoked || sbxTx.Environment != "Sandbox" {
+	if !sbxTx.EntitledUntil.Equal(grace) || !sbxTx.Revoked || sbxTx.Active || sbxTx.Environment != "Sandbox" {
 		t.Fatalf("unexpected verified sandbox tx: %+v", sbxTx)
+	}
+
+	// 2b. Expired non-revoked transaction sets Active=false.
+	expiredJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-tx-exp",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
+		"expiresDate":           clk.Now().Add(-time.Minute).UnixMilli(),
+	})
+	expTx, err := verifier.VerifySignedTransaction(ctx, expiredJWS)
+	if err != nil {
+		t.Fatalf("VerifySignedTransaction(expired): %v", err)
+	}
+	if expTx.Revoked || expTx.Active {
+		t.Fatalf("expected expired tx Active=false Revoked=false, got %+v", expTx)
+	}
+
+	// 2c. Future signedDate > now + 5m is rejected; within 5m skew is accepted.
+	skewAcceptedJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-tx-skew-ok",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            clk.Now().Add(5 * time.Minute).UnixMilli(),
+		"expiresDate":           exp.UnixMilli(),
+	})
+	if _, err := verifier.VerifySignedTransaction(ctx, skewAcceptedJWS); err != nil {
+		t.Fatalf("expected signedDate within 5m skew to pass, got %v", err)
+	}
+	futureSignedDateJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-tx-future-signed",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            clk.Now().Add(5*time.Minute + time.Second).UnixMilli(),
+		"expiresDate":           exp.UnixMilli(),
+	})
+	if _, err := verifier.VerifySignedTransaction(ctx, futureSignedDateJWS); err == nil {
+		t.Fatal("expected error for future signedDate > now + 5m")
 	}
 
 	// 3. Untrusted x5c root CA rejected.
@@ -518,6 +560,37 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 				},
 			})
 			return
+		case "/inApps/v1/subscriptions/orig-grace-expired":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-grace-expired",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           pastExp.UnixMilli(),
+			})
+			renewalJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId":  "orig-grace-expired",
+				"environment":            "Production",
+				"gracePeriodExpiresDate": pastExp.UnixMilli(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Production",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-grace-expired",
+								"status":                4,
+								"signedTransactionInfo": txJWS,
+								"signedRenewalInfo":     renewalJWS,
+							},
+						},
+					},
+				},
+			})
+			return
 		case "/inApps/v1/subscriptions/orig-revoked":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-revoked",
@@ -670,7 +743,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(prod): %v", err)
 	}
-	if txProd.Environment != "Production" || !txProd.EntitledUntil.Equal(exp) || txProd.Revoked {
+	if txProd.Environment != "Production" || !txProd.EntitledUntil.Equal(exp) || txProd.Revoked || !txProd.Active {
 		t.Fatalf("unexpected prod tx: %+v", txProd)
 	}
 	if sbxCalls.Load() != 0 {
@@ -682,36 +755,45 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(sbx fallback): %v", err)
 	}
-	if txSbx.Environment != "Sandbox" || !txSbx.EntitledUntil.Equal(grace) || txSbx.Revoked {
+	if txSbx.Environment != "Sandbox" || !txSbx.EntitledUntil.Equal(grace) || txSbx.Revoked || !txSbx.Active {
 		t.Fatalf("unexpected sbx fallback tx: %+v", txSbx)
 	}
 	if sbxCalls.Load() != 1 {
 		t.Fatalf("expected 1 sandbox fallback call, got %d", sbxCalls.Load())
 	}
 
-	// 3. status=2 (Expired) and status=3 (Billing Retry) do NOT grant future grace expiry and keep Revoked=false.
+	// 2b. status=4 with expired grace period sets Active=false.
+	txGraceExpired, err := verifier.QueryLatestTransaction(ctx, "orig-grace-expired")
+	if err != nil {
+		t.Fatalf("QueryLatestTransaction(grace expired): %v", err)
+	}
+	if txGraceExpired.Revoked || txGraceExpired.Active {
+		t.Fatalf("expected status=4 with expired grace Active=false, got %+v", txGraceExpired)
+	}
+
+	// 3. status=2 (Expired) and status=3 (Billing Retry) do NOT grant future grace expiry, keep Revoked=false, and set Active=false.
 	txExpired, err := verifier.QueryLatestTransaction(ctx, "orig-expired")
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(expired): %v", err)
 	}
-	if !txExpired.EntitledUntil.Equal(pastExp) || txExpired.Revoked {
-		t.Fatalf("expected status=2 EntitledUntil=%v Revoked=false, got %+v", pastExp, txExpired)
+	if !txExpired.EntitledUntil.Equal(pastExp) || txExpired.Revoked || txExpired.Active {
+		t.Fatalf("expected status=2 EntitledUntil=%v Revoked=false Active=false, got %+v", pastExp, txExpired)
 	}
 	txRetry, err := verifier.QueryLatestTransaction(ctx, "orig-retry")
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(retry): %v", err)
 	}
-	if !txRetry.EntitledUntil.Equal(pastExp) || txRetry.Revoked {
-		t.Fatalf("expected status=3 EntitledUntil=%v Revoked=false, got %+v", pastExp, txRetry)
+	if !txRetry.EntitledUntil.Equal(pastExp) || txRetry.Revoked || txRetry.Active {
+		t.Fatalf("expected status=3 EntitledUntil=%v Revoked=false Active=false, got %+v", pastExp, txRetry)
 	}
 
-	// 4. status=5 (Revoked) sets Revoked=true and zero EntitledUntil.
+	// 4. status=5 (Revoked) sets Revoked=true, Active=false, and zero EntitledUntil.
 	txRevoked, err := verifier.QueryLatestTransaction(ctx, "orig-revoked")
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(revoked): %v", err)
 	}
-	if !txRevoked.Revoked || !txRevoked.EntitledUntil.IsZero() {
-		t.Fatalf("expected status=5 Revoked=true and zero EntitledUntil, got %+v", txRevoked)
+	if !txRevoked.Revoked || txRevoked.Active || !txRevoked.EntitledUntil.IsZero() {
+		t.Fatalf("expected status=5 Revoked=true Active=false and zero EntitledUntil, got %+v", txRevoked)
 	}
 
 	// 5. Mismatched environment between queried endpoint, response, and renewal info is rejected.
@@ -781,7 +863,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if notif.NotificationType != "DID_FAIL_TO_RENEW" || notif.Subtype != "GRACE_PERIOD" || notif.Environment != "Sandbox" || !notif.SignedDate.Equal(signedAt) || notif.Ignored {
 		t.Fatalf("unexpected notification metadata: %+v", notif)
 	}
-	if notif.Transaction == nil || !notif.Transaction.EntitledUntil.Equal(futureGrace) || notif.Transaction.Revoked {
+	if notif.Transaction == nil || !notif.Transaction.EntitledUntil.Equal(futureGrace) || notif.Transaction.Revoked || !notif.Transaction.Active {
 		t.Fatalf("expected active grace period tx, got %+v", notif.Transaction)
 	}
 
@@ -801,8 +883,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(retry): %v", err)
 	}
-	if !retryNotif.Transaction.EntitledUntil.Equal(pastExp) || retryNotif.Transaction.Revoked {
-		t.Fatalf("expected pastExp and Revoked=false for DID_FAIL_TO_RENEW without GRACE_PERIOD, got %+v", retryNotif.Transaction)
+	if !retryNotif.Transaction.EntitledUntil.Equal(pastExp) || retryNotif.Transaction.Revoked || retryNotif.Transaction.Active {
+		t.Fatalf("expected pastExp, Revoked=false, Active=false for DID_FAIL_TO_RENEW without GRACE_PERIOD, got %+v", retryNotif.Transaction)
 	}
 
 	// 3. REFUND marks Revoked = true and clears EntitledUntil even if expiresDate is in the future.
@@ -829,8 +911,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(REFUND): %v", err)
 	}
-	if !refundNotif.Transaction.Revoked || !refundNotif.Transaction.EntitledUntil.IsZero() {
-		t.Fatalf("expected Revoked=true and zero EntitledUntil for REFUND, got %+v", refundNotif.Transaction)
+	if !refundNotif.Transaction.Revoked || refundNotif.Transaction.Active || !refundNotif.Transaction.EntitledUntil.IsZero() {
+		t.Fatalf("expected Revoked=true, Active=false, and zero EntitledUntil for REFUND, got %+v", refundNotif.Transaction)
 	}
 
 	// 4. EXPIRED and GRACE_PERIOD_EXPIRED keep Revoked=false and set EntitledUntil to past expiry timestamp.
@@ -855,8 +937,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(EXPIRED): %v", err)
 	}
-	if expiredNotif.Transaction.Revoked {
-		t.Fatal("expected Revoked=false for EXPIRED so one-time re-query remains possible")
+	if expiredNotif.Transaction.Revoked || expiredNotif.Transaction.Active {
+		t.Fatal("expected Revoked=false and Active=false for EXPIRED so one-time re-query remains possible")
 	}
 	if !expiredNotif.Transaction.EntitledUntil.Equal(pastGrace) {
 		t.Fatalf("expected EntitledUntil=%v for EXPIRED, got %v", pastGrace, expiredNotif.Transaction.EntitledUntil)
@@ -877,8 +959,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(REVOKE): %v", err)
 	}
-	if !revokeNotif.Transaction.Revoked || !revokeNotif.Transaction.EntitledUntil.IsZero() {
-		t.Fatalf("expected Revoked=true and zero EntitledUntil for REVOKE, got %+v", revokeNotif.Transaction)
+	if !revokeNotif.Transaction.Revoked || revokeNotif.Transaction.Active || !revokeNotif.Transaction.EntitledUntil.IsZero() {
+		t.Fatalf("expected Revoked=true, Active=false, and zero EntitledUntil for REVOKE, got %+v", revokeNotif.Transaction)
 	}
 
 	// 6. Informational notification (TEST) returns Ignored=true without requiring signedTransactionInfo.
@@ -910,5 +992,166 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	})
 	if _, err := verifier.VerifyNotificationV2(ctx, missingSignedDateNotifJWS); err == nil {
 		t.Fatal("expected error for notification missing outer signedDate")
+	}
+
+	// 8. Future outer signedDate > now + 5m rejected.
+	futureNotifJWS := chain.signJWS(t, map[string]any{
+		"notificationType": "TEST",
+		"notificationUUID": "uuid-test-future",
+		"signedDate":       clk.Now().Add(6 * time.Minute).UnixMilli(),
+		"data": map[string]any{
+			"bundleId":    "dev.agent-access.AgentAccess",
+			"environment": "Sandbox",
+		},
+	})
+	if _, err := verifier.VerifyNotificationV2(ctx, futureNotifJWS); err == nil {
+		t.Fatal("expected error for notification with future outer signedDate")
+	}
+
+	// 9. Future nested signedTransactionInfo signedDate > now + 5m rejected.
+	futureInnerTxJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-notif-future",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            clk.Now().Add(6 * time.Minute).UnixMilli(),
+		"expiresDate":           futureExp.UnixMilli(),
+	})
+	futureInnerNotifJWS := chain.signJWS(t, map[string]any{
+		"notificationType": "SUBSCRIBED",
+		"notificationUUID": "uuid-sub-future",
+		"signedDate":       signedAt.UnixMilli(),
+		"data": map[string]any{
+			"bundleId":              "dev.agent-access.AgentAccess",
+			"environment":           "Production",
+			"signedTransactionInfo": futureInnerTxJWS,
+		},
+	})
+	if _, err := verifier.VerifyNotificationV2(ctx, futureInnerNotifJWS); err == nil {
+		t.Fatal("expected error for notification with future nested transaction signedDate")
+	}
+}
+
+type failingReadCloser struct{}
+
+func (failingReadCloser) Read(_ []byte) (int, error) {
+	return 0, errors.New("read boom")
+}
+
+func (failingReadCloser) Close() error {
+	return nil
+}
+
+func TestRealAppStoreVerifier_QueryLatestTransaction_UpstreamErrors(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	chain := generateTestAppleCertChain(t, clk.Now())
+	_, apiPEM := generateTestES256PEM(t)
+
+	var prodStatus atomic.Int32
+	var sbxStatus atomic.Int32
+	var sbxCalls atomic.Int32
+
+	prodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		status := int(prodStatus.Load())
+		w.WriteHeader(status)
+		if status == http.StatusNotFound {
+			_ = json.NewEncoder(w).Encode(map[string]any{"errorCode": 4040010})
+		}
+	}))
+	defer prodSrv.Close()
+
+	sbxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sbxCalls.Add(1)
+		w.WriteHeader(int(sbxStatus.Load()))
+	}))
+	defer sbxSrv.Close()
+
+	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID:      "dev.agent-access.AgentAccess",
+		IssuerID:      "ISSUER-UUID",
+		KeyID:         "STOREKEY1",
+		PrivateKeyPEM: apiPEM,
+		ProductionURL: prodSrv.URL,
+		SandboxURL:    sbxSrv.URL,
+		RootCAs:       chain.rootPool,
+		HTTPClient:    prodSrv.Client(),
+		Clock:         clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Production 503 returns ErrUpstreamApple and does not fall back to Sandbox.
+	prodStatus.Store(http.StatusServiceUnavailable)
+	sbxCalls.Store(0)
+	if _, err := verifier.QueryLatestTransaction(ctx, "orig-503"); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on 503, got %v", err)
+	}
+	if sbxCalls.Load() != 0 {
+		t.Fatalf("expected 0 sandbox calls after production 503, got %d", sbxCalls.Load())
+	}
+
+	// 2. Production 429 returns ErrUpstreamApple.
+	prodStatus.Store(http.StatusTooManyRequests)
+	if _, err := verifier.QueryLatestTransaction(ctx, "orig-429"); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on 429, got %v", err)
+	}
+
+	// 3. Production 404 -> Sandbox 503 returns ErrUpstreamApple.
+	prodStatus.Store(http.StatusNotFound)
+	sbxStatus.Store(http.StatusServiceUnavailable)
+	if _, err := verifier.QueryLatestTransaction(ctx, "orig-sbx-503"); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on sandbox 503, got %v", err)
+	}
+
+	// 4. Transport error returns ErrUpstreamApple.
+	transportVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID:      "dev.agent-access.AgentAccess",
+		IssuerID:      "ISSUER-UUID",
+		KeyID:         "STOREKEY1",
+		PrivateKeyPEM: apiPEM,
+		ProductionURL: prodSrv.URL,
+		SandboxURL:    sbxSrv.URL,
+		RootCAs:       chain.rootPool,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, errors.New("dial tcp timeout")
+			}),
+		},
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier(transport): %v", err)
+	}
+	if _, err := transportVerifier.QueryLatestTransaction(ctx, "orig-transport"); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on transport error, got %v", err)
+	}
+
+	// 5. Response body read error returns ErrUpstreamApple.
+	readErrVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID:      "dev.agent-access.AgentAccess",
+		IssuerID:      "ISSUER-UUID",
+		KeyID:         "STOREKEY1",
+		PrivateKeyPEM: apiPEM,
+		ProductionURL: prodSrv.URL,
+		SandboxURL:    sbxSrv.URL,
+		RootCAs:       chain.rootPool,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       failingReadCloser{},
+				}, nil
+			}),
+		},
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier(readErr): %v", err)
+	}
+	if _, err := readErrVerifier.QueryLatestTransaction(ctx, "orig-read-err"); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on body read error, got %v", err)
 	}
 }

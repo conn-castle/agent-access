@@ -34,6 +34,7 @@ const (
 	minAppleJWKSTTL         = 15 * time.Minute
 	maxAppleJWKSTTL         = 60 * time.Minute
 	unknownKidFetchCooldown = 60 * time.Second
+	jwksFailureCooldown     = 15 * time.Second
 	appleTokenClockSkew     = 60 * time.Second
 	maxAppleHTTPBodyBytes   = 1 * 1024 * 1024
 )
@@ -70,6 +71,7 @@ type RealAppleAuthVerifier struct {
 	keys             map[string]*rsa.PublicKey
 	expiresAt        time.Time
 	lastUnknownFetch time.Time
+	lastFailedFetch  time.Time
 }
 
 var _ AppleAuthVerifier = (*RealAppleAuthVerifier)(nil)
@@ -340,10 +342,14 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 	fresh := now.Before(v.expiresAt)
 	hasKeys := len(v.keys) > 0
 	withinCooldown := !v.lastUnknownFetch.IsZero() && now.Before(v.lastUnknownFetch.Add(unknownKidFetchCooldown))
+	withinFailureCooldown := hasKeys && !v.lastFailedFetch.IsZero() && now.Before(v.lastFailedFetch.Add(jwksFailureCooldown))
 	v.cacheMu.RUnlock()
 
-	if found && fresh {
+	if found && (fresh || withinFailureCooldown) {
 		return key, nil
+	}
+	if !found && withinFailureCooldown {
+		return nil, fmt.Errorf("%w: apple jwks refresh temporarily unavailable", ErrUpstreamApple)
 	}
 	if !found && fresh && hasKeys && withinCooldown {
 		return nil, fmt.Errorf("%w: unknown apple jwks key id %q", ErrUnauthorized, kid)
@@ -352,17 +358,21 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 	v.fetchMu.Lock()
 	defer v.fetchMu.Unlock()
 
-	// Re-check cache and unknown-kid cooldown in case a concurrent caller already refreshed.
+	// Re-check cache and cooldowns in case a concurrent caller already refreshed or recorded a failure.
 	now = v.clock.Now()
 	v.cacheMu.RLock()
 	key, found = v.keys[kid]
 	fresh = now.Before(v.expiresAt)
 	hasKeys = len(v.keys) > 0
 	withinCooldown = !v.lastUnknownFetch.IsZero() && now.Before(v.lastUnknownFetch.Add(unknownKidFetchCooldown))
+	withinFailureCooldown = hasKeys && !v.lastFailedFetch.IsZero() && now.Before(v.lastFailedFetch.Add(jwksFailureCooldown))
 	v.cacheMu.RUnlock()
 
-	if found && fresh {
+	if found && (fresh || withinFailureCooldown) {
 		return key, nil
+	}
+	if !found && withinFailureCooldown {
+		return nil, fmt.Errorf("%w: apple jwks refresh temporarily unavailable", ErrUpstreamApple)
 	}
 	if !found && fresh && hasKeys && withinCooldown {
 		return nil, fmt.Errorf("%w: unknown apple jwks key id %q", ErrUnauthorized, kid)
@@ -378,10 +388,16 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 	keys, ttl, err := v.fetchJWKS(ctx)
 	if err != nil {
 		// Retain previously cached keys if available so transient Apple outages
-		// do not break sign-ins for already-cached keys.
-		v.cacheMu.RLock()
-		staleKey, staleFound := v.keys[kid]
-		v.cacheMu.RUnlock()
+		// do not break sign-ins for already-cached keys, and record a short
+		// failure cooldown so concurrent callers do not pile onto Apple.
+		var staleKey *rsa.PublicKey
+		var staleFound bool
+		v.cacheMu.Lock()
+		if len(v.keys) > 0 {
+			v.lastFailedFetch = v.clock.Now()
+			staleKey, staleFound = v.keys[kid]
+		}
+		v.cacheMu.Unlock()
 		if staleFound {
 			return staleKey, nil
 		}
@@ -391,6 +407,7 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 	v.cacheMu.Lock()
 	v.keys = keys
 	v.expiresAt = v.clock.Now().Add(ttl)
+	v.lastFailedFetch = time.Time{}
 	key, found = v.keys[kid]
 	v.cacheMu.Unlock()
 

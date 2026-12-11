@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/agent-access/internal/e2ee"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
 )
@@ -112,7 +113,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 
 		// Refunding txA MUST NOT clear unrelated active chain txB on user-mc-a!
-		afterRefundA, err := store.ApplyEntitlementUpdate(ctx, "", "txA", tA, true, now.Add(time.Minute), now)
+		afterRefundA, err := store.ApplyEntitlementUpdate(ctx, "", "txA", tA, true, now.Add(time.Minute), 0, "", now)
 		if err != nil || !afterRefundA.Active || afterRefundA.EntitledUntil != tB.Unix() {
 			t.Fatalf("refund on txA must preserve txB (%d), got %+v err=%v", tB.Unix(), afterRefundA, err)
 		}
@@ -122,7 +123,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 
 		// Pre-refund / out-of-order JWS (signedDate <= txA.LastSignedDate) MUST NOT reactivate txA!
-		if _, err := store.ApplyEntitlementUpdate(ctx, "", "txA", tA, false, now, now); err != nil {
+		if _, err := store.ApplyEntitlementUpdate(ctx, "", "txA", tA, false, now, 0, "", now); err != nil {
 			t.Fatalf("stale ApplyEntitlementUpdate: %v", err)
 		}
 		chainAAfterStale, _ := store.GetEntitlementChain(ctx, "txA")
@@ -152,14 +153,20 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected user-mc-a to retain txC (%d) after txB transfer, got %+v err=%v", tC.Unix(), entAAfterTransfer, err)
 		}
 
-		// RecordNotificationUUID deduplicates atomically.
-		first, err := store.RecordNotificationUUID(ctx, "notif-uuid-1", now.Add(24*time.Hour))
-		if err != nil || !first {
-			t.Fatalf("first RecordNotificationUUID: recorded=%v err=%v", first, err)
+		// Atomic notificationUUID deduplication inside ApplyEntitlementUpdate:
+		// failed update must NOT commit notificationUUID; retry with same UUID succeeds, and duplicate UUID is ignored.
+		tExtend := now.Add(40 * 24 * time.Hour)
+		if _, err := store.ApplyEntitlementUpdate(ctx, "user-mc-a", "txC", tExtend, false, now.Add(3*time.Minute), 999, "notif-uuid-1", now); !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected ErrConflict for mismatched claimVersion before committing notif UUID, got %v", err)
 		}
-		dup, err := store.RecordNotificationUUID(ctx, "notif-uuid-1", now.Add(24*time.Hour))
-		if err != nil || dup {
-			t.Fatalf("duplicate RecordNotificationUUID: recorded=%v err=%v", dup, err)
+		applied, err := store.ApplyEntitlementUpdate(ctx, "", "txC", tExtend, false, now.Add(3*time.Minute), 0, "notif-uuid-1", now)
+		if err != nil || !applied.Active || applied.EntitledUntil != tExtend.Unix() {
+			t.Fatalf("retry ApplyEntitlementUpdate with same notificationUUID: ent=%+v err=%v", applied, err)
+		}
+		// Duplicate notificationUUID carrying a REFUND must be ignored idempotently.
+		dupRes, err := store.ApplyEntitlementUpdate(ctx, "", "txC", tExtend, true, now.Add(4*time.Minute), 0, "notif-uuid-1", now)
+		if err != nil || !dupRes.Active || dupRes.EntitledUntil != tExtend.Unix() {
+			t.Fatalf("duplicate notificationUUID must be ignored idempotently, got ent=%+v err=%v", dupRes, err)
 		}
 	})
 
@@ -176,39 +183,47 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("verify expired: %v", err)
 		}
 
-		claimed, err := store.TryClaimEntitlementRequery(ctx, "user-rq", tExp, now)
-		if err != nil || !claimed {
-			t.Fatalf("initial TryClaimEntitlementRequery: claimed=%v err=%v", claimed, err)
+		claimVer1, claimed, err := store.TryClaimEntitlementRequery(ctx, "user-rq", "tx-rq", tExp, now)
+		if err != nil || !claimed || claimVer1 == 0 {
+			t.Fatalf("initial TryClaimEntitlementRequery: ver=%d claimed=%v err=%v", claimVer1, claimed, err)
 		}
 
 		// Release claim on transient Apple failure enforces 10s retry backoff.
-		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-rq", tExp, now); err != nil {
+		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-rq", "tx-rq", tExp, claimVer1, now); err != nil {
 			t.Fatalf("ReleaseEntitlementRequeryClaim: %v", err)
 		}
-		withinBackoff, err := store.TryClaimEntitlementRequery(ctx, "user-rq", tExp, now.Add(5*time.Second))
+		_, withinBackoff, err := store.TryClaimEntitlementRequery(ctx, "user-rq", "tx-rq", tExp, now.Add(5*time.Second))
 		if err != nil || withinBackoff {
 			t.Fatalf("expected claim blocked during 10s backoff, got claimed=%v err=%v", withinBackoff, err)
 		}
-		afterBackoff, err := store.TryClaimEntitlementRequery(ctx, "user-rq", tExp, now.Add(10*time.Second))
-		if err != nil || !afterBackoff {
-			t.Fatalf("expected claim allowed after 10s backoff, got claimed=%v err=%v", afterBackoff, err)
+		claimVer2, afterBackoff, err := store.TryClaimEntitlementRequery(ctx, "user-rq", "tx-rq", tExp, now.Add(10*time.Second))
+		if err != nil || !afterBackoff || claimVer2 <= claimVer1 {
+			t.Fatalf("expected claim allowed after 10s backoff with incremented version, got ver=%d claimed=%v err=%v", claimVer2, afterBackoff, err)
 		}
 
-		// Renewing entitlement to tNew clears claim; stale Release for tExp must NOT clear tNew's claim!
+		// Stale claimVer1 cannot ApplyEntitlementUpdate!
+		if _, err := store.ApplyEntitlementUpdate(ctx, "user-rq", "tx-rq", now.Add(time.Hour), false, now.Add(11*time.Second), claimVer1, "", now.Add(11*time.Second)); !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected ErrConflict for stale claimVersion %d, got %v", claimVer1, err)
+		}
+
+		// Renewing entitlement to tNew with active claimVer2 clears claim; stale Release for tExp/claimVer2 must NOT clear tNew's claim!
 		tNew := now.Add(20 * time.Second)
-		if _, err := store.ApplyEntitlementUpdate(ctx, "user-rq", "tx-rq", tNew, false, now.Add(11*time.Second), now.Add(11*time.Second)); err != nil {
+		if _, err := store.ApplyEntitlementUpdate(ctx, "user-rq", "tx-rq", tNew, false, now.Add(11*time.Second), claimVer2, "", now.Add(11*time.Second)); err != nil {
 			t.Fatalf("ApplyEntitlementUpdate tNew: %v", err)
 		}
 		afterNewExp := tNew.Add(time.Second)
-		claimedNew, err := store.TryClaimEntitlementRequery(ctx, "user-rq", tNew, afterNewExp)
-		if err != nil || !claimedNew {
-			t.Fatalf("TryClaimEntitlementRequery tNew: claimed=%v err=%v", claimedNew, err)
+		claimVer3, claimedNew, err := store.TryClaimEntitlementRequery(ctx, "user-rq", "tx-rq", tNew, afterNewExp)
+		if err != nil || !claimedNew || claimVer3 <= claimVer2 {
+			t.Fatalf("TryClaimEntitlementRequery tNew: ver=%d claimed=%v err=%v", claimVer3, claimedNew, err)
 		}
-		// Stale release targeting tExp must be ignored!
-		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-rq", tExp, afterNewExp); err != nil {
+		// Stale release targeting tExp or old claimVer2 must be ignored!
+		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-rq", "tx-rq", tExp, claimVer2, afterNewExp); err != nil {
 			t.Fatalf("stale ReleaseEntitlementRequeryClaim: %v", err)
 		}
-		reclaimedNew, err := store.TryClaimEntitlementRequery(ctx, "user-rq", tNew, afterNewExp.Add(15*time.Second))
+		if err := store.ReleaseEntitlementRequeryClaim(ctx, "user-rq", "tx-rq", tNew, claimVer2, afterNewExp); err != nil {
+			t.Fatalf("stale version ReleaseEntitlementRequeryClaim: %v", err)
+		}
+		_, reclaimedNew, err := store.TryClaimEntitlementRequery(ctx, "user-rq", "tx-rq", tNew, afterNewExp.Add(15*time.Second))
 		if err != nil || reclaimedNew {
 			t.Fatalf("stale release must not reset tNew claim, got claimed=%v err=%v", reclaimedNew, err)
 		}
@@ -228,21 +243,38 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			UserID:    "user-req-c",
 			Name:      "iPhone",
 			Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IOS,
-			APNSToken: "tok-v2",
+			APNSToken: "tok-v1",
 			CreatedAt: now,
 		}, devHash); err != nil {
 			t.Fatalf("CreateDevice: %v", err)
 		}
-
-		// Clearing with stale token must NOT remove tok-v2.
-		if err := store.ClearDeviceAPNsToken(ctx, "dev-c-1", "tok-v1"); err != nil {
-			t.Fatalf("ClearDeviceAPNsToken stale: %v", err)
+		tUpdate := now.Add(10 * time.Second)
+		if err := store.UpdateDeviceAPNsToken(ctx, "user-req-c", "dev-c-1", "tok-v2", tUpdate); err != nil {
+			t.Fatalf("UpdateDeviceAPNsToken: %v", err)
 		}
 		devs, _, _ := store.ListDevicesAndHosts(ctx, "user-req-c")
-		if len(devs) != 1 || devs[0].APNSToken != "tok-v2" {
-			t.Fatalf("expected tok-v2 preserved on stale clear, got %+v", devs)
+		if len(devs) != 1 || devs[0].APNsGeneration != 2 || devs[0].APNsUpdatedAt.UnixMilli() != tUpdate.UnixMilli() {
+			t.Fatalf("expected APNsGeneration=2 and APNsUpdatedAt=%v, got %+v", tUpdate, devs)
 		}
-		if err := store.ClearDeviceAPNsToken(ctx, "dev-c-1", "tok-v2"); err != nil {
+
+		// Clearing with wrong userID, stale token, stale generation, or older timestamp must NOT remove tok-v2.
+		if err := store.ClearDeviceAPNsToken(ctx, "other-user", "dev-c-1", "tok-v2", 2, tUpdate.UnixMilli()); err != nil {
+			t.Fatalf("ClearDeviceAPNsToken wrong user: %v", err)
+		}
+		if err := store.ClearDeviceAPNsToken(ctx, "user-req-c", "dev-c-1", "tok-v1", 2, tUpdate.UnixMilli()); err != nil {
+			t.Fatalf("ClearDeviceAPNsToken stale token: %v", err)
+		}
+		if err := store.ClearDeviceAPNsToken(ctx, "user-req-c", "dev-c-1", "tok-v2", 1, tUpdate.UnixMilli()); err != nil {
+			t.Fatalf("ClearDeviceAPNsToken stale gen: %v", err)
+		}
+		if err := store.ClearDeviceAPNsToken(ctx, "user-req-c", "dev-c-1", "tok-v2", 2, tUpdate.Add(-time.Millisecond).UnixMilli()); err != nil {
+			t.Fatalf("ClearDeviceAPNsToken stale timestamp: %v", err)
+		}
+		devs, _, _ = store.ListDevicesAndHosts(ctx, "user-req-c")
+		if len(devs) != 1 || devs[0].APNSToken != "tok-v2" {
+			t.Fatalf("expected tok-v2 preserved on stale/mismatched clear, got %+v", devs)
+		}
+		if err := store.ClearDeviceAPNsToken(ctx, "user-req-c", "dev-c-1", "tok-v2", 2, tUpdate.UnixMilli()); err != nil {
 			t.Fatalf("ClearDeviceAPNsToken current: %v", err)
 		}
 		devs, _, _ = store.ListDevicesAndHosts(ctx, "user-req-c")
@@ -313,6 +345,114 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			}
 		}
 	})
+
+	t.Run("stale_apple_subject_repair_on_signin", func(t *testing.T) {
+		store := newStore(t)
+		ctx := context.Background()
+		now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+		// Seed a stale APPLE_SUB -> missing userID mapping directly on either backend.
+		switch s := store.(type) {
+		case *MemoryStore:
+			s.mu.Lock()
+			s.appleSubjects["sub-stale-repair"] = "missing-user-id"
+			s.mu.Unlock()
+		case *DynamoDBStore:
+			mem := s.client.(*memDynamoDB)
+			mem.mu.Lock()
+			mem.items[memCompositeKey(appleSubPK("sub-stale-repair"), metaSK())] = map[string]types.AttributeValue{
+				"pk":            &types.AttributeValueMemberS{Value: appleSubPK("sub-stale-repair")},
+				"sk":            &types.AttributeValueMemberS{Value: metaSK()},
+				"entity_type":   &types.AttributeValueMemberS{Value: ddbEntityAppleSub},
+				"apple_subject": &types.AttributeValueMemberS{Value: "sub-stale-repair"},
+				"user_id":       &types.AttributeValueMemberS{Value: "missing-user-id"},
+			}
+			mem.mu.Unlock()
+		}
+
+		tok, hash, _ := e2ee.GenerateOpaqueToken()
+		uid, dev, _, _, err := store.SignInWithApple(ctx, "sub-stale-repair", "iPhone", pb.DevicePlatform_DEVICE_PLATFORM_IOS, tok, hash, now)
+		if err != nil {
+			t.Fatalf("SignInWithApple stale subject repair failed: %v", err)
+		}
+		if uid == "" || uid == "missing-user-id" || dev == nil {
+			t.Fatalf("expected repaired fresh userID, got uid=%q dev=%+v", uid, dev)
+		}
+		principal, err := store.LookupToken(ctx, hash)
+		if err != nil || principal.UserID != uid {
+			t.Fatalf("LookupToken after stale subject repair: principal=%+v err=%v", principal, err)
+		}
+
+		// Subsequent sign-in with the same subject reuses the repaired userID.
+		tok2, hash2, _ := e2ee.GenerateOpaqueToken()
+		uid2, _, _, _, err := store.SignInWithApple(ctx, "sub-stale-repair", "Mac", pb.DevicePlatform_DEVICE_PLATFORM_MACOS, tok2, hash2, now)
+		if err != nil || uid2 != uid {
+			t.Fatalf("expected second sign-in to reuse repaired uid=%q, got uid2=%q err=%v", uid, uid2, err)
+		}
+	})
+}
+
+func TestDynamoDBStoreAtomicNotificationRetryAndAtomicDeleteAccount(t *testing.T) {
+	store, ddb := newTestDDBStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	tok, hash, _ := e2ee.GenerateOpaqueToken()
+	uid, _, _, _, err := store.SignInWithApple(ctx, "sub-atomic-retry", "iPhone", pb.DevicePlatform_DEVICE_PLATFORM_IOS, tok, hash, now)
+	if err != nil {
+		t.Fatalf("SignInWithApple: %v", err)
+	}
+	t1 := now.Add(24 * time.Hour)
+	if _, err := store.VerifyOrRestoreEntitlement(ctx, uid, "tx-atomic-1", uid, t1, false, now, false, now); err != nil {
+		t.Fatalf("VerifyOrRestoreEntitlement: %v", err)
+	}
+
+	// 1. Transient DynamoDB failure during ApplyEntitlementUpdate must NOT commit NOTIF#<uuid>;
+	// retrying with the exact same notificationUUID succeeds!
+	t2 := now.Add(60 * 24 * time.Hour)
+	ddb.mu.Lock()
+	ddb.failNextTransact = errors.New("transient ddb failure")
+	ddb.mu.Unlock()
+	if _, err := store.ApplyEntitlementUpdate(ctx, "", "tx-atomic-1", t2, false, now.Add(time.Minute), 0, "notif-transient-retry", now); err == nil {
+		t.Fatal("expected transient error on ApplyEntitlementUpdate")
+	}
+	if ddb.getRawItem(notifPK("notif-transient-retry"), metaSK()) != nil {
+		t.Fatal("NOTIF# must NOT be committed when ApplyEntitlementUpdate fails transiently")
+	}
+	entAfterRetry, err := store.ApplyEntitlementUpdate(ctx, "", "tx-atomic-1", t2, false, now.Add(time.Minute), 0, "notif-transient-retry", now)
+	if err != nil || !entAfterRetry.Active || entAfterRetry.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected retry with same notificationUUID to succeed, got ent=%+v err=%v", entAfterRetry, err)
+	}
+	// Replaying the same notificationUUID with a REFUND is now deduplicated idempotently.
+	dupAfterSuccess, err := store.ApplyEntitlementUpdate(ctx, "", "tx-atomic-1", t2, true, now.Add(2*time.Minute), 0, "notif-transient-retry", now)
+	if err != nil || !dupAfterSuccess.Active || dupAfterSuccess.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected duplicate notificationUUID ignored after commit, got ent=%+v err=%v", dupAfterSuccess, err)
+	}
+
+	// 2. Transient TransactWriteItems failure in DeleteAccount keeps ACCOUNT and APPLE_SUB intact atomically;
+	// retrying DeleteAccount deletes both together!
+	ddb.mu.Lock()
+	ddb.failNextTransact = errors.New("transient delete failure")
+	ddb.mu.Unlock()
+	if err := store.DeleteAccount(ctx, uid); err == nil {
+		t.Fatal("expected transient error on DeleteAccount")
+	}
+	if _, err := store.GetAccount(ctx, uid); err != nil {
+		t.Fatalf("expected ACCOUNT preserved on failed atomic DeleteAccount, got %v", err)
+	}
+	if ddb.getRawItem(appleSubPK("sub-atomic-retry"), metaSK()) == nil {
+		t.Fatal("expected APPLE_SUB preserved on failed atomic DeleteAccount")
+	}
+
+	if err := store.DeleteAccount(ctx, uid); err != nil {
+		t.Fatalf("retry DeleteAccount: %v", err)
+	}
+	if _, err := store.GetAccount(ctx, uid); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteAccount, got %v", err)
+	}
+	if ddb.getRawItem(appleSubPK("sub-atomic-retry"), metaSK()) != nil {
+		t.Fatal("expected APPLE_SUB deleted atomically with ACCOUNT")
+	}
 }
 
 func TestDynamoDBStoreStrongConsistencyUnderSimulatedGSILag(t *testing.T) {
@@ -391,7 +531,7 @@ func TestDynamoDBStoreStrongConsistencyUnderSimulatedGSILag(t *testing.T) {
 	if _, err := store.VerifyOrRestoreEntitlement(ctx, userID, "tx-lag-2", userID, t2, false, now, false, now); err != nil {
 		t.Fatalf("verify tx-lag-2: %v", err)
 	}
-	entAfterRefund, err := store.ApplyEntitlementUpdate(ctx, userID, "tx-lag-1", t1, true, now.Add(time.Minute), now)
+	entAfterRefund, err := store.ApplyEntitlementUpdate(ctx, userID, "tx-lag-1", t1, true, now.Add(time.Minute), 0, "", now)
 	if err != nil || !entAfterRefund.Active || entAfterRefund.EntitledUntil != t2.Unix() {
 		t.Fatalf("expected tx-lag-2 (%d) preserved under GSI1 lag, got %+v err=%v", t2.Unix(), entAfterRefund, err)
 	}
@@ -416,6 +556,58 @@ func TestDynamoDBStoreStrongConsistencyUnderSimulatedGSILag(t *testing.T) {
 	}
 	if _, err := store.LookupToken(ctx, dev2Hash); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected LookupToken ErrUnauthorized immediately after RevokeDeviceOrHost even with stale GSI1, got %v", err)
+	}
+
+	// 3b. Revoke host under GSI1 lag, then re-pair the SAME host_id with a new token:
+	// old revoked host token MUST remain rejected!
+	_, pollRebindHash, _ := e2ee.GenerateOpaqueToken()
+	_, hostRebindTok1, _ := e2ee.GenerateOpaqueToken()
+	_, hostRebindTok2, _ := e2ee.GenerateOpaqueToken()
+	if err := store.CreatePairingSession(ctx, &PairingSession{
+		LookupID:         "pair-rebind-1",
+		HostEphemeralPub: []byte("pub-1234567890123456789012345678"),
+		PubMAC:           []byte("mac-1234567890123456789012345678"),
+		HostName:         "rebind-host",
+		PollTokenHash:    pollRebindHash,
+		ExpiresAt:        now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreatePairingSession rebind 1: %v", err)
+	}
+	if err := store.ApprovePairingSession(ctx, "pair-rebind-1", &StoredHost{
+		ID:        "host-rebind",
+		UserID:    userID,
+		Name:      "rebind-host",
+		CreatedAt: now,
+	}, hostRebindTok1, []byte("enc"), []byte("ct"), now); err != nil {
+		t.Fatalf("ApprovePairingSession rebind 1: %v", err)
+	}
+	if _, err := store.RevokeDeviceOrHost(ctx, userID, "host-rebind"); err != nil {
+		t.Fatalf("RevokeDeviceOrHost rebind: %v", err)
+	}
+	// Re-pair the exact same host-rebind ID with a fresh token while TOKEN#1 was not swept due to GSI1 lag.
+	if err := store.CreatePairingSession(ctx, &PairingSession{
+		LookupID:         "pair-rebind-2",
+		HostEphemeralPub: []byte("pub-1234567890123456789012345678"),
+		PubMAC:           []byte("mac-1234567890123456789012345678"),
+		HostName:         "rebind-host",
+		PollTokenHash:    pollRebindHash,
+		ExpiresAt:        now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreatePairingSession rebind 2: %v", err)
+	}
+	if err := store.ApprovePairingSession(ctx, "pair-rebind-2", &StoredHost{
+		ID:        "host-rebind",
+		UserID:    userID,
+		Name:      "rebind-host",
+		CreatedAt: now,
+	}, hostRebindTok2, []byte("enc"), []byte("ct"), now); err != nil {
+		t.Fatalf("ApprovePairingSession rebind 2: %v", err)
+	}
+	if _, err := store.LookupToken(ctx, hostRebindTok1); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked host token must NEVER become valid after re-pairing same host_id, got %v", err)
+	}
+	if p, err := store.LookupToken(ctx, hostRebindTok2); err != nil || p.HostID != "host-rebind" {
+		t.Fatalf("expected new host token valid after re-pairing, got p=%+v err=%v", p, err)
 	}
 
 	// 4. DeleteAccount immediately invalidates host token even if GSI1 lag prevents sweeping TOKEN# item!

@@ -48,12 +48,14 @@ type APNsConfig struct {
 	Logger           *slog.Logger
 	TLSClientConfig  *tls.Config
 	HTTPClient       *http.Client
-	OnUnregistered   func(ctx context.Context, deviceID, sentToken string)
+	OnUnregistered   func(ctx context.Context, userID, deviceID, sentToken string, apnsGen uint64, apns410TimestampMs int64)
 }
 
 type apnsTarget struct {
+	userID   string
 	deviceID string
 	token    string
+	apnsGen  uint64
 }
 
 type trackedPushEntry struct {
@@ -73,7 +75,7 @@ type APNsNotifier struct {
 	clock          Clock
 	logger         *slog.Logger
 	httpClient     *http.Client
-	onUnregistered func(ctx context.Context, deviceID, sentToken string)
+	onUnregistered func(ctx context.Context, userID, deviceID, sentToken string, apnsGen uint64, apns410TimestampMs int64)
 
 	jwtMu       sync.Mutex
 	cachedJWT   string
@@ -185,8 +187,10 @@ func (n *APNsNotifier) NotifyMobilePush(userID, requestID string, mobileDevices 
 			continue
 		}
 		targets = append(targets, apnsTarget{
+			userID:   userID,
 			deviceID: dev.ID,
 			token:    tok,
+			apnsGen:  dev.APNsGeneration,
 		})
 	}
 	if len(targets) == 0 {
@@ -285,7 +289,8 @@ func (n *APNsNotifier) sendPush(
 	}
 
 	var apnsErr struct {
-		Reason string `json:"reason"`
+		Reason    string `json:"reason"`
+		Timestamp int64  `json:"timestamp"`
 	}
 	_ = json.Unmarshal(body, &apnsErr)
 	reason := strings.TrimSpace(apnsErr.Reason)
@@ -293,7 +298,7 @@ func (n *APNsNotifier) sendPush(
 	switch {
 	case resp.StatusCode == http.StatusGone:
 		if n.onUnregistered != nil {
-			n.onUnregistered(ctx, target.deviceID, target.token)
+			n.onUnregistered(ctx, target.userID, target.deviceID, target.token, target.apnsGen, apnsErr.Timestamp)
 		}
 	case resp.StatusCode == http.StatusBadRequest && reason == "BadDeviceToken":
 		n.logger.Warn("apns rejected device token",

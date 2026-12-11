@@ -453,7 +453,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 		t.Fatalf("expected 3 fetches after cooldown expiry, got %d", got)
 	}
 
-	// 4. Stale-cache resilience: when TTL expires and JWKS fails, cached keys are retained.
+	// 4. Stale-cache resilience + 15s failure cooldown: when TTL expires and JWKS fails, cached keys are retained and subsequent calls do not hammer Apple for 15s.
 	clk.Advance(16 * time.Minute)
 	return500.Store(true)
 	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
@@ -462,7 +462,11 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	if got := fetches.Load(); got != 4 {
 		t.Fatalf("expected 4 fetches (attempted refresh on TTL expiry), got %d", got)
 	}
-	// Unknown kid during JWKS outage when stale cache doesn't have it returns ErrUpstreamApple.
+	// Within 15s failure cooldown, cached kid succeeds with 0 fetches and uncached kid fails fast with ErrUpstreamApple and 0 fetches.
+	clk.Advance(10 * time.Second)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("expected cached kid-1 during failure cooldown, got sub=%q err=%v", sub, err)
+	}
 	tokMissing3 := signRS256JWT(t, rsaKey2,
 		map[string]any{"alg": "RS256", "kid": "kid-3"},
 		map[string]any{
@@ -475,8 +479,12 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	if _, err := verifier.VerifyIdentityToken(ctx, tokMissing3); !errors.Is(err, ErrUpstreamApple) {
 		t.Fatalf("expected ErrUpstreamApple for uncached kid during outage, got %v", err)
 	}
+	if got := fetches.Load(); got != 4 {
+		t.Fatalf("expected fetches to remain 4 during 15s failure cooldown, got %d", got)
+	}
 
-	// 5. Explicit max-age=7200 clamps to 60m maximum.
+	// 5. Explicit max-age=7200 clamps to 60m maximum (after 15s failure cooldown expires).
+	clk.Advance(6 * time.Second)
 	return500.Store(false)
 	cacheControl.Store("max-age=7200")
 	fetches.Store(0)
@@ -532,6 +540,86 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	}
 	if got := fetches.Load(); got != 1 {
 		t.Fatalf("expected 5 concurrent cold-start calls to coalesce into 1 JWKS fetch, got %d", got)
+	}
+
+	// 7. Concurrent sign-ins during an outage coalesce on failure cooldown and fall back to stale cache without repeated outbound requests.
+	clk.Advance(16 * time.Minute)
+	return500.Store(true)
+	fetches.Store(0)
+	releaseOutage := make(chan struct{})
+	outageStarted := make(chan struct{}, 10)
+	outageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		if gateEnabled.Load() {
+			outageStarted <- struct{}{}
+			<-releaseOutage
+		}
+		if return500.Load() {
+			http.Error(w, "outage", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{rsaPublicKeyToJWK("kid-1", &rsaKey1.PublicKey)},
+		})
+	}))
+	defer outageSrv.Close()
+
+	cooldownVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:   "dev.agent-access.AgentAccess",
+		JWKSURL:    outageSrv.URL + "/auth/keys",
+		HTTPClient: outageSrv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier(cooldown): %v", err)
+	}
+	return500.Store(false)
+	if _, err := cooldownVerifier.VerifyIdentityToken(ctx, tok1); err != nil {
+		t.Fatalf("prime cache failed: %v", err)
+	}
+	clk.Advance(16 * time.Minute)
+	return500.Store(true)
+	fetches.Store(0)
+	gateEnabled.Store(true)
+	var outageWG sync.WaitGroup
+	outageErrs := make(chan error, 5)
+	for range 5 {
+		outageWG.Add(1)
+		go func() {
+			defer outageWG.Done()
+			_, verifyErr := cooldownVerifier.VerifyIdentityToken(ctx, tok1)
+			outageErrs <- verifyErr
+		}()
+	}
+	<-outageStarted
+	close(releaseOutage)
+	outageWG.Wait()
+	gateEnabled.Store(false)
+	close(outageErrs)
+	for verifyErr := range outageErrs {
+		if verifyErr != nil {
+			t.Fatalf("concurrent stale-fallback VerifyIdentityToken failed: %v", verifyErr)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 5 concurrent calls during outage to make only 1 JWKS request, got %d", got)
+	}
+	// Subsequent calls within 15s do not make outbound requests; after 15s, refresh succeeds.
+	clk.Advance(14 * time.Second)
+	if _, err := cooldownVerifier.VerifyIdentityToken(ctx, tok1); err != nil {
+		t.Fatalf("stale fallback within 15s failed: %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 0 additional fetches during 15s failure cooldown, got %d", got)
+	}
+	clk.Advance(2 * time.Second)
+	return500.Store(false)
+	if _, err := cooldownVerifier.VerifyIdentityToken(ctx, tok1); err != nil {
+		t.Fatalf("refresh after 15s failure cooldown failed: %v", err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected 2nd fetch after 15s failure cooldown expired, got %d", got)
 	}
 }
 

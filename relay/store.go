@@ -50,12 +50,14 @@ type AccountRecord struct {
 
 // StoredDevice represents a paired Apple device (macOS, iOS, iPadOS).
 type StoredDevice struct {
-	ID        string
-	UserID    string
-	Name      string
-	Platform  pb.DevicePlatform
-	APNSToken string
-	CreatedAt time.Time
+	ID             string
+	UserID         string
+	Name           string
+	Platform       pb.DevicePlatform
+	APNSToken      string
+	APNsGeneration uint64
+	APNsUpdatedAt  time.Time
+	CreatedAt      time.Time
 }
 
 // StoredHost represents a paired CLI host machine.
@@ -90,6 +92,8 @@ type EntitlementChain struct {
 	Revoked               bool
 	LastSignedDate        time.Time
 	LastRequeriedUntil    int64
+	LastRequeryAt         time.Time
+	RequeryClaimVersion   uint64
 }
 
 // Store defines the persistence boundary aligned with DynamoDB single-table
@@ -104,19 +108,19 @@ type Store interface {
 	SignInWithApple(ctx context.Context, appleSubject, deviceName string, platform pb.DevicePlatform, token string, tokenHash []byte, now time.Time) (userID string, dev *pb.DeviceRecord, deviceToken string, ent *pb.EntitlementStatus, err error)
 	VerifyOrRestoreEntitlement(ctx context.Context, userID, originalTxID, appAccountToken string, entitledUntil time.Time, revoked bool, signedDate time.Time, allowTransfer bool, now time.Time) (*pb.EntitlementStatus, error)
 	GetEntitlementChain(ctx context.Context, originalTxID string) (*EntitlementChain, error)
+	ListUserEntitlementChains(ctx context.Context, userID string) ([]*EntitlementChain, error)
 	GetEntitlementStatus(ctx context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error)
 	GetUserOriginalTransactionID(ctx context.Context, userID string) (string, error)
-	TryClaimEntitlementRequery(ctx context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error)
-	ReleaseEntitlementRequeryClaim(ctx context.Context, userID string, expiredUntil time.Time, now time.Time) error
-	ApplyEntitlementUpdate(ctx context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, now time.Time) (*pb.EntitlementStatus, error)
-	RecordNotificationUUID(ctx context.Context, notificationUUID string, ttl time.Time) (bool, error)
+	TryClaimEntitlementRequery(ctx context.Context, userID, originalTxID string, expiredUntil time.Time, now time.Time) (claimVersion uint64, claimed bool, err error)
+	ReleaseEntitlementRequeryClaim(ctx context.Context, userID, originalTxID string, expiredUntil time.Time, claimVersion uint64, now time.Time) error
+	ApplyEntitlementUpdate(ctx context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, claimVersion uint64, notificationUUID string, now time.Time) (*pb.EntitlementStatus, error)
 
 	CreateUserSession(ctx context.Context, userID string, tokenHash []byte) error
 	LookupToken(ctx context.Context, tokenHash []byte) (*AuthPrincipal, error)
 
 	CreateDevice(ctx context.Context, dev *StoredDevice, tokenHash []byte) error
-	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string) error
-	ClearDeviceAPNsToken(ctx context.Context, deviceID, expectedToken string) error
+	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string, now time.Time) error
+	ClearDeviceAPNsToken(ctx context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error
 	ListDevicesAndHosts(ctx context.Context, userID string) ([]*StoredDevice, []*StoredHost, error)
 	RevokeDeviceOrHost(ctx context.Context, userID, targetID string) (PrincipalKind, error)
 	IsHostActive(ctx context.Context, userID, hostID string) (bool, error)
@@ -159,11 +163,14 @@ func applyChainEntitlementUpdate(
 	revoked bool,
 	signedDate time.Time,
 	isVerifyOrRestore bool,
+	now time.Time,
 ) (*EntitlementChain, bool) {
+	authoritativeInactive := isVerifyOrRestore && (revoked || entitledUntil.IsZero() || !now.Before(entitledUntil))
+
 	var cp EntitlementChain
 	if existing != nil {
 		cp = *existing
-		if !signedDate.IsZero() && !existing.LastSignedDate.IsZero() && signedDate.Before(existing.LastSignedDate) {
+		if !authoritativeInactive && !signedDate.IsZero() && !existing.LastSignedDate.IsZero() && signedDate.Before(existing.LastSignedDate) {
 			return &cp, false
 		}
 		if existing.Revoked && !revoked {
@@ -183,6 +190,8 @@ func applyChainEntitlementUpdate(
 		cp.Revoked = true
 		cp.EntitledUntil = time.Time{}
 		cp.LastRequeriedUntil = 0
+		cp.LastRequeryAt = time.Time{}
+		cp.RequeryClaimVersion++
 		if signedDate.After(cp.LastSignedDate) {
 			cp.LastSignedDate = signedDate
 		}
@@ -193,13 +202,30 @@ func applyChainEntitlementUpdate(
 		cp.Revoked = false
 		cp.EntitledUntil = entitledUntil
 		cp.LastRequeriedUntil = 0
+		cp.LastRequeryAt = time.Time{}
+		cp.RequeryClaimVersion++
 		cp.LastSignedDate = signedDate
+		return &cp, true
+	}
+
+	if authoritativeInactive {
+		if entitledUntil.Unix() != cp.EntitledUntil.Unix() {
+			cp.LastRequeriedUntil = 0
+			cp.LastRequeryAt = time.Time{}
+			cp.RequeryClaimVersion++
+		}
+		cp.EntitledUntil = entitledUntil
+		if signedDate.After(cp.LastSignedDate) {
+			cp.LastSignedDate = signedDate
+		}
 		return &cp, true
 	}
 
 	if !isVerifyOrRestore && !signedDate.IsZero() && (existing == nil || signedDate.After(existing.LastSignedDate)) {
 		if entitledUntil.Unix() != cp.EntitledUntil.Unix() {
 			cp.LastRequeriedUntil = 0
+			cp.LastRequeryAt = time.Time{}
+			cp.RequeryClaimVersion++
 		}
 		cp.EntitledUntil = entitledUntil
 		cp.LastSignedDate = signedDate
@@ -209,6 +235,8 @@ func applyChainEntitlementUpdate(
 	if entitledUntil.After(cp.EntitledUntil) {
 		cp.EntitledUntil = entitledUntil
 		cp.LastRequeriedUntil = 0
+		cp.LastRequeryAt = time.Time{}
+		cp.RequeryClaimVersion++
 	}
 	if signedDate.After(cp.LastSignedDate) {
 		cp.LastSignedDate = signedDate
