@@ -1,0 +1,1385 @@
+import AgentAccessE2EE
+import AgentAccessProtocol
+import Foundation
+import Observation
+import Security
+
+public enum AppCoordinatorError: Error, LocalizedError, Equatable, Sendable {
+    case notSignedIn
+    case accountKeyMissing
+    case accountKeySyncPending(expectedKeyID: String)
+    case sessionAlreadyActive
+    case noActiveSession
+    case requestNotFound(String)
+    case randomGenerationFailed(OSStatus)
+    case loopbackTimeout
+    case invalidLoopbackURL(String)
+    case relayOriginChanged
+
+    public var errorDescription: String? {
+        switch self {
+        case .notSignedIn:
+            return "Sign in with Apple is required before continuing."
+        case .accountKeyMissing:
+            return "Account encryption key is unavailable in iCloud Keychain."
+        case .accountKeySyncPending:
+            return "Waiting for your encryption key to sync via iCloud Keychain from your other Apple device."
+        case .sessionAlreadyActive:
+            return "Another login session is already in progress on this device."
+        case .noActiveSession:
+            return "No active login session."
+        case .requestNotFound(let id):
+            return "Request \(id) was not found."
+        case .randomGenerationFailed(let status):
+            return "Unable to generate cryptographic nonce (status \(status))."
+        case .loopbackTimeout:
+            return "Timed out waiting for loopback response from host."
+        case .invalidLoopbackURL(let detail):
+            return "Invalid loopback URL: \(detail)"
+        case .relayOriginChanged:
+            return "Relay URL changed while signing in. Please try signing in again."
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class AppCoordinator {
+    private struct PendingLoopback {
+        let continuation: CheckedContinuation<Agentaccess_V1_LoopbackHTTPResponse, Error>
+        let timeoutTask: Task<Void, Never>
+    }
+
+    public private(set) var isSignedIn: Bool = false
+    public private(set) var userID: String?
+    public private(set) var deviceID: String?
+    public private(set) var accountKeyReady: Bool = false
+    public private(set) var accountKeySyncPending: Bool = false
+    public private(set) var expectedAccountKeyID: String?
+    public private(set) var entitlement: EntitlementSummary?
+    public private(set) var requests: [DecryptedRequest] = []
+    public var activeSession: ActiveLiveSession?
+    public private(set) var isStartingSession: Bool = false
+    public private(set) var devices: [Agentaccess_V1_DeviceRecord] = []
+    public private(set) var hosts: [Agentaccess_V1_HostRecord] = []
+    public private(set) var localPairedHostIDs: Set<String> = []
+    public private(set) var products: [SubscriptionProductInfo] = []
+    public private(set) var relayURLString: String
+    public var lastError: String?
+    public private(set) var isBusy: Bool = false
+
+    public let platform: Agentaccess_V1_DevicePlatform
+    public let deviceName: String
+
+    private let keychain: KeychainStoring
+    private let relayClient: RelayClientProtocol
+    private let subscriptionController: SubscriptionControlling
+    private let loopbackHandler: LoopbackSessionHandling
+    private let attemptTracker: AttemptTracker
+    private let accountKeyRetryDelays: [Duration]
+    private let loopbackTimeout: Duration
+    private let testTranscriptStepDelay: Duration
+    private let clock: @Sendable () -> Date
+
+    private var activeSocket: AppSessionSocket?
+    private var activeCipher: SessionCipher?
+    private var activeFrameSender: SessionFrameSender?
+    private var activeScanner: ANSIURLScanner?
+    private var activeSessionInstanceID: UUID?
+    private var sessionReceiveTask: Task<Void, Never>?
+    private var testSessionTask: Task<Void, Never>?
+    private var transactionListenerTask: Task<Void, Never>?
+    private var pendingLoopbackResponses: [String: PendingLoopback] = [:]
+
+    private var currentRelayOrigin: String {
+        relayClient.currentOrigin
+    }
+
+    public init(
+        keychain: KeychainStoring,
+        relayClient: RelayClientProtocol,
+        subscriptionController: SubscriptionControlling,
+        loopbackHandler: LoopbackSessionHandling = DefaultLoopbackSessionHandler(),
+        attemptTracker: AttemptTracker = AttemptTracker(),
+        platform: Agentaccess_V1_DevicePlatform,
+        deviceName: String,
+        accountKeyRetryDelays: [Duration] = [
+            .milliseconds(250),
+            .milliseconds(500),
+            .milliseconds(1000),
+            .milliseconds(1500),
+            .milliseconds(2000),
+        ],
+        loopbackTimeout: Duration = .seconds(15),
+        testTranscriptStepDelay: Duration = .seconds(2),
+        clock: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.keychain = keychain
+        self.relayClient = relayClient
+        self.subscriptionController = subscriptionController
+        self.loopbackHandler = loopbackHandler
+        self.attemptTracker = attemptTracker
+        self.platform = platform
+        self.deviceName = deviceName
+        self.accountKeyRetryDelays = accountKeyRetryDelays
+        self.loopbackTimeout = loopbackTimeout
+        self.testTranscriptStepDelay = testTranscriptStepDelay
+        self.clock = clock
+        self.relayURLString = relayClient.baseURL.absoluteString
+    }
+
+    // MARK: - Lifecycle & Auth
+
+    public func startTransactionListener() {
+        transactionListenerTask?.cancel()
+        transactionListenerTask = subscriptionController.listenForTransactions { [weak self] summary in
+            await MainActor.run {
+                self?.entitlement = summary
+            }
+        }
+    }
+
+    public func stopTransactionListener() {
+        transactionListenerTask?.cancel()
+        transactionListenerTask = nil
+    }
+
+    public func restoreExistingSession() async {
+        do {
+            let origin = currentRelayOrigin
+            guard let storedToken = try keychain.loadDeviceToken(relayOrigin: origin), !storedToken.isEmpty,
+                  let storedUserID = try keychain.loadUserID(relayOrigin: origin), !storedUserID.isEmpty,
+                  let storedDeviceID = try keychain.loadDeviceID(relayOrigin: origin), !storedDeviceID.isEmpty else {
+                isSignedIn = false
+                return
+            }
+
+            relayClient.setDeviceToken(storedToken)
+            self.userID = storedUserID
+            self.deviceID = storedDeviceID
+            self.localPairedHostIDs = try keychain.loadLocalHostIDs()
+            self.isSignedIn = true
+
+            await refreshBillingStatus()
+            try await ensureAccountKey()
+            try await refreshDevices()
+            try await refreshRequests()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func signInWithApple(identityToken: String) async throws {
+        isBusy = true
+        defer { isBusy = false }
+        lastError = nil
+
+        let initiatingOrigin = relayClient.currentOrigin
+        let response = try await relayClient.signInWithApple(
+            identityToken: identityToken,
+            deviceName: deviceName,
+            platform: platform
+        )
+
+        guard relayClient.currentOrigin == initiatingOrigin else {
+            let err = AppCoordinatorError.relayOriginChanged
+            lastError = err.localizedDescription
+            throw err
+        }
+
+        try keychain.saveDeviceToken(response.deviceToken, relayOrigin: initiatingOrigin)
+        try keychain.saveDeviceID(response.device.id, relayOrigin: initiatingOrigin)
+        try keychain.saveUserID(response.userID, relayOrigin: initiatingOrigin)
+        relayClient.setDeviceToken(response.deviceToken)
+
+        self.userID = response.userID
+        self.deviceID = response.device.id
+        self.localPairedHostIDs = try keychain.loadLocalHostIDs()
+        self.entitlement = EntitlementSummary(proto: response.entitlement)
+        self.isSignedIn = true
+
+        try await ensureAccountKey()
+        try await refreshDevices()
+        try await refreshRequests()
+    }
+
+    public func ensureAccountKey() async throws {
+        guard let userID, !userID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+
+        if let existingKey = try keychain.loadAccountKey(userID: userID) {
+            let localKeyID = try E2EE.accountKeyID(existingKey)
+            let (response, statusCode) = try await relayClient.registerAccountKey(keyID: localKeyID)
+            if statusCode != 409 && response.keyID == localKeyID {
+                try? keychain.clearStagedAccountKey(userID: userID)
+                accountKeyReady = true
+                accountKeySyncPending = false
+                expectedAccountKeyID = nil
+                return
+            }
+            if statusCode == 409 && response.keyID == localKeyID {
+                // Defensive guard: never treat 409 as created; only accept if local synced key matches server key_id.
+                try? keychain.clearStagedAccountKey(userID: userID)
+                accountKeyReady = true
+                accountKeySyncPending = false
+                expectedAccountKeyID = nil
+                return
+            }
+            try await waitForSyncedAccountKey(userID: userID, expectedKeyID: response.keyID)
+            return
+        }
+
+        // Stage candidate key device-locally before POST /v1/account/key so interrupted retries reuse the same key.
+        let candidateKey: Data
+        if let staged = try keychain.loadStagedAccountKey(userID: userID) {
+            candidateKey = staged
+        } else {
+            let generated = try E2EE.generateAccountKey()
+            try keychain.saveStagedAccountKey(generated, userID: userID)
+            candidateKey = generated
+        }
+        let candidateKeyID = try E2EE.accountKeyID(candidateKey)
+
+        let (response, statusCode) = try await relayClient.registerAccountKey(keyID: candidateKeyID)
+
+        if (statusCode == 200 || statusCode == 201) && response.keyID == candidateKeyID {
+            let inserted = try keychain.saveAccountKeyIfAbsent(candidateKey, userID: userID)
+            if inserted {
+                try? keychain.clearStagedAccountKey(userID: userID)
+                accountKeyReady = true
+                accountKeySyncPending = false
+                expectedAccountKeyID = nil
+                return
+            }
+            if let synced = try keychain.loadAccountKey(userID: userID),
+               (try? E2EE.accountKeyID(synced)) == response.keyID {
+                try? keychain.clearStagedAccountKey(userID: userID)
+                accountKeyReady = true
+                accountKeySyncPending = false
+                expectedAccountKeyID = nil
+                return
+            }
+            try await waitForSyncedAccountKey(userID: userID, expectedKeyID: response.keyID)
+            return
+        }
+
+        // 409 Conflict or created == false for a different key_id: another Apple device registered first.
+        // Discard losing staged candidate and wait for iCloud Keychain sync without overwriting.
+        try? keychain.clearStagedAccountKey(userID: userID)
+        try await waitForSyncedAccountKey(userID: userID, expectedKeyID: response.keyID)
+    }
+
+    public func retryAccountKeySync() async {
+        guard isSignedIn else { return }
+        lastError = nil
+        do {
+            try await ensureAccountKey()
+            await refreshBillingStatus()
+            try await refreshDevices()
+            try await refreshRequests()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func waitForSyncedAccountKey(userID: String, expectedKeyID: String) async throws {
+        accountKeyReady = false
+        accountKeySyncPending = true
+        self.expectedAccountKeyID = expectedKeyID
+
+        if let synced = try keychain.loadAccountKey(userID: userID),
+           (try? E2EE.accountKeyID(synced)) == expectedKeyID {
+            try? keychain.clearStagedAccountKey(userID: userID)
+            accountKeyReady = true
+            accountKeySyncPending = false
+            self.expectedAccountKeyID = nil
+            return
+        }
+
+        for delay in accountKeyRetryDelays {
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            try Task.checkCancellation()
+            if let synced = try keychain.loadAccountKey(userID: userID),
+               (try? E2EE.accountKeyID(synced)) == expectedKeyID {
+                try? keychain.clearStagedAccountKey(userID: userID)
+                accountKeyReady = true
+                accountKeySyncPending = false
+                self.expectedAccountKeyID = nil
+                return
+            }
+        }
+
+        accountKeyReady = false
+        accountKeySyncPending = true
+        let err = AppCoordinatorError.accountKeySyncPending(expectedKeyID: expectedKeyID)
+        lastError = err.localizedDescription
+        throw err
+    }
+
+    public func deleteAccount(authorizationCode: String) async throws {
+        isBusy = true
+        defer { isBusy = false }
+        lastError = nil
+
+        try await relayClient.deleteAccount(authorizationCode: authorizationCode)
+
+        await tearDownActiveSessionState(
+            closeCode: RelayWebSocketCloseCode.requestTerminal,
+            reason: "account deleted",
+            loopbackError: RelayClientError.sessionClosed(
+                closeCode: RelayWebSocketCloseCode.requestTerminal,
+                reason: "account deleted"
+            )
+        )
+
+        try keychain.clearLocalState(includeAccountKeyForUserID: userID)
+        relayClient.setDeviceToken(nil)
+
+        isSignedIn = false
+        userID = nil
+        deviceID = nil
+        accountKeyReady = false
+        accountKeySyncPending = false
+        expectedAccountKeyID = nil
+        entitlement = nil
+        requests = []
+        devices = []
+        hosts = []
+        localPairedHostIDs = []
+    }
+
+    // MARK: - Billing
+
+    public func loadSubscriptionProducts() async {
+        do {
+            products = try await subscriptionController.loadProducts()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshBillingStatus() async {
+        do {
+            let status = try await relayClient.getBillingStatus()
+            entitlement = EntitlementSummary(proto: status)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func purchaseSubscription() async throws {
+        guard let userID, !userID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        isBusy = true
+        defer { isBusy = false }
+        lastError = nil
+
+        let summary = try await subscriptionController.purchase(userID: userID)
+        self.entitlement = summary
+    }
+
+    public func restorePurchases() async throws {
+        isBusy = true
+        defer { isBusy = false }
+        lastError = nil
+
+        let summary = try await subscriptionController.restorePurchases()
+        self.entitlement = summary
+    }
+
+    public func manageSubscriptions() async throws {
+        try await subscriptionController.manageSubscriptions()
+    }
+
+    // MARK: - Requests
+
+    public func refreshRequests(waitSeconds: Int? = nil) async throws {
+        guard let userID, !userID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        let accountKey: Data
+        if let loaded = try keychain.loadAccountKey(userID: userID) {
+            if accountKeySyncPending {
+                if let expected = expectedAccountKeyID {
+                    if (try? E2EE.accountKeyID(loaded)) == expected {
+                        try? keychain.clearStagedAccountKey(userID: userID)
+                        accountKeyReady = true
+                        accountKeySyncPending = false
+                        expectedAccountKeyID = nil
+                        accountKey = loaded
+                    } else {
+                        throw AppCoordinatorError.accountKeySyncPending(expectedKeyID: expected)
+                    }
+                } else {
+                    try await ensureAccountKey()
+                    guard let verified = try keychain.loadAccountKey(userID: userID) else {
+                        throw AppCoordinatorError.accountKeyMissing
+                    }
+                    accountKey = verified
+                }
+            } else {
+                accountKey = loaded
+            }
+        } else if accountKeySyncPending {
+            try await ensureAccountKey()
+            guard let synced = try keychain.loadAccountKey(userID: userID) else {
+                throw AppCoordinatorError.accountKeySyncPending(expectedKeyID: expectedAccountKeyID ?? "")
+            }
+            accountKey = synced
+        } else {
+            throw AppCoordinatorError.accountKeyMissing
+        }
+
+        let response = try await relayClient.listRequests(waitSeconds: waitSeconds)
+        let nowUnix = Int64(clock().timeIntervalSince1970)
+
+        var decrypted: [DecryptedRequest] = []
+        var decryptFailures = 0
+
+        for rec in response.requests {
+            if isTerminalState(rec.state) || rec.expiresAt <= nowUnix {
+                continue
+            }
+            do {
+                let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: rec.hostID)
+                let payload = try E2EE.openRequestPayload(
+                    hostKey: hostKey,
+                    requestID: rec.id,
+                    hostID: rec.hostID,
+                    envelope: rec.payload
+                )
+                decrypted.append(DecryptedRequest(record: rec, payload: payload))
+            } catch {
+                decryptFailures += 1
+            }
+        }
+
+        self.requests = Self.sortRequests(decrypted)
+        if decryptFailures > 0 {
+            self.lastError = "Unable to decrypt \(decryptFailures) request(s). Verify iCloud Keychain sync."
+        }
+    }
+
+    public func snooze(requestID: String, durationSeconds: UInt32) async throws {
+        lastError = nil
+        let updated = try await relayClient.snoozeRequest(id: requestID, durationSeconds: durationSeconds)
+        if let index = requests.firstIndex(where: { $0.id == requestID }) {
+            let existing = requests[index]
+            requests[index] = DecryptedRequest(record: updated, payload: existing.payload)
+            requests = Self.sortRequests(requests)
+        } else {
+            try await refreshRequests()
+        }
+    }
+
+    public func deny(requestID: String) async throws {
+        lastError = nil
+        _ = try await relayClient.denyRequest(id: requestID)
+        requests.removeAll { $0.id == requestID }
+    }
+
+    // MARK: - Live Session (Ready / Stdin / Loopback / Abort)
+
+    public func startReady(requestID: String, cols: UInt32 = 120, rows: UInt32 = 40) async throws {
+        guard activeSession == nil, !isStartingSession else {
+            let err = AppCoordinatorError.sessionAlreadyActive
+            lastError = err.localizedDescription
+            throw err
+        }
+        guard let userID, !userID.isEmpty, let deviceID, !deviceID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        guard let accountKey = try keychain.loadAccountKey(userID: userID) else {
+            throw AppCoordinatorError.accountKeyMissing
+        }
+
+        // Reserve session slot synchronously BEFORE the first await to prevent concurrent Ready races.
+        let sessionInstanceID = UUID()
+        isStartingSession = true
+        activeSessionInstanceID = sessionInstanceID
+        lastError = nil
+
+        defer {
+            if isStartingSession && activeSessionInstanceID == sessionInstanceID {
+                isStartingSession = false
+                if activeSession == nil {
+                    activeSessionInstanceID = nil
+                }
+            }
+        }
+
+        let targetRequest: DecryptedRequest
+        if let existing = requests.first(where: { $0.id == requestID }) {
+            targetRequest = existing
+        } else {
+            let record = try await relayClient.getRequest(id: requestID, waitSeconds: nil)
+            try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
+            let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
+            let payload = try E2EE.openRequestPayload(
+                hostKey: hostKey,
+                requestID: record.id,
+                hostID: record.hostID,
+                envelope: record.payload
+            )
+            targetRequest = DecryptedRequest(record: record, payload: payload)
+        }
+
+        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: targetRequest.hostID)
+
+        let readyResponse: Agentaccess_V1_ReadyResponse
+        do {
+            readyResponse = try await relayClient.readyRequest(id: requestID, deviceID: deviceID)
+        } catch let relayErr as RelayClientError {
+            if self.activeSessionInstanceID == sessionInstanceID {
+                if case .alreadyInProgress = relayErr {
+                    lastError = "Already in progress."
+                } else if case .expired = relayErr {
+                    requests.removeAll { $0.id == requestID }
+                    lastError = relayErr.localizedDescription
+                } else {
+                    lastError = relayErr.localizedDescription
+                }
+            }
+            throw relayErr
+        }
+
+        do {
+            try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
+        } catch {
+            if self.activeSessionInstanceID == nil {
+                revertRequestToPending(requestID: requestID)
+            }
+            throw error
+        }
+
+        let attempt = readyResponse.request.attempt
+        do {
+            try attemptTracker.claimNextAttempt(requestID: requestID, attempt: attempt)
+        } catch {
+            revertRequestToPending(requestID: requestID)
+            lastError = error.localizedDescription
+            throw error
+        }
+
+        let inProgressRequest = DecryptedRequest(record: readyResponse.request, payload: targetRequest.payload)
+        updateRequestInList(inProgressRequest)
+
+        let socket: AppSessionSocket
+        let hostNonce: Data
+        do {
+            (socket, hostNonce) = try await relayClient.connectAppSession(requestID: requestID, attempt: attempt)
+        } catch {
+            if self.activeSessionInstanceID == sessionInstanceID {
+                revertRequestToPending(requestID: requestID)
+                lastError = error.localizedDescription
+            } else if self.activeSessionInstanceID == nil {
+                revertRequestToPending(requestID: requestID)
+            }
+            throw error
+        }
+
+        do {
+            try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
+        } catch {
+            socket.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "session start cancelled")
+            if self.activeSessionInstanceID == nil {
+                revertRequestToPending(requestID: requestID)
+            }
+            throw error
+        }
+
+        var frameSender: SessionFrameSender?
+        do {
+            let appNonce = try Self.randomBytes(count: ProtocolConstants.sessionNonceSize)
+            let cipher = try SessionCipher(
+                hostKey: hostKey,
+                requestID: requestID,
+                attempt: attempt,
+                sendDirection: .appToHost,
+                hostNonce: hostNonce,
+                appNonce: appNonce
+            )
+
+            let sender = SessionFrameSender(
+                requestID: requestID,
+                attempt: attempt,
+                sessionInstanceID: sessionInstanceID,
+                socket: socket,
+                cipher: cipher,
+                onSendFailure: { [weak self] failedInstanceID, sendError in
+                    await MainActor.run {
+                        self?.handleFrameSendFailure(
+                            requestID: requestID,
+                            sessionInstanceID: failedInstanceID,
+                            error: sendError
+                        )
+                    }
+                }
+            )
+            frameSender = sender
+
+            var startCmd = Agentaccess_V1_StartCommand()
+            startCmd.cols = cols
+            startCmd.rows = rows
+            startCmd.hostNonce = hostNonce
+            startCmd.appNonce = appNonce
+
+            var startFrame = Agentaccess_V1_SessionFrame()
+            startFrame.payload = .startCommand(startCmd)
+
+            try await sender.send(startFrame, outcome: .unspecified)
+            try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
+
+            self.activeSocket = socket
+            self.activeCipher = cipher
+            self.activeFrameSender = sender
+            self.activeScanner = ANSIURLScanner()
+            self.activeSession = ActiveLiveSession(
+                request: inProgressRequest,
+                attempt: attempt,
+                sessionInstanceID: sessionInstanceID,
+                startedAt: clock()
+            )
+            self.isStartingSession = false
+
+            sessionReceiveTask?.cancel()
+            sessionReceiveTask = Task { [weak self] in
+                await self?.runSessionReceiveLoop(
+                    requestID: requestID,
+                    attempt: attempt,
+                    sessionInstanceID: sessionInstanceID,
+                    socket: socket,
+                    cipher: cipher
+                )
+            }
+        } catch {
+            if let frameSender {
+                await frameSender.close()
+            }
+            socket.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "failed to initialize session")
+            if self.activeSessionInstanceID == sessionInstanceID {
+                revertRequestToPending(requestID: requestID)
+                activeSocket = nil
+                activeCipher = nil
+                activeFrameSender = nil
+                activeScanner = nil
+                activeSession = nil
+                activeSessionInstanceID = nil
+                isStartingSession = false
+                lastError = error.localizedDescription
+            } else if self.activeSessionInstanceID == nil {
+                revertRequestToPending(requestID: requestID)
+            }
+            throw error
+        }
+    }
+
+    public func sendStdin(_ input: String) async throws {
+        guard let session = activeSession else {
+            throw AppCoordinatorError.noActiveSession
+        }
+
+        if session.isTestSession {
+            let trimmed = input.trimmingCharacters(in: .newlines)
+            activeSession?.terminalText += "\n> \(trimmed)\nTest input accepted. Completing test login...\n"
+            activeSession?.isCompleted = true
+            return
+        }
+
+        guard let sender = activeFrameSender,
+              activeSessionInstanceID == session.sessionInstanceID else {
+            throw AppCoordinatorError.noActiveSession
+        }
+
+        var stdin = Agentaccess_V1_StdinInput()
+        stdin.data = Data(input.utf8)
+
+        var frame = Agentaccess_V1_SessionFrame()
+        frame.payload = .stdinInput(stdin)
+
+        try await sender.send(frame, outcome: .unspecified)
+    }
+
+    public func abortActiveSession(reason: String = "aborted by user") async {
+        guard let session = activeSession else {
+            if isStartingSession {
+                activeSessionInstanceID = nil
+                isStartingSession = false
+            }
+            return
+        }
+
+        if session.isTestSession {
+            testSessionTask?.cancel()
+            testSessionTask = nil
+            activeSession = nil
+            activeSessionInstanceID = nil
+            return
+        }
+
+        let sessionInstanceID = session.sessionInstanceID
+        let sender = activeFrameSender
+        let socket = activeSocket
+
+        if let sender {
+            var abort = Agentaccess_V1_AbortAttempt()
+            abort.reason = reason
+            var frame = Agentaccess_V1_SessionFrame()
+            frame.payload = .abortAttempt(abort)
+            try? await sender.send(frame, outcome: .unspecified)
+            await sender.close()
+        }
+
+        socket?.close(code: RelayWebSocketCloseCode.attemptAborted, reason: reason)
+
+        guard activeSessionInstanceID == sessionInstanceID || activeSession?.sessionInstanceID == sessionInstanceID else {
+            return
+        }
+
+        sessionReceiveTask?.cancel()
+        sessionReceiveTask = nil
+        activeSocket = nil
+        activeCipher = nil
+        activeFrameSender = nil
+        activeScanner = nil
+        activeSessionInstanceID = nil
+        isStartingSession = false
+        cancelPendingLoopbackContinuations(
+            with: RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: reason)
+        )
+        revertRequestToPending(requestID: session.request.id)
+        activeSession = nil
+    }
+
+    public func dismissCompletedSession() {
+        guard activeSession?.isCompleted == true else { return }
+        testSessionTask?.cancel()
+        testSessionTask = nil
+        activeSession = nil
+        activeSessionInstanceID = nil
+    }
+
+    public func openCapturedLink(_ link: CapturedLink) async {
+        guard let session = activeSession else { return }
+        if session.isTestSession {
+            activeSession?.terminalText += "\n[Test] Opened \(link.domain)\n"
+            return
+        }
+
+        let isLocalMacHost = (platform == .macos && localPairedHostIDs.contains(session.request.hostID))
+        let requestID = session.request.id
+        let attempt = session.attempt
+        let sessionInstanceID = session.sessionInstanceID
+        let hostID = session.request.hostID
+
+        let context = LoopbackForwardContext(
+            requestID: requestID,
+            attempt: attempt,
+            sessionInstanceID: sessionInstanceID,
+            hostID: hostID,
+            isLocalMacHost: isLocalMacHost
+        ) { [weak self] loopbackReq in
+            guard let self else {
+                throw AppCoordinatorError.noActiveSession
+            }
+            return try await self.sendLoopbackHTTPRequest(
+                loopbackReq,
+                expectedSessionInstanceID: sessionInstanceID
+            )
+        }
+
+        do {
+            try await loopbackHandler.openCapturedURL(link.url, context: context)
+        } catch {
+            guard activeSessionInstanceID == sessionInstanceID else { return }
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func updateAPNsToken(_ token: String) async throws {
+        guard let deviceID, !deviceID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        try await relayClient.updateAPNsToken(deviceID: deviceID, apnsToken: token)
+    }
+
+    public func updateMacPresence(
+        status: Agentaccess_V1_MacPresenceStatus,
+        shownRequestIDs: [String] = []
+    ) async throws {
+        guard let deviceID, !deviceID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        try await relayClient.updateMacPresence(
+            deviceID: deviceID,
+            status: status,
+            shownRequestIDs: shownRequestIDs
+        )
+    }
+
+    public func clearBrowserSession() async {
+        do {
+            try await loopbackHandler.clearBrowserSession()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func submitPastedLoopbackURL(
+        _ rawURLString: String
+    ) async throws -> Agentaccess_V1_LoopbackHTTPResponse {
+        let trimmed = rawURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed) else {
+            throw AppCoordinatorError.invalidLoopbackURL("Enter a valid http:// loopback callback URL.")
+        }
+        guard components.scheme?.lowercased() == "http" else {
+            throw AppCoordinatorError.invalidLoopbackURL("Loopback callback URL must use http://.")
+        }
+        guard let rawHost = components.host,
+              !rawHost.isEmpty,
+              URLUtilities.isLoopbackHost(rawHost) else {
+            throw AppCoordinatorError.invalidLoopbackURL("Host must be localhost, 127.0.0.1, or [::1].")
+        }
+        guard let port = components.port, (1...65535).contains(port) else {
+            throw AppCoordinatorError.invalidLoopbackURL("Loopback callback URL must include an explicit port (1-65535).")
+        }
+
+        let cleanHost = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        let hostHeader = cleanHost == "::1" ? "[::1]:\(port)" : "\(cleanHost):\(port)"
+
+        var pathAndQuery = components.percentEncodedPath
+        if pathAndQuery.isEmpty {
+            pathAndQuery = "/"
+        } else if !pathAndQuery.hasPrefix("/") {
+            pathAndQuery = "/" + pathAndQuery
+        }
+        if let query = components.percentEncodedQuery, !query.isEmpty {
+            pathAndQuery += "?\(query)"
+        }
+
+        var loopbackRequest = Agentaccess_V1_LoopbackHTTPRequest()
+        loopbackRequest.correlationID = UUID().uuidString.lowercased()
+        loopbackRequest.port = UInt32(port)
+        loopbackRequest.method = "GET"
+        loopbackRequest.pathAndQuery = pathAndQuery
+        loopbackRequest.hostHeader = hostHeader
+
+        return try await sendLoopbackHTTPRequest(loopbackRequest)
+    }
+
+    public func sendLoopbackHTTPRequest(
+        _ request: Agentaccess_V1_LoopbackHTTPRequest,
+        expectedSessionInstanceID: UUID? = nil
+    ) async throws -> Agentaccess_V1_LoopbackHTTPResponse {
+        guard let sender = activeFrameSender,
+              let currentInstanceID = activeSessionInstanceID else {
+            throw AppCoordinatorError.noActiveSession
+        }
+        if let expectedSessionInstanceID, expectedSessionInstanceID != currentInstanceID {
+            throw AppCoordinatorError.noActiveSession
+        }
+        try validateLoopbackHTTPRequest(request)
+
+        let correlationID = request.correlationID
+        guard pendingLoopbackResponses[correlationID] == nil else {
+            throw RelayClientError.invalidRequest("duplicate loopback correlation_id \(correlationID)")
+        }
+
+        var frame = Agentaccess_V1_SessionFrame()
+        frame.payload = .loopbackHTTPRequest(request)
+
+        let timeoutDuration = self.loopbackTimeout
+        return try await withCheckedThrowingContinuation { continuation in
+            let timeoutTask = Task { @MainActor [weak self] in
+                if timeoutDuration > .zero {
+                    try? await Task.sleep(for: timeoutDuration)
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.activeSessionInstanceID == currentInstanceID else { return }
+                if let pending = self.pendingLoopbackResponses.removeValue(forKey: correlationID) {
+                    pending.continuation.resume(throwing: AppCoordinatorError.loopbackTimeout)
+                }
+            }
+
+            pendingLoopbackResponses[correlationID] = PendingLoopback(
+                continuation: continuation,
+                timeoutTask: timeoutTask
+            )
+
+            Task { @MainActor [weak self] in
+                do {
+                    try await sender.send(frame, outcome: .unspecified)
+                } catch {
+                    if let pending = self?.pendingLoopbackResponses.removeValue(forKey: correlationID) {
+                        pending.timeoutTask.cancel()
+                        pending.continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func ensureSessionStartStillValid(sessionInstanceID: UUID) throws {
+        try Task.checkCancellation()
+        guard activeSessionInstanceID == sessionInstanceID else {
+            throw CancellationError()
+        }
+    }
+
+    private func handleFrameSendFailure(
+        requestID: String,
+        sessionInstanceID: UUID,
+        error: Error
+    ) {
+        guard activeSessionInstanceID == sessionInstanceID else { return }
+        handleRecoverableSessionFailure(
+            requestID: requestID,
+            sessionInstanceID: sessionInstanceID,
+            message: error.localizedDescription
+        )
+    }
+
+    private func runSessionReceiveLoop(
+        requestID: String,
+        attempt: UInt32,
+        sessionInstanceID: UUID,
+        socket: AppSessionSocket,
+        cipher: SessionCipher
+    ) async {
+        _ = attempt
+        while !Task.isCancelled {
+            guard activeSessionInstanceID == sessionInstanceID else { return }
+            do {
+                let wireFrame = try await socket.receive()
+                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                let sessionFrame = try cipher.open(wireFrame)
+                handleInboundSessionFrame(
+                    sessionFrame,
+                    requestID: requestID,
+                    sessionInstanceID: sessionInstanceID,
+                    socket: socket
+                )
+                if activeSession == nil || activeSession?.isCompleted == true || activeSessionInstanceID != sessionInstanceID {
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch let relayErr as RelayClientError {
+                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                if case .sessionClosed(let code, _) = relayErr,
+                   code == RelayWebSocketCloseCode.requestTerminal {
+                    requests.removeAll { $0.id == requestID }
+                    cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
+                    if activeSession?.isCompleted != true {
+                        activeSession = nil
+                    }
+                    return
+                }
+                handleRecoverableSessionFailure(
+                    requestID: requestID,
+                    sessionInstanceID: sessionInstanceID,
+                    message: relayErr.localizedDescription
+                )
+                return
+            } catch {
+                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                handleRecoverableSessionFailure(
+                    requestID: requestID,
+                    sessionInstanceID: sessionInstanceID,
+                    message: error.localizedDescription
+                )
+                return
+            }
+        }
+    }
+
+    private func handleInboundSessionFrame(
+        _ frame: Agentaccess_V1_SessionFrame,
+        requestID: String,
+        sessionInstanceID: UUID,
+        socket: AppSessionSocket
+    ) {
+        guard activeSessionInstanceID == sessionInstanceID else { return }
+
+        switch frame.payload {
+        case .terminalOutput(let output):
+            let chunk = String(decoding: output.data, as: UTF8.self)
+            activeSession?.terminalText += chunk
+            if let urls = activeScanner?.feed(output.data) {
+                for url in urls {
+                    appendCapturedLink(url: url, source: "terminal", sessionInstanceID: sessionInstanceID)
+                }
+            }
+        case .capturedURL(let captured):
+            activeScanner?.markSeen(captured.url)
+            if let url = URL(string: captured.url) {
+                appendCapturedLink(url: url, source: captured.source, sessionInstanceID: sessionInstanceID)
+            }
+        case .loopbackHTTPResponse(let response):
+            if let pending = pendingLoopbackResponses.removeValue(forKey: response.correlationID) {
+                pending.timeoutTask.cancel()
+                pending.continuation.resume(returning: response)
+            }
+        case .commandExited(let exited):
+            if exited.exitCode == 0 {
+                if let flushed = activeScanner?.flush() {
+                    for url in flushed {
+                        appendCapturedLink(url: url, source: "terminal", sessionInstanceID: sessionInstanceID)
+                    }
+                }
+                activeSession?.isCompleted = true
+                requests.removeAll { $0.id == requestID }
+                socket.close(code: 1000, reason: "completed")
+                cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false)
+            } else {
+                let msg = exited.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "Command failed with exit code \(exited.exitCode). Tap Ready to try again."
+                    : exited.errorMessage
+                handleRecoverableSessionFailure(
+                    requestID: requestID,
+                    sessionInstanceID: sessionInstanceID,
+                    message: msg
+                )
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleRecoverableSessionFailure(
+        requestID: String,
+        sessionInstanceID: UUID,
+        message: String
+    ) {
+        guard activeSessionInstanceID == sessionInstanceID else { return }
+        lastError = message
+        cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
+        revertRequestToPending(requestID: requestID)
+        activeSession = nil
+    }
+
+    private func cleanupLiveTransport(
+        expectedSessionInstanceID: UUID,
+        clearSessionInstanceID: Bool
+    ) {
+        guard activeSessionInstanceID == expectedSessionInstanceID else { return }
+        let senderToClose = activeFrameSender
+        activeFrameSender = nil
+        if let senderToClose {
+            Task {
+                await senderToClose.close()
+            }
+        }
+        activeSocket?.close(code: 1000, reason: nil)
+        activeSocket = nil
+        activeCipher = nil
+        activeScanner = nil
+        sessionReceiveTask?.cancel()
+        sessionReceiveTask = nil
+        if clearSessionInstanceID {
+            activeSessionInstanceID = nil
+        }
+        cancelPendingLoopbackContinuations(with: AppCoordinatorError.noActiveSession)
+    }
+
+    private func tearDownActiveSessionState(
+        closeCode: Int,
+        reason: String?,
+        loopbackError: Error
+    ) async {
+        sessionReceiveTask?.cancel()
+        sessionReceiveTask = nil
+        testSessionTask?.cancel()
+        testSessionTask = nil
+        if let sender = activeFrameSender {
+            await sender.close()
+        }
+        activeFrameSender = nil
+        activeSocket?.close(code: closeCode, reason: reason)
+        activeSocket = nil
+        activeCipher = nil
+        activeScanner = nil
+        activeSession = nil
+        activeSessionInstanceID = nil
+        isStartingSession = false
+        cancelPendingLoopbackContinuations(with: loopbackError)
+    }
+
+    private func cancelPendingLoopbackContinuations(with error: Error) {
+        let pending = pendingLoopbackResponses
+        pendingLoopbackResponses.removeAll()
+        for (_, item) in pending {
+            item.timeoutTask.cancel()
+            item.continuation.resume(throwing: error)
+        }
+    }
+
+    private func appendCapturedLink(url: URL, source: String, sessionInstanceID: UUID) {
+        guard activeSessionInstanceID == sessionInstanceID,
+              activeSession != nil else { return }
+        if activeSession?.links.contains(where: { $0.url == url }) == true {
+            return
+        }
+        activeSession?.links.append(CapturedLink(url: url, source: source))
+    }
+
+    private func updateRequestInList(_ request: DecryptedRequest) {
+        if let idx = requests.firstIndex(where: { $0.id == request.id }) {
+            requests[idx] = request
+        } else {
+            requests.append(request)
+        }
+        requests = Self.sortRequests(requests)
+    }
+
+    private func revertRequestToPending(requestID: String) {
+        guard let idx = requests.firstIndex(where: { $0.id == requestID }) else { return }
+        let current = requests[idx]
+        requests[idx] = current.withState(.pending, activeDeviceID: nil, snoozeUntil: nil)
+        requests = Self.sortRequests(requests)
+    }
+
+    // MARK: - Pairing & Devices
+
+    @discardableResult
+    public func approvePairing(
+        rawCodeOrURI: String,
+        isLocalMacHost: Bool = false
+    ) async throws -> Agentaccess_V1_HostRecord {
+        guard let userID, !userID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        guard let accountKey = try keychain.loadAccountKey(userID: userID) else {
+            throw AppCoordinatorError.accountKeyMissing
+        }
+
+        isBusy = true
+        defer { isBusy = false }
+        lastError = nil
+
+        let canonicalCode = try PairingCrypto.parsePairingURI(rawCodeOrURI)
+        let lookupID = try PairingCrypto.pairingLookupID(code: canonicalCode)
+        let view = try await relayClient.getPairingSession(lookupID: lookupID)
+
+        try PairingCrypto.verifyPairingPubMAC(
+            code: canonicalCode,
+            lookupID: view.lookupID,
+            hostPub: view.hostEphemeralPub,
+            hostName: view.hostName,
+            mac: view.pubMac
+        )
+
+        let hostID = "host_\(UUID().uuidString.lowercased())"
+        let (hostToken, hostTokenHash) = try E2EE.generateOpaqueToken()
+        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+
+        var secret = Agentaccess_V1_PairingSecretPayload()
+        secret.hostID = hostID
+        secret.hostKey = hostKey
+        secret.hostToken = hostToken
+        secret.userID = userID
+
+        let (hpkeEnc, hpkeCiphertext) = try PairingCrypto.sealPairingSecret(
+            code: canonicalCode,
+            view: view,
+            secret: secret
+        )
+
+        var approveRequest = Agentaccess_V1_PairingApproveRequest()
+        approveRequest.hostID = hostID
+        approveRequest.hpkeEnc = hpkeEnc
+        approveRequest.hpkeCiphertext = hpkeCiphertext
+        approveRequest.hostName = view.hostName
+        approveRequest.hostTokenHash = hostTokenHash
+
+        let response = try await relayClient.approvePairing(lookupID: lookupID, request: approveRequest)
+
+        if isLocalMacHost && platform == .macos {
+            try keychain.addLocalHostID(response.host.id)
+            localPairedHostIDs.insert(response.host.id)
+        }
+
+        if !hosts.contains(where: { $0.id == response.host.id }) {
+            hosts.append(response.host)
+        }
+        return response.host
+    }
+
+    public func refreshDevices() async throws {
+        let response = try await relayClient.listDevices()
+        devices = response.devices
+        hosts = response.hosts
+    }
+
+    public func revokeDeviceOrHost(id: String) async throws {
+        lastError = nil
+        try await relayClient.revokeDeviceOrHost(id: id)
+        devices.removeAll { $0.id == id }
+        hosts.removeAll { $0.id == id }
+        if localPairedHostIDs.contains(id) {
+            try keychain.removeLocalHostID(id)
+            localPairedHostIDs.remove(id)
+        }
+    }
+
+    // MARK: - Settings: Relay URL & Test Request
+
+    public func updateRelayURL(_ url: URL) throws {
+        let oldOrigin = currentRelayOrigin
+        try relayClient.updateBaseURL(url)
+        let newOrigin = currentRelayOrigin
+        relayURLString = relayClient.baseURL.absoluteString
+
+        if oldOrigin != newOrigin {
+            sessionReceiveTask?.cancel()
+            sessionReceiveTask = nil
+            testSessionTask?.cancel()
+            testSessionTask = nil
+            if let sender = activeFrameSender {
+                Task {
+                    await sender.close()
+                }
+            }
+            activeFrameSender = nil
+            activeSocket?.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "relay origin changed")
+            activeSocket = nil
+            activeCipher = nil
+            activeScanner = nil
+            activeSession = nil
+            activeSessionInstanceID = nil
+            isStartingSession = false
+            cancelPendingLoopbackContinuations(with: AppCoordinatorError.noActiveSession)
+
+            isSignedIn = false
+            userID = nil
+            deviceID = nil
+            accountKeyReady = false
+            accountKeySyncPending = false
+            expectedAccountKeyID = nil
+            entitlement = nil
+            requests = []
+            devices = []
+            hosts = []
+            lastError = nil
+        }
+    }
+
+    // Per spec.md ("Send Test Request"): plays a canned transcript that completes, since no host is attached.
+    public func startTestRequest() throws {
+        guard activeSession == nil, !isStartingSession else {
+            throw AppCoordinatorError.sessionAlreadyActive
+        }
+
+        var gitRepo = Agentaccess_V1_GitRepo()
+        gitRepo.name = "agent-access"
+        var project = Agentaccess_V1_Project()
+        project.kind = .gitRepo(gitRepo)
+
+        var caller = Agentaccess_V1_AgentCaller()
+        caller.harness = "agent-access"
+        caller.model = "test-session"
+        var requester = Agentaccess_V1_Requester()
+        requester.kind = .agent(caller)
+
+        var payload = Agentaccess_V1_RequestPayload()
+        payload.command = ["echo", "Agent Access test authentication"]
+        payload.reason = "Verify end-to-end prompt delivery, clickable domain links, and live session controls."
+        payload.project = project
+        payload.account = "test@agent-access.dev"
+        payload.requester = requester
+        payload.ttlSeconds = 300
+        payload.hostName = "Test Host"
+
+        let now = clock()
+        let sessionInstanceID = UUID()
+        let request = DecryptedRequest(
+            id: "test-\(UUID().uuidString.lowercased())",
+            userID: userID ?? "test-user",
+            hostID: "test-host",
+            state: .inProgress,
+            createdAt: now,
+            triggerAt: now,
+            escalateAt: now.addingTimeInterval(300),
+            expiresAt: now.addingTimeInterval(24 * 3600),
+            activeDeviceID: deviceID,
+            attempt: 1,
+            payload: payload
+        )
+
+        let testURL = AgentAccessConstants.privacyPolicyURL
+        var session = ActiveLiveSession(
+            request: request,
+            attempt: 1,
+            sessionInstanceID: sessionInstanceID,
+            terminalText: "$ echo \"Agent Access test authentication\"\n",
+            links: [],
+            isTestSession: true,
+            startedAt: now,
+            ttlSeconds: 300
+        )
+        session.terminalText += "Open verification link: \(testURL.absoluteString)\n"
+        session.links.append(CapturedLink(url: testURL, source: "test"))
+        self.activeSessionInstanceID = sessionInstanceID
+        self.activeSession = session
+
+        let stepDelay = self.testTranscriptStepDelay
+        testSessionTask?.cancel()
+        testSessionTask = Task { [weak self] in
+            if stepDelay > .zero {
+                try? await Task.sleep(for: stepDelay)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      self.activeSessionInstanceID == sessionInstanceID,
+                      var current = self.activeSession,
+                      current.isTestSession else { return }
+                if !current.isCompleted {
+                    current.terminalText += "Authentication confirmed. Command exited with code 0.\n"
+                    current.isCompleted = true
+                    self.activeSession = current
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func sortRequests(_ items: [DecryptedRequest]) -> [DecryptedRequest] {
+        func priority(_ state: Agentaccess_V1_RequestState) -> Int {
+            switch state {
+            case .inProgress: return 0
+            case .pending: return 1
+            case .snoozed: return 2
+            default: return 3
+            }
+        }
+        return items.sorted { lhs, rhs in
+            let pL = priority(lhs.state)
+            let pR = priority(rhs.state)
+            if pL != pR { return pL < pR }
+            if lhs.triggerAt != rhs.triggerAt { return lhs.triggerAt < rhs.triggerAt }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func randomBytes(count: Int) throws -> Data {
+        var data = Data(count: count)
+        let status = data.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, count, base)
+        }
+        guard status == errSecSuccess else {
+            throw AppCoordinatorError.randomGenerationFailed(status)
+        }
+        return data
+    }
+}
