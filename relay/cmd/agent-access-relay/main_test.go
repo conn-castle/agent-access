@@ -259,6 +259,23 @@ func TestBuildRelayRuntime(t *testing.T) {
 		}
 	})
 
+	t.Run("production_detected_across_env_keys", func(t *testing.T) {
+		for _, envKey := range []string{"RELAY_ENV", "AGENT_ACCESS_ENV", "NODE_ENV"} {
+			env := validProdEnv()
+			delete(env, "RELAY_ENV")
+			env[envKey] = "production"
+			rt, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
+				return relay.NewMemoryStore(), nil
+			})
+			if err != nil {
+				t.Fatalf("%s=production: buildRelayRuntime error: %v", envKey, err)
+			}
+			if !rt.isProd {
+				t.Fatalf("%s=production: expected isProd=true", envKey)
+			}
+		}
+	})
+
 	t.Run("on_unregistered_clears_device_apns_token", func(t *testing.T) {
 		store := relay.NewMemoryStore()
 		ctx := context.Background()
@@ -278,9 +295,22 @@ func TestBuildRelayRuntime(t *testing.T) {
 		}
 
 		cb := onUnregisteredDeviceToken(store, logger)
-		cb(ctx, "dev-ios-1")
+		// Mismatched token must not clear current token.
+		cb(ctx, "dev-ios-1", "different-token")
+		devs, err := func() ([]*relay.StoredDevice, error) {
+			d, _, err := store.ListDevicesAndHosts(ctx, "user-apns")
+			return d, err
+		}()
+		if err != nil {
+			t.Fatalf("ListDevicesAndHosts: %v", err)
+		}
+		if len(devs) != 1 || devs[0].APNSToken != "stale-apns-tok" {
+			t.Fatalf("expected APNSToken preserved on mismatch, got %+v", devs)
+		}
 
-		devs, _, err := store.ListDevicesAndHosts(ctx, "user-apns")
+		// Matching token clears it.
+		cb(ctx, "dev-ios-1", "stale-apns-tok")
+		devs, _, err = store.ListDevicesAndHosts(ctx, "user-apns")
 		if err != nil {
 			t.Fatalf("ListDevicesAndHosts: %v", err)
 		}

@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -298,7 +299,8 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		t.Fatalf("expected 2 JWKS fetches after kid rotation, got %d", got)
 	}
 
-	// Unknown kid fails after single refetch.
+	// Advance past the 60s unknown-kid cooldown, then test unknown kid refetch.
+	clk.Advance(61 * time.Second)
 	tokUnknown := signRS256JWT(t, rsaKey2,
 		map[string]any{"alg": "RS256", "kid": "kid-missing"},
 		map[string]any{
@@ -315,8 +317,8 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		t.Fatalf("expected 3 JWKS fetches after unknown kid attempt, got %d", got)
 	}
 
-	// 5. Cache TTL expiry triggers fresh JWKS fetch.
-	clk.Advance(301 * time.Second)
+	// 5. max-age=300 is clamped to 15m minimum; advancing past 15m triggers fresh JWKS fetch.
+	clk.Advance(15*time.Minute + time.Second)
 	tokKid2Fresh := signRS256JWT(t, rsaKey2,
 		map[string]any{"alg": "RS256", "kid": "kid-2"},
 		map[string]any{
@@ -330,7 +332,206 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		t.Fatalf("expected verify after cache expiry, got sub=%q err=%v", sub, err)
 	}
 	if got := jwksFetches.Load(); got != 4 {
-		t.Fatalf("expected 4 JWKS fetches after TTL expiry, got %d", got)
+		t.Fatalf("expected 4 JWKS fetches after clamped 15m TTL expiry, got %d", got)
+	}
+}
+
+func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_UpstreamError(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	rsaKey1 := generateTestRSAKey(t)
+	rsaKey2 := generateTestRSAKey(t)
+
+	var fetches atomic.Int32
+	var cacheControl atomic.Value
+	cacheControl.Store("no-store, no-cache")
+	var return500 atomic.Bool
+	var includeKey2 atomic.Bool
+	fetchStarted := make(chan struct{}, 10)
+	releaseFetch := make(chan struct{})
+	var gateEnabled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		if gateEnabled.Load() {
+			fetchStarted <- struct{}{}
+			<-releaseFetch
+		}
+		if return500.Load() {
+			http.Error(w, "upstream outage", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", cacheControl.Load().(string))
+		keys := []map[string]any{rsaPublicKeyToJWK("kid-1", &rsaKey1.PublicKey)}
+		if includeKey2.Load() {
+			keys = append(keys, rsaPublicKeyToJWK("kid-2", &rsaKey2.PublicKey))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Cold start failure wraps ErrUpstreamApple.
+	return500.Store(true)
+	coldVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:   "dev.agent-access.AgentAccess",
+		JWKSURL:    srv.URL + "/auth/keys",
+		HTTPClient: srv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier: %v", err)
+	}
+	tok1 := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-1",
+			"exp": clk.Now().Add(4 * time.Hour).Unix(),
+		},
+	)
+	if _, err := coldVerifier.VerifyIdentityToken(ctx, tok1); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple on cold-start JWKS outage, got %v", err)
+	}
+
+	// 2. Cache-Control: no-store, no-cache still caches for 15m.
+	return500.Store(false)
+	fetches.Store(0)
+	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:   "dev.agent-access.AgentAccess",
+		JWKSURL:    srv.URL + "/auth/keys",
+		HTTPClient: srv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier: %v", err)
+	}
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("VerifyIdentityToken: sub=%q err=%v", sub, err)
+	}
+	clk.Advance(14 * time.Minute)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("cached VerifyIdentityToken under no-store failed: sub=%q err=%v", sub, err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 1 JWKS fetch within 15m despite no-store, got %d", got)
+	}
+
+	// 3. Unknown-kid refetch enforces 60s cooldown.
+	tokUnknown := signRS256JWT(t, rsaKey2,
+		map[string]any{"alg": "RS256", "kid": "kid-2"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-2",
+			"exp": clk.Now().Add(4 * time.Hour).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, tokUnknown); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for unknown kid-2, got %v", err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected 2 fetches after first unknown kid, got %d", got)
+	}
+	// Within 60s cooldown, another unknown kid does NOT refetch JWKS.
+	clk.Advance(30 * time.Second)
+	includeKey2.Store(true)
+	if _, err := verifier.VerifyIdentityToken(ctx, tokUnknown); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized during 60s unknown-kid cooldown, got %v", err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected fetches to remain 2 during 60s cooldown, got %d", got)
+	}
+	// After 60s cooldown expires, unknown kid triggers refetch and succeeds.
+	clk.Advance(31 * time.Second)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tokUnknown); err != nil || sub != "sub-2" {
+		t.Fatalf("expected kid-2 to verify after cooldown, got sub=%q err=%v", sub, err)
+	}
+	if got := fetches.Load(); got != 3 {
+		t.Fatalf("expected 3 fetches after cooldown expiry, got %d", got)
+	}
+
+	// 4. Stale-cache resilience: when TTL expires and JWKS fails, cached keys are retained.
+	clk.Advance(16 * time.Minute)
+	return500.Store(true)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("expected stale cached key kid-1 to verify during JWKS outage, got sub=%q err=%v", sub, err)
+	}
+	if got := fetches.Load(); got != 4 {
+		t.Fatalf("expected 4 fetches (attempted refresh on TTL expiry), got %d", got)
+	}
+	// Unknown kid during JWKS outage when stale cache doesn't have it returns ErrUpstreamApple.
+	tokMissing3 := signRS256JWT(t, rsaKey2,
+		map[string]any{"alg": "RS256", "kid": "kid-3"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-3",
+			"exp": clk.Now().Add(4 * time.Hour).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, tokMissing3); !errors.Is(err, ErrUpstreamApple) {
+		t.Fatalf("expected ErrUpstreamApple for uncached kid during outage, got %v", err)
+	}
+
+	// 5. Explicit max-age=7200 clamps to 60m maximum.
+	return500.Store(false)
+	cacheControl.Store("max-age=7200")
+	fetches.Store(0)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("refresh after outage: sub=%q err=%v", sub, err)
+	}
+	clk.Advance(59 * time.Minute)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("within clamped 60m max-age: sub=%q err=%v", sub, err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 1 fetch within clamped 60m max-age, got %d", got)
+	}
+	clk.Advance(2 * time.Minute)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tok1); err != nil || sub != "sub-1" {
+		t.Fatalf("after clamped 60m max-age: sub=%q err=%v", sub, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected 2 fetches after clamped 60m max-age, got %d", got)
+	}
+
+	// 6. Concurrent fetches coalesce under fetchMu.
+	coalesceVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:   "dev.agent-access.AgentAccess",
+		JWKSURL:    srv.URL + "/auth/keys",
+		HTTPClient: srv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier: %v", err)
+	}
+	fetches.Store(0)
+	gateEnabled.Store(true)
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, verifyErr := coalesceVerifier.VerifyIdentityToken(ctx, tok1)
+			errs <- verifyErr
+		}()
+	}
+	<-fetchStarted
+	close(releaseFetch)
+	wg.Wait()
+	gateEnabled.Store(false)
+	close(errs)
+	for verifyErr := range errs {
+		if verifyErr != nil {
+			t.Fatalf("concurrent VerifyIdentityToken failed: %v", verifyErr)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 5 concurrent cold-start calls to coalesce into 1 JWKS fetch, got %d", got)
 	}
 }
 
@@ -482,11 +683,11 @@ func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized on 400 invalid_grant, got %v", err)
 	}
 
-	// 6. Apple /auth/revoke 500 propagates non-ErrUnauthorized error.
+	// 6. Apple /auth/revoke 500 propagates ErrUpstreamApple (not ErrUnauthorized).
 	resetMode("apple-sub-1")
 	cur.revokeStatus = http.StatusInternalServerError
 	err = verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-5")
-	if err == nil || errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("expected transient 500 error (not ErrUnauthorized), got %v", err)
+	if !errors.Is(err, ErrUpstreamApple) || errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUpstreamApple (not ErrUnauthorized) on 500, got %v", err)
 	}
 }

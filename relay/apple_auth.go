@@ -26,14 +26,21 @@ import (
 )
 
 const (
-	defaultAppleJWKSURL   = "https://appleid.apple.com/auth/keys"
-	defaultAppleTokenURL  = "https://appleid.apple.com/auth/token"
-	defaultAppleRevokeURL = "https://appleid.apple.com/auth/revoke"
-	appleIssuerURL        = "https://appleid.apple.com"
-	defaultAppleJWKSTTL   = 15 * time.Minute
-	appleTokenClockSkew   = 60 * time.Second
-	maxAppleHTTPBodyBytes = 1 * 1024 * 1024
+	defaultAppleJWKSURL     = "https://appleid.apple.com/auth/keys"
+	defaultAppleTokenURL    = "https://appleid.apple.com/auth/token"
+	defaultAppleRevokeURL   = "https://appleid.apple.com/auth/revoke"
+	appleIssuerURL          = "https://appleid.apple.com"
+	defaultAppleJWKSTTL     = 15 * time.Minute
+	minAppleJWKSTTL         = 15 * time.Minute
+	maxAppleJWKSTTL         = 60 * time.Minute
+	unknownKidFetchCooldown = 60 * time.Second
+	appleTokenClockSkew     = 60 * time.Second
+	maxAppleHTTPBodyBytes   = 1 * 1024 * 1024
 )
+
+// ErrUpstreamApple indicates a transient failure communicating with upstream
+// Apple identity or App Store services.
+var ErrUpstreamApple = errors.New("upstream apple service unavailable")
 
 // AppleAuthConfig configures Sign in with Apple JWKS identity verification and
 // authorization-code revocation.
@@ -58,10 +65,11 @@ type RealAppleAuthVerifier struct {
 	httpClient *http.Client
 	clock      Clock
 
-	fetchMu   sync.Mutex
-	cacheMu   sync.RWMutex
-	keys      map[string]*rsa.PublicKey
-	expiresAt time.Time
+	fetchMu          sync.Mutex
+	cacheMu          sync.RWMutex
+	keys             map[string]*rsa.PublicKey
+	expiresAt        time.Time
+	lastUnknownFetch time.Time
 }
 
 var _ AppleAuthVerifier = (*RealAppleAuthVerifier)(nil)
@@ -226,12 +234,12 @@ func (v *RealAppleAuthVerifier) RevokeAuthorizationCode(ctx context.Context, exp
 
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("apple token exchange request failed: %w", err)
+		return fmt.Errorf("%w: apple token exchange request failed: %w", ErrUpstreamApple, err)
 	}
 	body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return fmt.Errorf("read apple token exchange response: %w", readErr)
+		return fmt.Errorf("%w: read apple token exchange response: %w", ErrUpstreamApple, readErr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return classifyAppleHTTPError("token exchange", resp.StatusCode, body)
@@ -243,7 +251,7 @@ func (v *RealAppleAuthVerifier) RevokeAuthorizationCode(ctx context.Context, exp
 		IDToken      string `json:"id_token"`
 	}
 	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return fmt.Errorf("decode apple token exchange response: %w", err)
+		return fmt.Errorf("%w: decode apple token exchange response: %w", ErrUpstreamApple, err)
 	}
 	if strings.TrimSpace(tokenResp.IDToken) == "" {
 		return fmt.Errorf("%w: apple token exchange response missing id_token", ErrUnauthorized)
@@ -251,6 +259,9 @@ func (v *RealAppleAuthVerifier) RevokeAuthorizationCode(ctx context.Context, exp
 
 	subject, err := v.VerifyIdentityToken(ctx, tokenResp.IDToken)
 	if err != nil {
+		if errors.Is(err, ErrUpstreamApple) {
+			return err
+		}
 		return fmt.Errorf("%w: verify exchanged apple id_token: %v", ErrUnauthorized, err)
 	}
 	if subject != expectedSub {
@@ -281,12 +292,12 @@ func (v *RealAppleAuthVerifier) RevokeAuthorizationCode(ctx context.Context, exp
 
 	revokeResp, err := v.httpClient.Do(revokeReq)
 	if err != nil {
-		return fmt.Errorf("apple revoke request failed: %w", err)
+		return fmt.Errorf("%w: apple revoke request failed: %w", ErrUpstreamApple, err)
 	}
 	revokeBody, readErr := readBoundedBody(revokeResp.Body, maxAppleHTTPBodyBytes)
 	_ = revokeResp.Body.Close()
 	if readErr != nil {
-		return fmt.Errorf("read apple revoke response: %w", readErr)
+		return fmt.Errorf("%w: read apple revoke response: %w", ErrUpstreamApple, readErr)
 	}
 	if revokeResp.StatusCode < 200 || revokeResp.StatusCode >= 300 {
 		return classifyAppleHTTPError("token revocation", revokeResp.StatusCode, revokeBody)
@@ -327,38 +338,59 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 	v.cacheMu.RLock()
 	key, found := v.keys[kid]
 	fresh := now.Before(v.expiresAt)
+	hasKeys := len(v.keys) > 0
+	withinCooldown := !v.lastUnknownFetch.IsZero() && now.Before(v.lastUnknownFetch.Add(unknownKidFetchCooldown))
 	v.cacheMu.RUnlock()
 
 	if found && fresh {
 		return key, nil
+	}
+	if !found && fresh && hasKeys && withinCooldown {
+		return nil, fmt.Errorf("%w: unknown apple jwks key id %q", ErrUnauthorized, kid)
 	}
 
 	v.fetchMu.Lock()
 	defer v.fetchMu.Unlock()
 
-	// Re-check cache in case a concurrent caller already refreshed it.
+	// Re-check cache and unknown-kid cooldown in case a concurrent caller already refreshed.
 	now = v.clock.Now()
 	v.cacheMu.RLock()
 	key, found = v.keys[kid]
 	fresh = now.Before(v.expiresAt)
+	hasKeys = len(v.keys) > 0
+	withinCooldown = !v.lastUnknownFetch.IsZero() && now.Before(v.lastUnknownFetch.Add(unknownKidFetchCooldown))
 	v.cacheMu.RUnlock()
+
 	if found && fresh {
 		return key, nil
 	}
+	if !found && fresh && hasKeys && withinCooldown {
+		return nil, fmt.Errorf("%w: unknown apple jwks key id %q", ErrUnauthorized, kid)
+	}
 
-	// Refetch JWKS once (either cache expired or unknown kid).
+	if !found && fresh && hasKeys {
+		v.cacheMu.Lock()
+		v.lastUnknownFetch = now
+		v.cacheMu.Unlock()
+	}
+
+	// Refetch JWKS once (either cache expired or unknown kid outside cooldown).
 	keys, ttl, err := v.fetchJWKS(ctx)
 	if err != nil {
+		// Retain previously cached keys if available so transient Apple outages
+		// do not break sign-ins for already-cached keys.
+		v.cacheMu.RLock()
+		staleKey, staleFound := v.keys[kid]
+		v.cacheMu.RUnlock()
+		if staleFound {
+			return staleKey, nil
+		}
 		return nil, err
 	}
 
 	v.cacheMu.Lock()
 	v.keys = keys
-	if ttl > 0 {
-		v.expiresAt = v.clock.Now().Add(ttl)
-	} else {
-		v.expiresAt = time.Time{}
-	}
+	v.expiresAt = v.clock.Now().Add(ttl)
 	key, found = v.keys[kid]
 	v.cacheMu.Unlock()
 
@@ -371,19 +403,19 @@ func (v *RealAppleAuthVerifier) getSigningKey(ctx context.Context, kid string) (
 func (v *RealAppleAuthVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKSURL, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: build apple jwks request: %w", ErrUpstreamApple, err)
 	}
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("fetch apple jwks: %w", err)
+		return nil, 0, fmt.Errorf("%w: fetch apple jwks: %w", ErrUpstreamApple, err)
 	}
 	body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return nil, 0, fmt.Errorf("read apple jwks: %w", readErr)
+		return nil, 0, fmt.Errorf("%w: read apple jwks: %w", ErrUpstreamApple, readErr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, 0, fmt.Errorf("fetch apple jwks: unexpected status %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("%w: fetch apple jwks: unexpected status %d", ErrUpstreamApple, resp.StatusCode)
 	}
 
 	var doc struct {
@@ -397,7 +429,7 @@ func (v *RealAppleAuthVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, 0, fmt.Errorf("decode apple jwks: %w", err)
+		return nil, 0, fmt.Errorf("%w: decode apple jwks: %w", ErrUpstreamApple, err)
 	}
 
 	parsed := make(map[string]*rsa.PublicKey, len(doc.Keys))
@@ -431,7 +463,7 @@ func (v *RealAppleAuthVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.
 		}
 	}
 	if len(parsed) == 0 {
-		return nil, 0, errors.New("apple jwks contained no valid RS256 keys")
+		return nil, 0, fmt.Errorf("%w: apple jwks contained no valid RS256 keys", ErrUpstreamApple)
 	}
 
 	ttl := defaultAppleJWKSTTL
@@ -448,18 +480,24 @@ func parseCacheControlMaxAge(header string) (time.Duration, bool) {
 	parts := strings.Split(header, ",")
 	for _, part := range parts {
 		directive := strings.ToLower(strings.TrimSpace(part))
+		// Ignore no-store / no-cache so Apple JWKS responses remain cached for
+		// at least minAppleJWKSTTL.
 		if directive == "no-store" || directive == "no-cache" {
-			return 0, true
+			continue
 		}
 		if strings.HasPrefix(directive, "max-age=") {
 			valStr := strings.TrimSpace(strings.TrimPrefix(directive, "max-age="))
 			valStr = strings.Trim(valStr, "\"")
 			sec, err := strconv.Atoi(valStr)
 			if err == nil {
-				if sec <= 0 {
-					return 0, true
+				ttl := time.Duration(sec) * time.Second
+				if ttl < minAppleJWKSTTL {
+					ttl = minAppleJWKSTTL
 				}
-				return time.Duration(sec) * time.Second, true
+				if ttl > maxAppleJWKSTTL {
+					ttl = maxAppleJWKSTTL
+				}
+				return ttl, true
 			}
 		}
 	}
@@ -479,9 +517,9 @@ func classifyAppleHTTPError(op string, statusCode int, body []byte) error {
 		return fmt.Errorf("%w: apple %s failed (status=%d)", ErrUnauthorized, op, statusCode)
 	}
 	if errCode != "" {
-		return fmt.Errorf("apple %s failed (status=%d error=%s)", op, statusCode, errCode)
+		return fmt.Errorf("%w: apple %s failed (status=%d error=%s)", ErrUpstreamApple, op, statusCode, errCode)
 	}
-	return fmt.Errorf("apple %s failed (status=%d)", op, statusCode)
+	return fmt.Errorf("%w: apple %s failed (status=%d)", ErrUpstreamApple, op, statusCode)
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {

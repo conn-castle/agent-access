@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/conn-castle/agent-access/protocol"
@@ -506,7 +507,10 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 		slog.String("host_id", principal.HostID),
 	)
 
+	stopKeepalive := startWSKeepalive(r.Context(), conn, s.cfg.WSKeepaliveInterval)
+
 	defer func() {
+		stopKeepalive()
 		var appToClose *websocket.Conn
 		var activeAttempt uint32
 		sess.mu.Lock()
@@ -733,7 +737,10 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		slog.Uint64("attempt", uint64(attempt)),
 	)
 
+	stopKeepalive := startWSKeepalive(r.Context(), conn, s.cfg.WSKeepaliveInterval)
+
 	defer func() {
+		stopKeepalive()
 		var hostToAbort *websocket.Conn
 		sess.mu.Lock()
 		stillActive := sess.app == conn && sess.attempt == attempt
@@ -808,5 +815,38 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 			_ = conn.Close(CloseCodeAttemptAborted, "host write failed")
 			return
 		}
+	}
+}
+
+func startWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval time.Duration) func() {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+				err := conn.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
+					if ctx.Err() == nil {
+						_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
+					}
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }

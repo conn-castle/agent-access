@@ -27,6 +27,18 @@ type relayRuntime struct {
 	ddbTable string
 }
 
+func productionEnvKey(lookupEnv func(string) string) (string, bool) {
+	if lookupEnv == nil {
+		lookupEnv = os.Getenv
+	}
+	for _, key := range []string{"RELAY_ENV", "AGENT_ACCESS_ENV", "NODE_ENV"} {
+		if strings.EqualFold(strings.TrimSpace(lookupEnv(key)), "production") {
+			return key, true
+		}
+	}
+	return "", false
+}
+
 func validateProductionGuard(devAuth bool, lookupEnv func(string) string) error {
 	if !devAuth {
 		return nil
@@ -34,10 +46,8 @@ func validateProductionGuard(devAuth bool, lookupEnv func(string) string) error 
 	if lookupEnv == nil {
 		lookupEnv = os.Getenv
 	}
-	for _, key := range []string{"RELAY_ENV", "AGENT_ACCESS_ENV", "NODE_ENV"} {
-		if strings.EqualFold(strings.TrimSpace(lookupEnv(key)), "production") {
-			return fmt.Errorf("--dev-auth cannot be enabled when %s=production", key)
-		}
+	if key, isProd := productionEnvKey(lookupEnv); isProd {
+		return fmt.Errorf("--dev-auth cannot be enabled when %s=production", key)
 	}
 	if strings.TrimSpace(lookupEnv("RELAY_DYNAMODB_TABLE")) != "" {
 		return errors.New("--dev-auth cannot be enabled when RELAY_DYNAMODB_TABLE is set")
@@ -79,9 +89,9 @@ func defaultDynamoStoreFactory(ctx context.Context, tableName string) (relay.Sto
 	return relay.NewDynamoDBStore(client, tableName)
 }
 
-func onUnregisteredDeviceToken(store relay.Store, logger *slog.Logger) func(context.Context, string) {
-	return func(cbCtx context.Context, deviceID string) {
-		if clearErr := store.ClearDeviceAPNsToken(cbCtx, deviceID); clearErr != nil && logger != nil {
+func onUnregisteredDeviceToken(store relay.Store, logger *slog.Logger) func(context.Context, string, string) {
+	return func(cbCtx context.Context, deviceID, sentToken string) {
+		if clearErr := store.ClearDeviceAPNsToken(cbCtx, deviceID, sentToken); clearErr != nil && logger != nil {
 			logger.Warn("failed clearing unregistered apns token",
 				slog.String("device_id", deviceID),
 				slog.Any("error", clearErr),
@@ -107,7 +117,7 @@ func buildRelayRuntime(
 		ddbFactory = defaultDynamoStoreFactory
 	}
 
-	isProd := strings.EqualFold(strings.TrimSpace(lookupEnv("RELAY_ENV")), "production")
+	_, isProd := productionEnvKey(lookupEnv)
 	tableName := strings.TrimSpace(lookupEnv("RELAY_DYNAMODB_TABLE"))
 
 	bundleID := strings.TrimSpace(lookupEnv("APPLE_BUNDLE_ID"))

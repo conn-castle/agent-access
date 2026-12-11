@@ -31,7 +31,24 @@ type testAppleCertChain struct {
 	leafKey          *ecdsa.PrivateKey
 }
 
+type testAppleChainOptions struct {
+	includeLeafOID         bool
+	includeIntermediateOID bool
+	leafNotAfter           time.Time
+	interNotAfter          time.Time
+}
+
 func generateTestAppleCertChain(t *testing.T, now time.Time) *testAppleCertChain {
+	t.Helper()
+	return generateTestAppleCertChainWithOpts(t, now, testAppleChainOptions{
+		includeLeafOID:         true,
+		includeIntermediateOID: true,
+		leafNotAfter:           now.Add(30 * 24 * time.Hour),
+		interNotAfter:          now.Add(365 * 24 * time.Hour),
+	})
+}
+
+func generateTestAppleCertChainWithOpts(t *testing.T, now time.Time, opts testAppleChainOptions) *testAppleCertChain {
 	t.Helper()
 
 	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -42,7 +59,7 @@ func generateTestAppleCertChain(t *testing.T, now time.Time) *testAppleCertChain
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "Test Apple Root CA - G3"},
 		NotBefore:             now.Add(-24 * time.Hour),
-		NotAfter:              now.Add(365 * 24 * time.Hour),
+		NotAfter:              now.Add(3650 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -60,14 +77,22 @@ func generateTestAppleCertChain(t *testing.T, now time.Time) *testAppleCertChain
 	if err != nil {
 		t.Fatalf("generate intermediate key: %v", err)
 	}
+	var interExts []pkix.Extension
+	if opts.includeIntermediateOID {
+		interExts = append(interExts, pkix.Extension{
+			Id:    asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 2, 1},
+			Value: []byte{0x05, 0x00},
+		})
+	}
 	interTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(2),
 		Subject:               pkix.Name{CommonName: "Test Apple Worldwide Developer Relations CA"},
 		NotBefore:             now.Add(-24 * time.Hour),
-		NotAfter:              now.Add(365 * 24 * time.Hour),
+		NotAfter:              opts.interNotAfter,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
+		ExtraExtensions:       interExts,
 	}
 	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
 	if err != nil {
@@ -82,13 +107,20 @@ func generateTestAppleCertChain(t *testing.T, now time.Time) *testAppleCertChain
 	if err != nil {
 		t.Fatalf("generate leaf key: %v", err)
 	}
+	var leafExts []pkix.Extension
+	if opts.includeLeafOID {
+		leafExts = append(leafExts, pkix.Extension{
+			Id:    asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 11, 1},
+			Value: []byte{0x05, 0x00},
+		})
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(3),
 		Subject:               pkix.Name{CommonName: "Test StoreKit Leaf"},
 		NotBefore:             now.Add(-24 * time.Hour),
-		NotAfter:              now.Add(30 * 24 * time.Hour),
+		NotAfter:              opts.leafNotAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
-		UnknownExtKeyUsage:    []asn1.ObjectIdentifier{{1, 2, 840, 113635, 100, 6, 11, 1}},
+		ExtraExtensions:       leafExts,
 		BasicConstraintsValid: true,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, interCert, &leafKey.PublicKey, interKey)
@@ -110,6 +142,19 @@ func generateTestAppleCertChain(t *testing.T, now time.Time) *testAppleCertChain
 		leafCert:         leafCert,
 		leafKey:          leafKey,
 	}
+}
+
+func (c *testAppleCertChain) signJWSWithX5C(t *testing.T, payload any, x5c []string) string {
+	t.Helper()
+	header := map[string]any{
+		"alg": "ES256",
+		"x5c": x5c,
+	}
+	jws, err := signES256JWT(c.leafKey, header, payload)
+	if err != nil {
+		t.Fatalf("sign apple JWS: %v", err)
+	}
+	return jws
 }
 
 func (c *testAppleCertChain) signJWS(t *testing.T, payload any) string {
@@ -168,6 +213,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	signedAt := clk.Now().Truncate(time.Millisecond)
 	exp := clk.Now().Add(30 * 24 * time.Hour).Truncate(time.Millisecond)
 	grace := clk.Now().Add(40 * 24 * time.Hour).Truncate(time.Millisecond)
 
@@ -179,6 +225,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"bundleId":              "dev.agent-access.AgentAccess",
 		"productId":             "dev.agentaccess.pro.yearly",
 		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
 	})
 	tx, err := verifier.VerifySignedTransaction(ctx, prodJWS)
@@ -189,6 +236,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		tx.AppAccountToken != "acct-uuid-1" ||
 		tx.ProductID != "dev.agentaccess.pro.yearly" ||
 		!tx.EntitledUntil.Equal(exp) ||
+		!tx.SignedDate.Equal(signedAt) ||
 		tx.Revoked ||
 		tx.Environment != "Production" {
 		t.Fatalf("unexpected verified production tx: %+v", tx)
@@ -202,6 +250,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"bundleId":               "dev.agent-access.AgentAccess",
 		"productId":              "dev.agentaccess.pro.yearly",
 		"environment":            "Sandbox",
+		"signedDate":             signedAt.UnixMilli(),
 		"expiresDate":            exp.UnixMilli(),
 		"gracePeriodExpiresDate": grace.UnixMilli(),
 		"revocationDate":         clk.Now().UnixMilli(),
@@ -220,6 +269,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"bundleId":              "dev.agent-access.AgentAccess",
 		"productId":             "dev.agentaccess.pro.yearly",
 		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
 	})
 	if _, err := verifier.VerifySignedTransaction(ctx, untrustedJWS); err == nil {
@@ -232,17 +282,126 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"bundleId":              "com.evil.OtherApp",
 		"productId":             "dev.agentaccess.pro.yearly",
 		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
 	})
 	if _, err := verifier.VerifySignedTransaction(ctx, wrongBundleJWS); err == nil {
 		t.Fatal("expected error for wrong bundleId")
 	}
 
-	// 5. Tampered signature rejected.
+	// 5. Missing signedDate rejected.
+	noSignedDateJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-tx-no-signed-date",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"expiresDate":           exp.UnixMilli(),
+	})
+	if _, err := verifier.VerifySignedTransaction(ctx, noSignedDateJWS); err == nil {
+		t.Fatal("expected error for missing signedDate")
+	}
+
+	// 6. Tampered signature rejected.
 	parts := strings.Split(prodJWS, ".")
-	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"originalTransactionId":"hack","bundleId":"dev.agent-access.AgentAccess","productId":"p","environment":"Production"}`)) + "." + parts[2]
+	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"originalTransactionId":"hack","bundleId":"dev.agent-access.AgentAccess","productId":"p","environment":"Production","signedDate":1700000000000}`)) + "." + parts[2]
 	if _, err := verifier.VerifySignedTransaction(ctx, tampered); err == nil {
 		t.Fatal("expected error for tampered JWS")
+	}
+
+	// 7. x5c length != 3 rejected (2 certs and 4 certs).
+	validPayload := map[string]any{
+		"originalTransactionId": "orig-tx-x5c",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
+		"expiresDate":           exp.UnixMilli(),
+	}
+	twoCertsJWS := chain.signJWSWithX5C(t, validPayload, []string{
+		base64.StdEncoding.EncodeToString(chain.leafCert.Raw),
+		base64.StdEncoding.EncodeToString(chain.intermediateCert.Raw),
+	})
+	if _, err := verifier.VerifySignedTransaction(ctx, twoCertsJWS); err == nil {
+		t.Fatal("expected error when len(x5c) == 2")
+	}
+	fourCertsJWS := chain.signJWSWithX5C(t, validPayload, []string{
+		base64.StdEncoding.EncodeToString(chain.leafCert.Raw),
+		base64.StdEncoding.EncodeToString(chain.intermediateCert.Raw),
+		base64.StdEncoding.EncodeToString(chain.rootCert.Raw),
+		base64.StdEncoding.EncodeToString(chain.rootCert.Raw),
+	})
+	if _, err := verifier.VerifySignedTransaction(ctx, fourCertsJWS); err == nil {
+		t.Fatal("expected error when len(x5c) == 4")
+	}
+
+	// 8. Missing leaf OID (1.2.840.113635.100.6.11.1) rejected.
+	noLeafOIDChain := generateTestAppleCertChainWithOpts(t, clk.Now(), testAppleChainOptions{
+		includeLeafOID:         false,
+		includeIntermediateOID: true,
+		leafNotAfter:           clk.Now().Add(30 * 24 * time.Hour),
+		interNotAfter:          clk.Now().Add(365 * 24 * time.Hour),
+	})
+	noLeafOIDVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID: "dev.agent-access.AgentAccess",
+		RootCAs:  noLeafOIDChain.rootPool,
+		Clock:    clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier: %v", err)
+	}
+	if _, err := noLeafOIDVerifier.VerifySignedTransaction(ctx, noLeafOIDChain.signJWS(t, validPayload)); err == nil {
+		t.Fatal("expected error when leaf cert lacks App Store signing OID")
+	}
+
+	// 9. Missing intermediate OID (1.2.840.113635.100.6.2.1) rejected.
+	noInterOIDChain := generateTestAppleCertChainWithOpts(t, clk.Now(), testAppleChainOptions{
+		includeLeafOID:         true,
+		includeIntermediateOID: false,
+		leafNotAfter:           clk.Now().Add(30 * 24 * time.Hour),
+		interNotAfter:          clk.Now().Add(365 * 24 * time.Hour),
+	})
+	noInterOIDVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID: "dev.agent-access.AgentAccess",
+		RootCAs:  noInterOIDChain.rootPool,
+		Clock:    clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier: %v", err)
+	}
+	if _, err := noInterOIDVerifier.VerifySignedTransaction(ctx, noInterOIDChain.signJWS(t, validPayload)); err == nil {
+		t.Fatal("expected error when intermediate cert lacks Apple WWDR OID")
+	}
+
+	// 10. Historical signedDate verifies against certificate chain valid at signedDate even after cert expiry.
+	histTime := clk.Now().Add(-60 * 24 * time.Hour).Truncate(time.Millisecond)
+	histChain := generateTestAppleCertChainWithOpts(t, histTime, testAppleChainOptions{
+		includeLeafOID:         true,
+		includeIntermediateOID: true,
+		leafNotAfter:           histTime.Add(30 * 24 * time.Hour), // Expired 30 days before clk.Now()
+		interNotAfter:          histTime.Add(365 * 24 * time.Hour),
+	})
+	histVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID: "dev.agent-access.AgentAccess",
+		RootCAs:  histChain.rootPool,
+		Clock:    clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier: %v", err)
+	}
+	histJWS := histChain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-tx-hist",
+		"bundleId":              "dev.agent-access.AgentAccess",
+		"productId":             "dev.agentaccess.pro.yearly",
+		"environment":           "Production",
+		"signedDate":            histTime.UnixMilli(),
+		"expiresDate":           exp.UnixMilli(),
+	})
+	histTx, err := histVerifier.VerifySignedTransaction(ctx, histJWS)
+	if err != nil {
+		t.Fatalf("expected historical signedDate transaction to verify despite rotated/expired cert: %v", err)
+	}
+	if !histTx.SignedDate.Equal(histTime) {
+		t.Fatalf("expected SignedDate=%v, got %v", histTime, histTx.SignedDate)
 	}
 }
 
@@ -251,6 +410,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 	chain := generateTestAppleCertChain(t, clk.Now())
 	apiKey, apiPEM := generateTestES256PEM(t)
 
+	signedAt := clk.Now().Truncate(time.Millisecond)
+	pastExp := clk.Now().Add(-24 * time.Hour).Truncate(time.Millisecond)
 	exp := clk.Now().Add(10 * 24 * time.Hour).Truncate(time.Millisecond)
 	grace := clk.Now().Add(26 * 24 * time.Hour).Truncate(time.Millisecond)
 
@@ -267,14 +428,17 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			t.Fatalf("unexpected App Store API JWT claims: %+v", claims)
 		}
 
-		if r.URL.Path == "/inApps/v1/subscriptions/orig-prod-1" {
+		switch r.URL.Path {
+		case "/inApps/v1/subscriptions/orig-prod-1":
 			txJWS := chain.signJWS(t, map[string]any{
-				"originalTransactionId": "orig-prod-1",
-				"appAccountToken":       "acct-prod-1",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
-				"environment":           "Production",
-				"expiresDate":           exp.UnixMilli(),
+				"originalTransactionId":  "orig-prod-1",
+				"appAccountToken":        "acct-prod-1",
+				"bundleId":               "dev.agent-access.AgentAccess",
+				"productId":              "dev.agentaccess.pro.yearly",
+				"environment":            "Production",
+				"signedDate":             signedAt.UnixMilli(),
+				"expiresDate":            exp.UnixMilli(),
+				"gracePeriodExpiresDate": grace.UnixMilli(),
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
@@ -286,6 +450,148 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 								"originalTransactionId": "orig-prod-1",
 								"status":                1,
 								"signedTransactionInfo": txJWS,
+							},
+						},
+					},
+				},
+			})
+			return
+		case "/inApps/v1/subscriptions/orig-expired":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-expired",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           pastExp.UnixMilli(),
+			})
+			renewalJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId":  "orig-expired",
+				"environment":            "Production",
+				"gracePeriodExpiresDate": grace.UnixMilli(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Production",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-expired",
+								"status":                2,
+								"signedTransactionInfo": txJWS,
+								"signedRenewalInfo":     renewalJWS,
+							},
+						},
+					},
+				},
+			})
+			return
+		case "/inApps/v1/subscriptions/orig-retry":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-retry",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           pastExp.UnixMilli(),
+			})
+			renewalJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId":  "orig-retry",
+				"environment":            "Production",
+				"gracePeriodExpiresDate": grace.UnixMilli(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Production",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-retry",
+								"status":                3,
+								"signedTransactionInfo": txJWS,
+								"signedRenewalInfo":     renewalJWS,
+							},
+						},
+					},
+				},
+			})
+			return
+		case "/inApps/v1/subscriptions/orig-revoked":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-revoked",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           exp.UnixMilli(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Production",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-revoked",
+								"status":                5,
+								"signedTransactionInfo": txJWS,
+							},
+						},
+					},
+				},
+			})
+			return
+		case "/inApps/v1/subscriptions/orig-env-mismatch":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-env-mismatch",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           exp.UnixMilli(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Sandbox",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-env-mismatch",
+								"status":                1,
+								"signedTransactionInfo": txJWS,
+							},
+						},
+					},
+				},
+			})
+			return
+		case "/inApps/v1/subscriptions/orig-renewal-env-mismatch":
+			txJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-renewal-env-mismatch",
+				"bundleId":              "dev.agent-access.AgentAccess",
+				"productId":             "dev.agentaccess.pro.yearly",
+				"environment":           "Production",
+				"signedDate":            signedAt.UnixMilli(),
+				"expiresDate":           exp.UnixMilli(),
+			})
+			renewalJWS := chain.signJWS(t, map[string]any{
+				"originalTransactionId": "orig-renewal-env-mismatch",
+				"environment":           "Sandbox",
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"environment": "Production",
+				"bundleId":    "dev.agent-access.AgentAccess",
+				"data": []map[string]any{
+					{
+						"lastTransactions": []map[string]any{
+							{
+								"originalTransactionId": "orig-renewal-env-mismatch",
+								"status":                1,
+								"signedTransactionInfo": txJWS,
+								"signedRenewalInfo":     renewalJWS,
 							},
 						},
 					},
@@ -315,7 +621,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			"bundleId":              "dev.agent-access.AgentAccess",
 			"productId":             "dev.agentaccess.pro.yearly",
 			"environment":           "Sandbox",
-			"expiresDate":           exp.UnixMilli(),
+			"signedDate":            signedAt.UnixMilli(),
+			"expiresDate":           pastExp.UnixMilli(),
 		})
 		renewalJWS := chain.signJWS(t, map[string]any{
 			"originalTransactionId":  "orig-sbx-1",
@@ -330,7 +637,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 					"lastTransactions": []map[string]any{
 						{
 							"originalTransactionId": "orig-sbx-1",
-							"status":                3,
+							"status":                4,
 							"signedTransactionInfo": txJWS,
 							"signedRenewalInfo":     renewalJWS,
 						},
@@ -358,31 +665,64 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 
 	ctx := context.Background()
 
-	// 1. Production hit does not touch Sandbox.
+	// 1. Production status=1 (Active) does not touch Sandbox and ignores gracePeriodExpiresDate.
 	txProd, err := verifier.QueryLatestTransaction(ctx, "orig-prod-1")
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(prod): %v", err)
 	}
-	if txProd.Environment != "Production" || !txProd.EntitledUntil.Equal(exp) {
+	if txProd.Environment != "Production" || !txProd.EntitledUntil.Equal(exp) || txProd.Revoked {
 		t.Fatalf("unexpected prod tx: %+v", txProd)
 	}
 	if sbxCalls.Load() != 0 {
 		t.Fatalf("expected 0 sandbox calls when prod succeeds, got %d", sbxCalls.Load())
 	}
 
-	// 2. Production 404 falls back to Sandbox and merges gracePeriodExpiresDate from signedRenewalInfo.
+	// 2. Production 404 falls back to Sandbox; status=4 (Billing Grace Period) applies future gracePeriodExpiresDate.
 	txSbx, err := verifier.QueryLatestTransaction(ctx, "orig-sbx-1")
 	if err != nil {
 		t.Fatalf("QueryLatestTransaction(sbx fallback): %v", err)
 	}
-	if txSbx.Environment != "Sandbox" || !txSbx.EntitledUntil.Equal(grace) {
+	if txSbx.Environment != "Sandbox" || !txSbx.EntitledUntil.Equal(grace) || txSbx.Revoked {
 		t.Fatalf("unexpected sbx fallback tx: %+v", txSbx)
 	}
 	if sbxCalls.Load() != 1 {
 		t.Fatalf("expected 1 sandbox fallback call, got %d", sbxCalls.Load())
 	}
 
-	// 3. Unknown in both Production and Sandbox returns ErrNotFound.
+	// 3. status=2 (Expired) and status=3 (Billing Retry) do NOT grant future grace expiry and keep Revoked=false.
+	txExpired, err := verifier.QueryLatestTransaction(ctx, "orig-expired")
+	if err != nil {
+		t.Fatalf("QueryLatestTransaction(expired): %v", err)
+	}
+	if !txExpired.EntitledUntil.Equal(pastExp) || txExpired.Revoked {
+		t.Fatalf("expected status=2 EntitledUntil=%v Revoked=false, got %+v", pastExp, txExpired)
+	}
+	txRetry, err := verifier.QueryLatestTransaction(ctx, "orig-retry")
+	if err != nil {
+		t.Fatalf("QueryLatestTransaction(retry): %v", err)
+	}
+	if !txRetry.EntitledUntil.Equal(pastExp) || txRetry.Revoked {
+		t.Fatalf("expected status=3 EntitledUntil=%v Revoked=false, got %+v", pastExp, txRetry)
+	}
+
+	// 4. status=5 (Revoked) sets Revoked=true and zero EntitledUntil.
+	txRevoked, err := verifier.QueryLatestTransaction(ctx, "orig-revoked")
+	if err != nil {
+		t.Fatalf("QueryLatestTransaction(revoked): %v", err)
+	}
+	if !txRevoked.Revoked || !txRevoked.EntitledUntil.IsZero() {
+		t.Fatalf("expected status=5 Revoked=true and zero EntitledUntil, got %+v", txRevoked)
+	}
+
+	// 5. Mismatched environment between queried endpoint, response, and renewal info is rejected.
+	if _, err := verifier.QueryLatestTransaction(ctx, "orig-env-mismatch"); err == nil {
+		t.Fatal("expected error for mismatched response environment")
+	}
+	if _, err := verifier.QueryLatestTransaction(ctx, "orig-renewal-env-mismatch"); err == nil {
+		t.Fatal("expected error for mismatched renewal environment")
+	}
+
+	// 6. Unknown in both Production and Sandbox returns ErrNotFound.
 	if _, err := verifier.QueryLatestTransaction(ctx, "orig-missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing tx, got %v", err)
 	}
@@ -402,6 +742,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	signedAt := clk.Now().Truncate(time.Millisecond)
 	pastExp := clk.Now().Add(-1 * time.Hour).Truncate(time.Millisecond)
 	futureGrace := clk.Now().Add(7 * 24 * time.Hour).Truncate(time.Millisecond)
 	pastGrace := clk.Now().Add(-10 * time.Minute).Truncate(time.Millisecond)
@@ -413,6 +754,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"bundleId":              "dev.agent-access.AgentAccess",
 		"productId":             "dev.agentaccess.pro.yearly",
 		"environment":           "Sandbox",
+		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           pastExp.UnixMilli(),
 	})
 	renewalGraceJWS := chain.signJWS(t, map[string]any{
@@ -424,6 +766,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationType": "DID_FAIL_TO_RENEW",
 		"subtype":          "GRACE_PERIOD",
 		"notificationUUID": "uuid-grace-1",
+		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
 			"bundleId":              "dev.agent-access.AgentAccess",
 			"environment":           "Sandbox",
@@ -435,25 +778,47 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(grace): %v", err)
 	}
-	if notif.NotificationType != "DID_FAIL_TO_RENEW" || notif.Subtype != "GRACE_PERIOD" || notif.Environment != "Sandbox" {
+	if notif.NotificationType != "DID_FAIL_TO_RENEW" || notif.Subtype != "GRACE_PERIOD" || notif.Environment != "Sandbox" || !notif.SignedDate.Equal(signedAt) || notif.Ignored {
 		t.Fatalf("unexpected notification metadata: %+v", notif)
 	}
 	if notif.Transaction == nil || !notif.Transaction.EntitledUntil.Equal(futureGrace) || notif.Transaction.Revoked {
 		t.Fatalf("expected active grace period tx, got %+v", notif.Transaction)
 	}
 
-	// 2. REFUND marks Revoked = true even if expiresDate is in the future.
+	// 2. DID_FAIL_TO_RENEW without GRACE_PERIOD subtype does NOT grant gracePeriodExpiresDate.
+	retryNotifJWS := chain.signJWS(t, map[string]any{
+		"notificationType": "DID_FAIL_TO_RENEW",
+		"notificationUUID": "uuid-retry-1",
+		"signedDate":       signedAt.UnixMilli(),
+		"data": map[string]any{
+			"bundleId":              "dev.agent-access.AgentAccess",
+			"environment":           "Sandbox",
+			"signedTransactionInfo": txGraceJWS,
+			"signedRenewalInfo":     renewalGraceJWS,
+		},
+	})
+	retryNotif, err := verifier.VerifyNotificationV2(ctx, retryNotifJWS)
+	if err != nil {
+		t.Fatalf("VerifyNotificationV2(retry): %v", err)
+	}
+	if !retryNotif.Transaction.EntitledUntil.Equal(pastExp) || retryNotif.Transaction.Revoked {
+		t.Fatalf("expected pastExp and Revoked=false for DID_FAIL_TO_RENEW without GRACE_PERIOD, got %+v", retryNotif.Transaction)
+	}
+
+	// 3. REFUND marks Revoked = true and clears EntitledUntil even if expiresDate is in the future.
 	futureExp := clk.Now().Add(30 * 24 * time.Hour).Truncate(time.Millisecond)
 	txRefundJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-notif-2",
 		"bundleId":              "dev.agent-access.AgentAccess",
 		"productId":             "dev.agentaccess.pro.yearly",
 		"environment":           "Production",
+		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           futureExp.UnixMilli(),
 	})
 	refundNotifJWS := chain.signJWS(t, map[string]any{
 		"notificationType": "REFUND",
 		"notificationUUID": "uuid-refund-1",
+		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
 			"bundleId":              "dev.agent-access.AgentAccess",
 			"environment":           "Production",
@@ -464,11 +829,11 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(REFUND): %v", err)
 	}
-	if !refundNotif.Transaction.Revoked {
-		t.Fatal("expected Revoked=true for REFUND notification")
+	if !refundNotif.Transaction.Revoked || !refundNotif.Transaction.EntitledUntil.IsZero() {
+		t.Fatalf("expected Revoked=true and zero EntitledUntil for REFUND, got %+v", refundNotif.Transaction)
 	}
 
-	// 3. GRACE_PERIOD_EXPIRED marks Revoked = true when expired.
+	// 4. EXPIRED and GRACE_PERIOD_EXPIRED keep Revoked=false and set EntitledUntil to past expiry timestamp.
 	renewalExpiredGraceJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId":  "orig-notif-1",
 		"environment":            "Sandbox",
@@ -478,6 +843,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationType": "EXPIRED",
 		"subtype":          "GRACE_PERIOD",
 		"notificationUUID": "uuid-expired-1",
+		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
 			"bundleId":              "dev.agent-access.AgentAccess",
 			"environment":           "Sandbox",
@@ -489,14 +855,18 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(EXPIRED): %v", err)
 	}
-	if !expiredNotif.Transaction.Revoked {
-		t.Fatal("expected Revoked=true when EXPIRED and past gracePeriodExpiresDate")
+	if expiredNotif.Transaction.Revoked {
+		t.Fatal("expected Revoked=false for EXPIRED so one-time re-query remains possible")
+	}
+	if !expiredNotif.Transaction.EntitledUntil.Equal(pastGrace) {
+		t.Fatalf("expected EntitledUntil=%v for EXPIRED, got %v", pastGrace, expiredNotif.Transaction.EntitledUntil)
 	}
 
-	// 4. REVOKE marks Revoked = true.
+	// 5. REVOKE marks Revoked = true.
 	revokeNotifJWS := chain.signJWS(t, map[string]any{
 		"notificationType": "REVOKE",
 		"notificationUUID": "uuid-revoke-1",
+		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
 			"bundleId":              "dev.agent-access.AgentAccess",
 			"environment":           "Production",
@@ -507,7 +877,38 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyNotificationV2(REVOKE): %v", err)
 	}
-	if !revokeNotif.Transaction.Revoked {
-		t.Fatal("expected Revoked=true for REVOKE notification")
+	if !revokeNotif.Transaction.Revoked || !revokeNotif.Transaction.EntitledUntil.IsZero() {
+		t.Fatalf("expected Revoked=true and zero EntitledUntil for REVOKE, got %+v", revokeNotif.Transaction)
+	}
+
+	// 6. Informational notification (TEST) returns Ignored=true without requiring signedTransactionInfo.
+	testNotifJWS := chain.signJWS(t, map[string]any{
+		"notificationType": "TEST",
+		"notificationUUID": "uuid-test-1",
+		"signedDate":       signedAt.UnixMilli(),
+		"data": map[string]any{
+			"bundleId":    "dev.agent-access.AgentAccess",
+			"environment": "Sandbox",
+		},
+	})
+	testNotif, err := verifier.VerifyNotificationV2(ctx, testNotifJWS)
+	if err != nil {
+		t.Fatalf("VerifyNotificationV2(TEST): %v", err)
+	}
+	if !testNotif.Ignored || testNotif.NotificationType != "TEST" || testNotif.Transaction != nil || !testNotif.SignedDate.Equal(signedAt) {
+		t.Fatalf("unexpected TEST notification result: %+v", testNotif)
+	}
+
+	// 7. Missing outer signedDate rejected.
+	missingSignedDateNotifJWS := chain.signJWS(t, map[string]any{
+		"notificationType": "TEST",
+		"notificationUUID": "uuid-test-2",
+		"data": map[string]any{
+			"bundleId":    "dev.agent-access.AgentAccess",
+			"environment": "Sandbox",
+		},
+	})
+	if _, err := verifier.VerifyNotificationV2(ctx, missingSignedDateNotifJWS); err == nil {
+		t.Fatal("expected error for notification missing outer signedDate")
 	}
 }

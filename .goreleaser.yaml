@@ -31,6 +31,25 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# Sign and notarize macOS CLI binaries when release credentials are present so
+# Gatekeeper never blocks released Darwin binaries.
+# Required release secrets:
+#   APPLE_DEVELOPER_ID_CERT, APPLE_DEVELOPER_ID_PASSWORD,
+#   APPLE_NOTARY_ISSUER_ID, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_KEY
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "APPLE_DEVELOPER_ID_CERT" }}'
+      ids:
+        - agent-access
+      sign:
+        certificate: "{{ .Env.APPLE_DEVELOPER_ID_CERT }}"
+        password: "{{ .Env.APPLE_DEVELOPER_ID_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.APPLE_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.APPLE_NOTARY_KEY_ID }}"
+        key: "{{ .Env.APPLE_NOTARY_KEY }}"
+        wait: true
+
 homebrew_casks:
   - name: agent-access
     repository:

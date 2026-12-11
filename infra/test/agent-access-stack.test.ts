@@ -54,6 +54,8 @@ test('ECS task definition uses ARM64, production env, SSM SecureString secrets, 
 
   const serialized = JSON.stringify(template.toJSON());
   assert.equal(serialized.includes('--dev-auth'), false, 'template must never contain --dev-auth');
+  assert.equal(serialized.includes('scratch:latest'), false, 'template must never fall back to scratch:latest');
+  assert.equal(serialized.includes('RelayImageUri'), false, 'template must not define speculative RelayImageUri parameter');
 
   // Verify all 8 SSM parameter paths are referenced in parameters or IAM policy.
   const expectedSsmPaths = [
@@ -75,8 +77,14 @@ test('ECS task definition uses ARM64, production env, SSM SecureString secrets, 
   }
 });
 
-test('ECS service deploys single task with 0%/100% healthy percent so WebSockets never split', () => {
+test('ECS cluster enables enhanced Container Insights and service deploys single task with 0%/100% healthy percent', () => {
   const template = synthStack();
+
+  template.hasResourceProperties('AWS::ECS::Cluster', {
+    ClusterSettings: Match.arrayWith([
+      { Name: 'containerInsights', Value: 'enhanced' },
+    ]),
+  });
 
   template.hasResourceProperties('AWS::ECS::Service', {
     DesiredCount: 1,
@@ -170,7 +178,7 @@ test('ALB exposes HTTPS :443, HTTP :80 redirect, 300s idle timeout, and /healthz
   });
 });
 
-test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
+test('CloudWatch LogGroup, MetricFilters, SNS AlertTopic, and Alarms are configured', () => {
   const template = synthStack();
 
   template.hasResourceProperties('AWS::Logs::LogGroup', {
@@ -178,14 +186,25 @@ test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
     RetentionInDays: 30,
   });
 
+  template.hasResourceProperties('AWS::SNS::Topic', {
+    DisplayName: 'Agent Access Relay Alerts',
+  });
+
+  const alertTopicAction = [
+    {
+      Ref: Match.stringLikeRegexp('^AlertTopic'),
+    },
+  ];
+
   // ECS running task count < 1 (missing data breaching)
   template.hasResourceProperties('AWS::CloudWatch::Alarm', {
     Namespace: 'AWS/ECS',
-    MetricName: 'CPUUtilization',
-    Statistic: 'SampleCount',
+    MetricName: 'RunningTaskCount',
+    Statistic: 'Minimum',
     Threshold: 1,
     ComparisonOperator: 'LessThanThreshold',
     TreatMissingData: 'breaching',
+    AlarmActions: alertTopicAction,
   });
 
   // ALB 5xx >= 5
@@ -194,12 +213,14 @@ test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
     MetricName: 'HTTPCode_ELB_5XX_Count',
     Threshold: 5,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
   template.hasResourceProperties('AWS::CloudWatch::Alarm', {
     Namespace: 'AWS/ApplicationELB',
     MetricName: 'HTTPCode_Target_5XX_Count',
     Threshold: 5,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
 
   // DynamoDB read/write throttling >= 1
@@ -208,17 +229,19 @@ test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
     MetricName: 'ReadThrottleEvents',
     Threshold: 1,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
   template.hasResourceProperties('AWS::CloudWatch::Alarm', {
     Namespace: 'AWS/DynamoDB',
     MetricName: 'WriteThrottleEvents',
     Threshold: 1,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
 
   // MetricFilters + Alarms for apns_error and apple_verify_error (>= 3 in 5m)
   template.hasResourceProperties('AWS::Logs::MetricFilter', {
-    FilterPattern: '"apns_error"',
+    FilterPattern: '{ $.event = "apns_error" }',
     MetricTransformations: [
       Match.objectLike({
         MetricNamespace: 'AgentAccess/Relay',
@@ -233,10 +256,11 @@ test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
     Period: 300,
     Threshold: 3,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
 
   template.hasResourceProperties('AWS::Logs::MetricFilter', {
-    FilterPattern: '"apple_verify_error"',
+    FilterPattern: '{ $.event = "apple_verify_error" }',
     MetricTransformations: [
       Match.objectLike({
         MetricNamespace: 'AgentAccess/Relay',
@@ -251,5 +275,8 @@ test('CloudWatch LogGroup, MetricFilters, and Alarms are configured', () => {
     Period: 300,
     Threshold: 3,
     ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: alertTopicAction,
   });
+
+  template.resourceCountIs('AWS::CloudWatch::Alarm', 7);
 });

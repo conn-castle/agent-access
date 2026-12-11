@@ -2998,7 +2998,7 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 			t.Fatalf("apple sign-in status %d", code)
 		}
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
-			SignedTransactionJws: "dev-jws:tx-del",
+			SignedTransactionJws: "dev-jws:tx-del:" + authResp.UserId,
 		}, nil); code != http.StatusOK {
 			t.Fatalf("verify billing status %d", code)
 		}
@@ -3494,7 +3494,8 @@ func TestAppleNotificationWebhookV2(t *testing.T) {
 			t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE after REFUND, got code=%d err=%+v", code, &errResp)
 		}
 
-		// Re-activate via DID_RENEW, then verify REVOKE also immediately deactivates.
+		// Re-activate via DID_RENEW (with strictly newer signedDate), then verify REVOKE also immediately deactivates.
+		clk.Advance(time.Second)
 		reRenewExpiry := clk.Now().Add(90 * 24 * time.Hour)
 		reRenewJWS := makeDevJWS(t, map[string]any{
 			"notificationType": "DID_RENEW",
@@ -3613,11 +3614,30 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 
 	// Verify initial subscription expiring at T1 (+1h).
 	t1 := clk.Now().Add(time.Hour)
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-requery-1",
+		AppAccountToken:       authResp.UserId,
+		EntitledUntil:         t1,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
 		SignedTransactionJws: "dev-jws:tx-requery-1:" + authResp.UserId + ":" + formatInt64(t1.Unix()),
 	}, nil); code != http.StatusOK {
 		t.Fatalf("verify tx status %d", code)
 	}
+
+	// Reset call counter after verify's reconciliation call so expiry re-query counts are clear.
+	verifier.mu.Lock()
+	if verifier.queryCalls != 1 {
+		verifier.mu.Unlock()
+		t.Fatalf("expected 1 reconciliation query on /verify, got %d", verifier.queryCalls)
+	}
+	verifier.queryCalls = 0
+	verifier.mu.Unlock()
 
 	// While active, neither billing status nor create request triggers Apple re-query.
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, nil); code != http.StatusOK {
@@ -3642,6 +3662,7 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		EntitledUntil:         t2,
 		ProductID:             cfg.ExpectedProductID,
 		Environment:           "Production",
+		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
 
@@ -3700,6 +3721,16 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 
 	// 4. Verify GET /v1/billing/status also triggers the one-time re-query on expiry.
 	t3 := clk.Now().Add(time.Hour)
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-requery-1",
+		AppAccountToken:       authResp.UserId,
+		EntitledUntil:         t3,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
 		SignedTransactionJws: "dev-jws:tx-requery-1:" + authResp.UserId + ":" + formatInt64(t3.Unix()),
 	}, nil); code != http.StatusOK {
@@ -3713,6 +3744,7 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		EntitledUntil:         t4,
 		ProductID:             cfg.ExpectedProductID,
 		Environment:           "Production",
+		SignedDate:            clk.Now(),
 	}
 	verifier.mu.Unlock()
 
@@ -3723,8 +3755,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 	if !renewedViaStatus.Active || renewedViaStatus.EntitledUntil != t4.Unix() {
 		t.Fatalf("expected billing status to refresh to T4 (%d), got %+v", t4.Unix(), &renewedViaStatus)
 	}
-	if verifier.calls() != 3 {
-		t.Fatalf("expected 1 re-query via GET /v1/billing/status (total 3), got %d", verifier.calls())
+	if verifier.calls() != 4 {
+		t.Fatalf("expected 1 verify reconcile + 1 re-query via GET /v1/billing/status (total 4), got %d", verifier.calls())
 	}
 }
 
@@ -3750,8 +3782,19 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 		t.Fatalf("missing ios device %s", iosID)
 	}
 
+	// Mismatched expected token does NOT clear current token.
+	if err := store.ClearDeviceAPNsToken(ctx, iosID, "stale-other-token"); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken mismatch: %v", err)
+	}
+	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-1")
+	for _, d := range devs {
+		if d.ID == iosID && d.APNSToken != "apns-token-iphone" {
+			t.Fatalf("expected APNSToken preserved on mismatch, got %q", d.APNSToken)
+		}
+	}
+
 	// ClearDeviceAPNsToken removes stale token on 410 Unregistered while keeping device active.
-	if err := store.ClearDeviceAPNsToken(ctx, iosID); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, iosID, "apns-token-iphone"); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken: %v", err)
 	}
 	devs, _, err = store.ListDevicesAndHosts(ctx, "user-1")
@@ -3768,10 +3811,513 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("revoke device status %d", code)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, iosID); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, iosID, "apns-token-iphone"); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on deleted device failed: %v", err)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, "dev_does_not_exist"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "dev_does_not_exist", "apns-token-iphone"); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on unknown device failed: %v", err)
+	}
+}
+
+func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	verifier := &recordingAppStoreVerifier{clock: clk}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = devAppleAuthVerifier{}
+	cfg.AppStoreVerifier = verifier
+	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+	var authA, authB pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-v-a",
+		DeviceName:    "iPhone-A",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authA); code != http.StatusOK {
+		t.Fatalf("authA status %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-v-b",
+		DeviceName:    "iPhone-B",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authB); code != http.StatusOK {
+		t.Fatalf("authB status %d", code)
+	}
+
+	future := clk.Now().Add(30 * 24 * time.Hour)
+
+	// 1. POST /v1/billing/appstore/verify rejects empty appAccountToken on unbound tx.
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-empty-acct::" + formatInt64(future.Unix()),
+	}, &errResp); code != http.StatusBadRequest || errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+		t.Fatalf("expected 400 for empty appAccountToken on verify, got code=%d err=%+v", code, &errResp)
+	}
+	if verifier.calls() != 0 {
+		t.Fatalf("expected QueryLatestTransaction not called when appAccountToken empty, got %d", verifier.calls())
+	}
+
+	// 2. Verify reconciles with Apple QueryLatestTransaction: if Apple says revoked, entitlement is NOT granted!
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-reconcile-revoked",
+		AppAccountToken:       authA.UserId,
+		EntitledUntil:         time.Time{},
+		ProductID:             cfg.ExpectedProductID,
+		Revoked:               true,
+		Environment:           "Production",
+		SignedDate:            clk.Now().Add(time.Second),
+	}
+	verifier.mu.Unlock()
+
+	var entRevoked pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-reconcile-revoked:" + authA.UserId + ":" + formatInt64(future.Unix()),
+	}, &entRevoked); code != http.StatusOK {
+		t.Fatalf("verify revoked reconcile status %d", code)
+	}
+	if entRevoked.Active || entRevoked.EntitledUntil != 0 {
+		t.Fatalf("expected inactive status when QueryLatestTransaction reports revoked, got %+v", &entRevoked)
+	}
+	chain, err := store.GetEntitlementChain(context.Background(), "tx-reconcile-revoked")
+	if err != nil || !chain.Revoked {
+		t.Fatalf("expected chain marked revoked, got %+v err=%v", chain, err)
+	}
+
+	// 3. Grant active tx-live to User A, then User B attempts restore with expired/revoked Apple status -> MUST reject 402 WITHOUT stealing ownership!
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-live",
+		AppAccountToken:       authA.UserId,
+		EntitledUntil:         future,
+		ProductID:             cfg.ExpectedProductID,
+		Revoked:               false,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-live:" + authA.UserId + ":" + formatInt64(future.Unix()),
+	}, nil); code != http.StatusOK {
+		t.Fatalf("verify tx-live status %d", code)
+	}
+
+	// Now Apple reports tx-live is revoked/expired when User B calls /restore.
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-live",
+		AppAccountToken:       authA.UserId,
+		EntitledUntil:         clk.Now().Add(-time.Minute),
+		ProductID:             cfg.ExpectedProductID,
+		Revoked:               false,
+		Environment:           "Production",
+		SignedDate:            clk.Now().Add(time.Second),
+	}
+	verifier.mu.Unlock()
+	errResp.Reset()
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/restore", authB.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-live:" + authA.UserId + ":" + formatInt64(future.Unix()),
+	}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
+		t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE on inactive restore, got code=%d err=%+v", code, &errResp)
+	}
+	// Ownership must remain with User A!
+	ownerChain, _ := store.GetEntitlementChain(context.Background(), "tx-live")
+	if ownerChain == nil || ownerChain.OwnerUserID != authA.UserId {
+		t.Fatalf("expected tx-live ownership preserved on User A (%s), got %+v", authA.UserId, ownerChain)
+	}
+}
+
+type blockingAppStoreVerifier struct {
+	mu        sync.Mutex
+	clock     Clock
+	calls     int
+	startedCh chan struct{}
+	releaseCh chan struct{}
+	latestTx  *VerifiedTransaction
+	latestErr error
+}
+
+func (b *blockingAppStoreVerifier) VerifySignedTransaction(ctx context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	return devAppStoreVerifier{clock: b.clock}.VerifySignedTransaction(ctx, signedJWS)
+}
+
+func (b *blockingAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+	return devAppStoreVerifier{clock: b.clock}.VerifyNotificationV2(ctx, signedPayload)
+}
+
+func (b *blockingAppStoreVerifier) QueryLatestTransaction(_ context.Context, _ string) (*VerifiedTransaction, error) {
+	b.mu.Lock()
+	b.calls++
+	started := b.startedCh
+	release := b.releaseCh
+	b.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.latestErr != nil {
+		return nil, b.latestErr
+	}
+	if b.latestTx == nil {
+		return nil, errors.New("no latest tx")
+	}
+	cp := *b.latestTx
+	return &cp, nil
+}
+
+func TestConcurrentExpiryRequerySingleflightAndTransientBackoff(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	startedCh := make(chan struct{}, 4)
+	releaseCh := make(chan struct{})
+	verifier := &blockingAppStoreVerifier{
+		clock:     clk,
+		startedCh: startedCh,
+		releaseCh: releaseCh,
+	}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = devAppleAuthVerifier{}
+	cfg.AppStoreVerifier = verifier
+	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+	var authResp pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-sf",
+		DeviceName:    "MacBook",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+	}, &authResp); code != http.StatusOK {
+		t.Fatalf("apple sign-in status %d", code)
+	}
+	hostToken, hostKey := pairTestHost(t, srv, authResp.DeviceToken, authResp.UserId, "host-sf", "sf-box")
+
+	// Seed an expired subscription.
+	t1 := clk.Now().Add(-time.Minute)
+	if _, err := store.VerifyOrRestoreEntitlement(context.Background(), authResp.UserId, "tx-sf-1", authResp.UserId, t1, false, t1, false, clk.Now()); err != nil {
+		t.Fatalf("seed expired entitlement: %v", err)
+	}
+
+	t2 := clk.Now().Add(30 * 24 * time.Hour)
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-sf-1",
+		EntitledUntil:         t2,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
+
+	// Fire two concurrent callers (CreateRequest + GET /v1/billing/status) while Apple lookup is in flight.
+	var wg sync.WaitGroup
+	var createCode, statusCode int
+	var statusResp pb.EntitlementStatus
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		createCode = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      "req-sf-1",
+			Payload: dummyEnvelope(t, hostKey, "req-sf-1", "host-sf"),
+		}, nil)
+	}()
+
+	<-startedCh
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		statusCode = doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &statusResp)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(releaseCh)
+	wg.Wait()
+
+	if createCode != http.StatusCreated {
+		t.Fatalf("expected concurrent CreateRequest to succeed (201), got %d", createCode)
+	}
+	if statusCode != http.StatusOK || !statusResp.Active || statusResp.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected concurrent billing status to share live renewal, got code=%d status=%+v", statusCode, &statusResp)
+	}
+	verifier.mu.Lock()
+	if verifier.calls != 1 {
+		verifier.mu.Unlock()
+		t.Fatalf("expected singleflight to deduplicate to 1 Apple query, got %d", verifier.calls)
+	}
+	verifier.calls = 0
+	verifier.releaseCh = nil
+	verifier.startedCh = nil
+	verifier.latestErr = ErrUpstreamApple
+	verifier.mu.Unlock()
+
+	// Advance past T2 and test transient failure -> 503 + claim released with 10s backoff.
+	clk.Advance(30*24*time.Hour + time.Minute)
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &errResp); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on ErrUpstreamApple re-query, got %d (%+v)", code, &errResp)
+	}
+	verifier.mu.Lock()
+	if verifier.calls != 1 {
+		verifier.mu.Unlock()
+		t.Fatalf("expected 1 Apple query on T2 expiry, got %d", verifier.calls)
+	}
+	verifier.latestErr = nil
+	t3 := clk.Now().Add(7 * 24 * time.Hour)
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-sf-1",
+		EntitledUntil:         t3,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+		SignedDate:            clk.Now(),
+	}
+	verifier.mu.Unlock()
+
+	// Within 10s backoff, Apple is NOT queried again.
+	clk.Advance(5 * time.Second)
+	var withinBackoff pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &withinBackoff); code != http.StatusOK || withinBackoff.Active {
+		t.Fatalf("expected cached inactive status during 10s backoff, got code=%d status=%+v", code, &withinBackoff)
+	}
+	verifier.mu.Lock()
+	if verifier.calls != 1 {
+		verifier.mu.Unlock()
+		t.Fatalf("expected no Apple query during 10s backoff, got %d", verifier.calls)
+	}
+	verifier.mu.Unlock()
+
+	// After 10s backoff, re-query runs and succeeds!
+	clk.Advance(6 * time.Second)
+	var recovered pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &recovered); code != http.StatusOK || !recovered.Active || recovered.EntitledUntil != t3.Unix() {
+		t.Fatalf("expected recovered active entitlement after backoff, got code=%d status=%+v", code, &recovered)
+	}
+	verifier.mu.Lock()
+	if verifier.calls != 2 {
+		verifier.mu.Unlock()
+		t.Fatalf("expected Apple retry after 10s backoff (total 2), got %d", verifier.calls)
+	}
+	verifier.mu.Unlock()
+}
+
+type customAppleAndStoreMock struct {
+	subject   string
+	verifyErr error
+	revokeErr error
+	tx        *VerifiedTransaction
+	txErr     error
+	latestTx  *VerifiedTransaction
+	latestErr error
+	notif     *AppStoreNotification
+	notifErr  error
+}
+
+func (m *customAppleAndStoreMock) VerifyIdentityToken(_ context.Context, _ string) (string, error) {
+	return m.subject, m.verifyErr
+}
+func (m *customAppleAndStoreMock) RevokeAuthorizationCode(_ context.Context, _, _ string) error {
+	return m.revokeErr
+}
+func (m *customAppleAndStoreMock) VerifySignedTransaction(_ context.Context, _ string) (*VerifiedTransaction, error) {
+	return m.tx, m.txErr
+}
+func (m *customAppleAndStoreMock) QueryLatestTransaction(_ context.Context, _ string) (*VerifiedTransaction, error) {
+	return m.latestTx, m.latestErr
+}
+func (m *customAppleAndStoreMock) VerifyNotificationV2(_ context.Context, _ string) (*AppStoreNotification, error) {
+	return m.notif, m.notifErr
+}
+
+func TestAppleVerifyErrorLoggingAndUpstream503Mapping(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	mock := &customAppleAndStoreMock{}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = mock
+	cfg.AppStoreVerifier = mock
+	srv := NewServer(store, clk, &recordingNotifier{}, logger, cfg)
+
+	// 1. ErrUpstreamApple on /v1/auth/apple -> 503 + apple_verify_error without leaking token.
+	mock.verifyErr = ErrUpstreamApple
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "secret-apple-id-token-xyz",
+		DeviceName:    "iPhone",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &errResp); code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+		t.Fatalf("expected 503 on upstream apple auth error, got code=%d err=%+v", code, &errResp)
+	}
+
+	// Sign in normally so we have a valid device token.
+	mock.verifyErr = nil
+	mock.subject = "sub-err-log"
+	var authResp pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "valid-apple-id-token",
+		DeviceName:    "iPhone",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authResp); code != http.StatusOK {
+		t.Fatalf("auth status %d", code)
+	}
+
+	// 2. ErrUpstreamApple on /v1/billing/appstore/verify -> 503.
+	mock.txErr = ErrUpstreamApple
+	errResp.Reset()
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "secret-signed-jws-payload",
+	}, &errResp); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on upstream verify tx error, got %d", code)
+	}
+
+	// 3. ErrUpstreamApple on webhook -> 503.
+	mock.notifErr = ErrUpstreamApple
+	code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"secret-webhook-jws"}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on upstream webhook error, got %d", code)
+	}
+
+	// 4. Ignored notification returns 200 OK without applying entitlement changes.
+	mock.notifErr = nil
+	mock.notif = &AppStoreNotification{
+		NotificationType: "TEST",
+		NotificationUUID: "uuid-test-ignored",
+		Environment:      "Sandbox",
+		SignedDate:       clk.Now(),
+		Ignored:          true,
+	}
+	code, _ = postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"test-notif-jws"}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 OK for ignored notification, got %d", code)
+	}
+
+	// 5. Notification UUID deduplication skips duplicate UUIDs.
+	t1 := clk.Now().Add(24 * time.Hour)
+	if _, err := store.VerifyOrRestoreEntitlement(context.Background(), authResp.UserId, "tx-dedupe", authResp.UserId, t1, false, clk.Now(), false, clk.Now()); err != nil {
+		t.Fatalf("seed tx-dedupe: %v", err)
+	}
+	t2 := clk.Now().Add(48 * time.Hour)
+	mock.notif = &AppStoreNotification{
+		NotificationType: "DID_RENEW",
+		NotificationUUID: "uuid-dedupe-1",
+		Environment:      "Production",
+		SignedDate:       clk.Now().Add(time.Minute),
+		Transaction: &VerifiedTransaction{
+			OriginalTransactionID: "tx-dedupe",
+			EntitledUntil:         t2,
+			ProductID:             cfg.ExpectedProductID,
+			SignedDate:            clk.Now().Add(time.Minute),
+		},
+	}
+	if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"renew-1"}`); code != http.StatusOK {
+		t.Fatalf("first webhook status %d", code)
+	}
+	// Duplicate UUID carrying a REFUND must be ignored due to NOTIF# deduplication!
+	mock.notif = &AppStoreNotification{
+		NotificationType: "REFUND",
+		NotificationUUID: "uuid-dedupe-1",
+		Environment:      "Production",
+		SignedDate:       clk.Now().Add(2 * time.Minute),
+		Transaction: &VerifiedTransaction{
+			OriginalTransactionID: "tx-dedupe",
+			Revoked:               true,
+			ProductID:             cfg.ExpectedProductID,
+			SignedDate:            clk.Now().Add(2 * time.Minute),
+		},
+	}
+	if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"dup-uuid-refund"}`); code != http.StatusOK {
+		t.Fatalf("duplicate webhook status %d", code)
+	}
+	entAfterDup, _ := store.GetEntitlementStatus(context.Background(), authResp.UserId, clk.Now())
+	if !entAfterDup.Active || entAfterDup.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected duplicate notification UUID ignored, got %+v", entAfterDup)
+	}
+
+	// 6. Revoke failure on /v1/account/delete emits apple_verify_error without leaking auth code.
+	mock.revokeErr = ErrUpstreamApple
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
+		AuthorizationCode: "secret-auth-code-999",
+	}, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on upstream revoke error, got %d", code)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"event":"apple_verify_error"`) {
+		t.Fatalf("expected apple_verify_error structured log event, got:\n%s", logs)
+	}
+	for _, secret := range []string{"secret-apple-id-token-xyz", "secret-signed-jws-payload", "secret-webhook-jws", "secret-auth-code-999"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("apple_verify_error logs leaked sensitive token/code %q:\n%s", secret, logs)
+		}
+	}
+}
+
+func TestWebSocketKeepalivePingLoop(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	cfg := DefaultConfig()
+	cfg.EnableDevAuth = true
+	cfg.WSKeepaliveInterval = 20 * time.Millisecond
+	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var authResp pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-ws-ping",
+		DeviceName:    "iPhone",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+	}, &authResp); code != http.StatusOK {
+		t.Fatalf("apple sign-in status %d", code)
+	}
+	future := clk.Now().Add(24 * time.Hour)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-ws-ping:" + authResp.UserId + ":" + formatInt64(future.Unix()),
+	}, nil); code != http.StatusOK {
+		t.Fatalf("verify status %d", code)
+	}
+	hostToken, hostKey := pairTestHost(t, srv, authResp.DeviceToken, authResp.UserId, "host-ws-ping", "ping-box")
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-ws-ping",
+		Payload: dummyEnvelope(t, hostKey, "req-ws-ping", "host-ws-ping"),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create request status %d", code)
+	}
+
+	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/host", hostToken)
+	defer hostConn.CloseNow()
+
+	var readyResp pb.ReadyResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-ws-ping/ready", authResp.DeviceToken, &pb.ReadyRequest{
+		DeviceId: authResp.Device.Id,
+	}, &readyResp); code != http.StatusOK {
+		t.Fatalf("ready status %d", code)
+	}
+	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/app?attempt=1", authResp.DeviceToken)
+	defer appConn.CloseNow()
+
+	// Pump reads on both clients while multiple 20ms keepalive Ping cycles run;
+	// neither connection should drop during quiet periods.
+	readCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	errCh := make(chan error, 2)
+	go func() {
+		_, _, err := hostConn.Read(readCtx)
+		errCh <- err
+	}()
+	go func() {
+		_, _, err := appConn.Read(readCtx)
+		errCh <- err
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected quiet WS session kept alive through keepalive pings, got %v", err)
+		}
 	}
 }

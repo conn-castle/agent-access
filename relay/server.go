@@ -43,6 +43,7 @@ type VerifiedTransaction struct {
 	ProductID             string
 	Revoked               bool
 	Environment           string
+	SignedDate            time.Time
 }
 
 // AppStoreNotification holds the verified fields extracted from an App Store
@@ -52,6 +53,8 @@ type AppStoreNotification struct {
 	Subtype          string
 	NotificationUUID string
 	Environment      string
+	SignedDate       time.Time
+	Ignored          bool
 	Transaction      *VerifiedTransaction
 }
 
@@ -65,31 +68,39 @@ type AppStoreVerifier interface {
 
 // Config controls relay timings and optional dev-only helpers.
 type Config struct {
-	MacLeaseTTL       time.Duration
-	MacAckTimeout     time.Duration
-	EscalateDelay     time.Duration
-	RequestLifetime   time.Duration
-	PairingLifetime   time.Duration
-	ReadyLeaseTTL     time.Duration
-	TickInterval      time.Duration
-	EnableDevAuth     bool
-	ExpectedProductID string
-	AppleAuthVerifier AppleAuthVerifier
-	AppStoreVerifier  AppStoreVerifier
+	MacLeaseTTL         time.Duration
+	MacAckTimeout       time.Duration
+	EscalateDelay       time.Duration
+	RequestLifetime     time.Duration
+	PairingLifetime     time.Duration
+	ReadyLeaseTTL       time.Duration
+	TickInterval        time.Duration
+	WSKeepaliveInterval time.Duration
+	EnableDevAuth       bool
+	ExpectedProductID   string
+	AppleAuthVerifier   AppleAuthVerifier
+	AppStoreVerifier    AppStoreVerifier
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MacLeaseTTL:       45 * time.Second,
-		MacAckTimeout:     10 * time.Second,
-		EscalateDelay:     5 * time.Minute,
-		RequestLifetime:   24 * time.Hour,
-		PairingLifetime:   10 * time.Minute,
-		ReadyLeaseTTL:     30 * time.Second,
-		TickInterval:      250 * time.Millisecond,
-		EnableDevAuth:     false,
-		ExpectedProductID: "dev.agentaccess.pro.yearly",
+		MacLeaseTTL:         45 * time.Second,
+		MacAckTimeout:       10 * time.Second,
+		EscalateDelay:       5 * time.Minute,
+		RequestLifetime:     24 * time.Hour,
+		PairingLifetime:     10 * time.Minute,
+		ReadyLeaseTTL:       30 * time.Second,
+		TickInterval:        250 * time.Millisecond,
+		WSKeepaliveInterval: 30 * time.Second,
+		EnableDevAuth:       false,
+		ExpectedProductID:   "dev.agentaccess.pro.yearly",
 	}
+}
+
+type requeryCall struct {
+	done chan struct{}
+	ent  *pb.EntitlementStatus
+	err  error
 }
 
 // Server serves the Agent Access HTTP (Protobuf) + WebSocket blind relay.
@@ -107,6 +118,9 @@ type Server struct {
 
 	userWaitersMu sync.Mutex
 	userWaiters   map[string]map[chan struct{}]struct{}
+
+	requeryMu       sync.Mutex
+	requeryInFlight map[string]*requeryCall
 }
 
 func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger, cfg Config) *Server {
@@ -144,6 +158,9 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaults.TickInterval
 	}
+	if cfg.WSKeepaliveInterval <= 0 {
+		cfg.WSKeepaliveInterval = defaults.WSKeepaliveInterval
+	}
 	if strings.TrimSpace(cfg.ExpectedProductID) == "" {
 		cfg.ExpectedProductID = defaults.ExpectedProductID
 	}
@@ -154,7 +171,9 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	}
 	appStoreVerifier := cfg.AppStoreVerifier
 	if appStoreVerifier == nil && cfg.EnableDevAuth {
-		appStoreVerifier = devAppStoreVerifier{clock: clock}
+		appStoreVerifier = newDevAppStoreVerifier(clock)
+	} else if devV, ok := appStoreVerifier.(devAppStoreVerifier); ok {
+		appStoreVerifier = newDevAppStoreVerifier(devV.clock)
 	}
 
 	s := &Server{
@@ -167,6 +186,7 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		appStoreVerifier: appStoreVerifier,
 		mux:              http.NewServeMux(),
 		userWaiters:      make(map[string]map[chan struct{}]struct{}),
+		requeryInFlight:  make(map[string]*requeryCall),
 	}
 	s.hub = newSessionHub(func(reqID string, attempt uint32) {
 		if released, err := store.ReleaseReadyLock(context.Background(), reqID, attempt, clock.Now()); err == nil && released != nil {
@@ -319,6 +339,8 @@ func (s *Server) writeError(w http.ResponseWriter, status int, code pb.ErrorCode
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrUpstreamApple):
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "upstream apple service unavailable")
 	case errors.Is(err, ErrNotFound):
 		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "not found")
 	case errors.Is(err, ErrUnauthorized):
@@ -334,6 +356,33 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	default:
 		s.writeError(w, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_UNSPECIFIED, "internal error")
 	}
+}
+
+func classifyAppleErrorCategory(err error) string {
+	switch {
+	case err == nil:
+		return "invalid_response"
+	case errors.Is(err, ErrUpstreamApple):
+		return "upstream_unavailable"
+	case errors.Is(err, ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "verification_failed"
+	}
+}
+
+func (s *Server) logAppleVerifyError(operation, category string) {
+	s.logger.Warn("apple verification error",
+		slog.String("event", "apple_verify_error"),
+		slog.String("operation", operation),
+		slog.String("error_category", category),
+	)
 }
 
 func (s *Server) handleDevSession(w http.ResponseWriter, r *http.Request) {
@@ -422,11 +471,17 @@ func (s *Server) handleAppleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.appleVerifier == nil {
+		s.logAppleVerifyError("apple_auth", "verifier_unconfigured")
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "apple authentication verifier is not configured")
 		return
 	}
 	subject, err := s.appleVerifier.VerifyIdentityToken(r.Context(), req.IdentityToken)
 	if err != nil || strings.TrimSpace(subject) == "" {
+		s.logAppleVerifyError("apple_auth", classifyAppleErrorCategory(err))
+		if errors.Is(err, ErrUpstreamApple) {
+			s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "apple authentication service unavailable")
+			return
+		}
 		s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "invalid apple identity token")
 		return
 	}
@@ -465,6 +520,7 @@ func (s *Server) handlePostDeleteAccount(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if s.appleVerifier == nil {
+		s.logAppleVerifyError("account_delete", "verifier_unconfigured")
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "apple authentication verifier is not configured")
 		return
 	}
@@ -474,6 +530,7 @@ func (s *Server) handlePostDeleteAccount(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err := s.appleVerifier.RevokeAuthorizationCode(r.Context(), expectedSubject, req.AuthorizationCode); err != nil {
+		s.logAppleVerifyError("account_delete", classifyAppleErrorCategory(err))
 		if errors.Is(err, ErrUnauthorized) {
 			s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "apple authorization code revocation unauthorized")
 			return
@@ -523,6 +580,10 @@ func (s *Server) handleRestoreAppStoreTransaction(w http.ResponseWriter, r *http
 }
 
 func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal, allowTransfer bool) {
+	op := "appstore_verify"
+	if allowTransfer {
+		op = "appstore_restore"
+	}
 	if principal.Kind == PrincipalHost {
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
 		return
@@ -533,30 +594,107 @@ func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if s.appStoreVerifier == nil {
+		s.logAppleVerifyError(op, "verifier_unconfigured")
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verifier is not configured")
 		return
 	}
 	tx, err := s.appStoreVerifier.VerifySignedTransaction(r.Context(), req.SignedTransactionJws)
 	if err != nil || tx == nil || strings.TrimSpace(tx.OriginalTransactionID) == "" {
+		s.logAppleVerifyError(op, classifyAppleErrorCategory(err))
+		if errors.Is(err, ErrUpstreamApple) {
+			s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verification service unavailable")
+			return
+		}
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid signed app store transaction")
 		return
 	}
 	if tx.ProductID != s.cfg.ExpectedProductID {
+		s.logAppleVerifyError(op, "unexpected_product_id")
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unexpected app store product_id")
 		return
 	}
-	entitledUntil := tx.EntitledUntil
-	if tx.Revoked {
-		entitledUntil = time.Time{}
+
+	if !allowTransfer {
+		existingChain, chainErr := s.store.GetEntitlementChain(r.Context(), tx.OriginalTransactionID)
+		if chainErr != nil && !errors.Is(chainErr, ErrNotFound) {
+			s.writeStoreError(w, chainErr)
+			return
+		}
+		if existingChain != nil {
+			if existingChain.OwnerUserID != principal.UserID {
+				s.logAppleVerifyError(op, "ownership_conflict")
+				s.writeError(w, http.StatusConflict, pb.ErrorCode_ERROR_CODE_CONFLICT, "transaction belongs to another account")
+				return
+			}
+		} else {
+			appAcct := strings.TrimSpace(tx.AppAccountToken)
+			if appAcct == "" {
+				s.logAppleVerifyError(op, "missing_app_account_token")
+				s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "appAccountToken is required")
+				return
+			}
+			if !strings.EqualFold(appAcct, principal.UserID) {
+				s.logAppleVerifyError(op, "app_account_token_mismatch")
+				s.writeError(w, http.StatusConflict, pb.ErrorCode_ERROR_CODE_CONFLICT, "appAccountToken does not match authenticated user")
+				return
+			}
+		}
+	}
+
+	latest, queryErr := s.appStoreVerifier.QueryLatestTransaction(r.Context(), tx.OriginalTransactionID)
+	if queryErr != nil || latest == nil {
+		s.logAppleVerifyError(op, classifyAppleErrorCategory(queryErr))
+		if errors.Is(queryErr, ErrUpstreamApple) {
+			s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store server API unavailable")
+			return
+		}
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unable to verify current app store transaction status")
+		return
+	}
+	if latest.ProductID != "" && latest.ProductID != s.cfg.ExpectedProductID {
+		s.logAppleVerifyError(op, "unexpected_product_id")
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unexpected app store product_id")
+		return
+	}
+
+	effectiveEntitledUntil := latest.EntitledUntil
+	effectiveRevoked := latest.Revoked
+	effectiveSignedDate := latest.SignedDate
+	if effectiveSignedDate.IsZero() {
+		effectiveSignedDate = tx.SignedDate
+	}
+	// If the submitted JWS has a newer signedDate than the reconciled API response,
+	// keep the submitted state unless the reconciled status is revoked.
+	if !tx.SignedDate.IsZero() && !latest.SignedDate.IsZero() && tx.SignedDate.After(latest.SignedDate) && !latest.Revoked {
+		effectiveEntitledUntil = tx.EntitledUntil
+		effectiveRevoked = tx.Revoked
+		effectiveSignedDate = tx.SignedDate
+	}
+	appAccountToken := strings.TrimSpace(tx.AppAccountToken)
+	if appAccountToken == "" {
+		appAccountToken = strings.TrimSpace(latest.AppAccountToken)
+	}
+
+	now := s.clock.Now()
+	if allowTransfer && (effectiveRevoked || effectiveEntitledUntil.IsZero() || !now.Before(effectiveEntitledUntil)) {
+		s.logAppleVerifyError(op, "inactive_or_revoked_restore")
+		s.writeError(w, http.StatusPaymentRequired, pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE, "cannot restore inactive or revoked subscription")
+		return
+	}
+
+	if effectiveRevoked {
+		effectiveEntitledUntil = time.Time{}
 	}
 	ent, err := s.store.VerifyOrRestoreEntitlement(
 		r.Context(),
 		principal.UserID,
 		tx.OriginalTransactionID,
-		tx.AppAccountToken,
-		entitledUntil,
+		appAccountToken,
+		effectiveEntitledUntil,
+		effectiveRevoked,
+		effectiveSignedDate,
 		allowTransfer,
-		s.clock.Now(),
+		now,
 	)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -574,43 +712,90 @@ func (s *Server) ensureCurrentEntitlement(ctx context.Context, userID string) (*
 	if ent.Active || ent.EntitledUntil <= 0 || s.appStoreVerifier == nil {
 		return ent, nil
 	}
+
+	s.requeryMu.Lock()
+	if existing, ok := s.requeryInFlight[userID]; ok {
+		s.requeryMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.ent, existing.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &requeryCall{done: make(chan struct{})}
+	s.requeryInFlight[userID] = call
+	s.requeryMu.Unlock()
+
+	defer func() {
+		s.requeryMu.Lock()
+		if s.requeryInFlight[userID] == call {
+			delete(s.requeryInFlight, userID)
+		}
+		s.requeryMu.Unlock()
+		close(call.done)
+	}()
+
+	now = s.clock.Now()
+	ent, err = s.store.GetEntitlementStatus(ctx, userID, now)
+	if err != nil {
+		call.err = err
+		return nil, err
+	}
+	if ent.Active || ent.EntitledUntil <= 0 {
+		call.ent = ent
+		return ent, nil
+	}
+
 	originalTxID, err := s.store.GetUserOriginalTransactionID(ctx, userID)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
 	if strings.TrimSpace(originalTxID) == "" {
+		call.ent = ent
 		return ent, nil
 	}
 	expiredUntil := time.Unix(ent.EntitledUntil, 0).UTC()
 	claimed, err := s.store.TryClaimEntitlementRequery(ctx, userID, expiredUntil, now)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
 	if !claimed {
 		if refreshed, getErr := s.store.GetEntitlementStatus(ctx, userID, now); getErr == nil {
+			call.ent = refreshed
 			return refreshed, nil
 		}
+		call.ent = ent
 		return ent, nil
 	}
 	tx, err := s.appStoreVerifier.QueryLatestTransaction(ctx, originalTxID)
 	if err != nil || tx == nil {
-		s.logger.Warn("app store entitlement re-query failed",
-			slog.String("user_id", userID),
-			slog.Any("error", err),
-		)
+		s.logAppleVerifyError("expiry_requery", classifyAppleErrorCategory(err))
+		if !errors.Is(err, ErrNotFound) {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.store.ReleaseEntitlementRequeryClaim(releaseCtx, userID, expiredUntil, s.clock.Now())
+			cancel()
+		}
+		if errors.Is(err, ErrUpstreamApple) {
+			call.err = err
+			return nil, err
+		}
+		call.ent = ent
 		return ent, nil
 	}
 	if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
-		s.logger.Warn("app store entitlement re-query returned unexpected product_id",
-			slog.String("user_id", userID),
-			slog.String("product_id", tx.ProductID),
-		)
+		s.logAppleVerifyError("expiry_requery", "unexpected_product_id")
+		call.ent = ent
 		return ent, nil
 	}
-	updated, err := s.store.ApplyEntitlementUpdate(ctx, userID, originalTxID, tx.EntitledUntil, tx.Revoked, now)
+	updated, err := s.store.ApplyEntitlementUpdate(ctx, userID, originalTxID, tx.EntitledUntil, tx.Revoked, tx.SignedDate, s.clock.Now())
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
+	call.ent = updated
 	return updated, nil
 }
 
@@ -642,15 +827,22 @@ func (s *Server) handleAppleNotificationWebhook(w http.ResponseWriter, r *http.R
 		SignedPayload string `json:"signedPayload"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil || strings.TrimSpace(payload.SignedPayload) == "" {
+		s.logAppleVerifyError("webhook", "missing_signed_payload")
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "signedPayload is required")
 		return
 	}
 	if s.appStoreVerifier == nil {
+		s.logAppleVerifyError("webhook", "verifier_unconfigured")
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verifier is not configured")
 		return
 	}
 	notif, err := s.appStoreVerifier.VerifyNotificationV2(r.Context(), payload.SignedPayload)
 	if err != nil || notif == nil {
+		s.logAppleVerifyError("webhook", classifyAppleErrorCategory(err))
+		if errors.Is(err, ErrUpstreamApple) {
+			s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verification service unavailable")
+			return
+		}
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid app store notification")
 		return
 	}
@@ -660,12 +852,18 @@ func (s *Server) handleAppleNotificationWebhook(w http.ResponseWriter, r *http.R
 		slog.String("environment", notif.Environment),
 	)
 
+	if notif.Ignored {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	tx := notif.Transaction
 	if tx == nil || strings.TrimSpace(tx.OriginalTransactionID) == "" {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
+		s.logAppleVerifyError("webhook", "unexpected_product_id")
 		s.logger.Warn("ignoring app store notification for unexpected product_id",
 			slog.String("notification_type", notif.NotificationType),
 			slog.String("notification_uuid", notif.NotificationUUID),
@@ -681,7 +879,24 @@ func (s *Server) handleAppleNotificationWebhook(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if _, err := s.store.ApplyEntitlementUpdate(r.Context(), "", tx.OriginalTransactionID, tx.EntitledUntil, revoked, s.clock.Now()); err != nil {
+	now := s.clock.Now()
+	if strings.TrimSpace(notif.NotificationUUID) != "" {
+		recorded, err := s.store.RecordNotificationUUID(r.Context(), notif.NotificationUUID, now.Add(7*24*time.Hour))
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		if !recorded {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+
+	signedDate := notif.SignedDate
+	if tx.SignedDate.After(signedDate) {
+		signedDate = tx.SignedDate
+	}
+	if _, err := s.store.ApplyEntitlementUpdate(r.Context(), "", tx.OriginalTransactionID, tx.EntitledUntil, revoked, signedDate, now); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			s.logger.Info("ignoring app store notification for unknown transaction",
 				slog.String("notification_type", notif.NotificationType),
@@ -1425,11 +1640,26 @@ func (devAppleAuthVerifier) RevokeAuthorizationCode(_ context.Context, expectedA
 	return nil
 }
 
-type devAppStoreVerifier struct {
-	clock Clock
+type devAppStoreState struct {
+	mu  sync.Mutex
+	txs map[string]*VerifiedTransaction
 }
 
-func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJWS string) (*VerifiedTransaction, error) {
+type devAppStoreVerifier struct {
+	clock Clock
+	state *devAppStoreState
+}
+
+func newDevAppStoreVerifier(clock Clock) devAppStoreVerifier {
+	return devAppStoreVerifier{
+		clock: clock,
+		state: &devAppStoreState{
+			txs: make(map[string]*VerifiedTransaction),
+		},
+	}
+}
+
+func (v devAppStoreVerifier) parseSignedTransaction(signedJWS string) (*VerifiedTransaction, error) {
 	trimmed := strings.TrimSpace(signedJWS)
 	if trimmed == "" {
 		return nil, errors.New("empty signed transaction jws")
@@ -1472,6 +1702,7 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 			ProductID:             productID,
 			Revoked:               revoked,
 			Environment:           "Sandbox",
+			SignedDate:            now,
 		}, nil
 	}
 	parts := strings.Split(trimmed, ".")
@@ -1484,6 +1715,7 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 			OriginalTransactionID string `json:"originalTransactionId"`
 			TransactionID         string `json:"transactionId"`
 			AppAccountToken       string `json:"appAccountToken"`
+			SignedDate            int64  `json:"signedDate"`
 			ExpiresDate           int64  `json:"expiresDate"`
 			RevocationDate        int64  `json:"revocationDate"`
 			ProductID             string `json:"productId"`
@@ -1503,6 +1735,10 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 		if claims.ExpiresDate > 0 {
 			entitledUntil = time.UnixMilli(claims.ExpiresDate).UTC()
 		}
+		signedDate := now
+		if claims.SignedDate > 0 {
+			signedDate = time.UnixMilli(claims.SignedDate).UTC()
+		}
 		env := strings.TrimSpace(claims.Environment)
 		if env == "" {
 			env = "Sandbox"
@@ -1514,15 +1750,39 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 			ProductID:             strings.TrimSpace(claims.ProductID),
 			Revoked:               claims.RevocationDate > 0,
 			Environment:           env,
+			SignedDate:            signedDate,
 		}, nil
 	}
 	return nil, errors.New("invalid dev signed transaction jws")
+}
+
+func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	tx, err := v.parseSignedTransaction(signedJWS)
+	if err != nil {
+		return nil, err
+	}
+	if v.state != nil {
+		v.state.mu.Lock()
+		cp := *tx
+		v.state.txs[tx.OriginalTransactionID] = &cp
+		v.state.mu.Unlock()
+	}
+	return tx, nil
 }
 
 func (v devAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalTransactionID string) (*VerifiedTransaction, error) {
 	txID := strings.TrimSpace(originalTransactionID)
 	if txID == "" {
 		return nil, errors.New("missing originalTransactionId")
+	}
+	if v.state != nil {
+		v.state.mu.Lock()
+		tx, ok := v.state.txs[txID]
+		v.state.mu.Unlock()
+		if ok && tx != nil {
+			cp := *tx
+			return &cp, nil
+		}
 	}
 	now := time.Now().UTC()
 	if v.clock != nil {
@@ -1533,10 +1793,11 @@ func (v devAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalT
 		EntitledUntil:         now.Add(365 * 24 * time.Hour),
 		ProductID:             "dev.agentaccess.pro.yearly",
 		Environment:           "Sandbox",
+		SignedDate:            now,
 	}, nil
 }
 
-func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+func (v devAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPayload string) (*AppStoreNotification, error) {
 	trimmed := strings.TrimSpace(signedPayload)
 	if trimmed == "" {
 		return nil, errors.New("empty signedPayload")
@@ -1580,6 +1841,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPay
 				ProductID:             "dev.agentaccess.pro.yearly",
 				Revoked:               revoked,
 				Environment:           "Sandbox",
+				SignedDate:            now,
 			}
 		}
 		return &AppStoreNotification{
@@ -1587,6 +1849,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPay
 			Subtype:          subtype,
 			NotificationUUID: "dev-uuid-" + notifType,
 			Environment:      "Sandbox",
+			SignedDate:       now,
 			Transaction:      tx,
 		}, nil
 	}
@@ -1603,6 +1866,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPay
 		NotificationType string `json:"notificationType"`
 		Subtype          string `json:"subtype"`
 		NotificationUUID string `json:"notificationUUID"`
+		SignedDate       int64  `json:"signedDate"`
 		Data             struct {
 			Environment           string `json:"environment"`
 			SignedTransactionInfo string `json:"signedTransactionInfo"`
@@ -1620,10 +1884,14 @@ func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPay
 	if env == "" {
 		env = "Sandbox"
 	}
+	signedDate := now
+	if body.SignedDate > 0 {
+		signedDate = time.UnixMilli(body.SignedDate).UTC()
+	}
 
 	var tx *VerifiedTransaction
 	if strings.TrimSpace(body.Data.SignedTransactionInfo) != "" {
-		tx, err = v.VerifySignedTransaction(ctx, body.Data.SignedTransactionInfo)
+		tx, err = v.parseSignedTransaction(body.Data.SignedTransactionInfo)
 		if err != nil {
 			return nil, err
 		}
@@ -1656,6 +1924,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPay
 		Subtype:          strings.TrimSpace(body.Subtype),
 		NotificationUUID: strings.TrimSpace(body.NotificationUUID),
 		Environment:      env,
+		SignedDate:       signedDate,
 		Transaction:      tx,
 	}, nil
 }

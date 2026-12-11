@@ -1,13 +1,19 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -152,10 +158,16 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		t.Fatalf("expected new rotated JWT after 45m TTL")
 	}
 
-	// Verify generic Time-Sensitive alert payload and zero leaked metadata.
+	// Verify generic Time-Sensitive alert payload, hashed collapse-id, and zero leaked metadata.
+	sum := sha256.Sum256([]byte("agent-access/v1/apns-collapse|req-secret-host-cmd"))
+	wantCollapseID := hex.EncodeToString(sum[:])
+
 	r0 := got[0]
-	if r0.pushType != "alert" || r0.priority != "10" || r0.collapseID != "req-secret-host-cmd" {
-		t.Fatalf("unexpected alert headers: %+v", r0)
+	if r0.pushType != "alert" || r0.priority != "10" || r0.collapseID != wantCollapseID {
+		t.Fatalf("unexpected alert headers: %+v (want collapseID=%s)", r0, wantCollapseID)
+	}
+	if strings.Contains(r0.collapseID, "req-secret-host-cmd") {
+		t.Fatalf("apns-collapse-id leaked raw requestID: %s", r0.collapseID)
 	}
 	if strings.Contains(r0.body, "user-1") || strings.Contains(r0.body, "req-secret-host-cmd") || strings.Contains(r0.body, "dev-ios-1") {
 		t.Fatalf("APNs payload leaked metadata: %s", r0.body)
@@ -182,25 +194,25 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		t.Fatalf("unexpected alert payload: %+v", payload)
 	}
 
-	// Verify ClearNotifications silent background collapse.
+	// Verify ClearNotifications silent background collapse uses hashed collapse-id.
 	rClear := got[3]
-	if rClear.pushType != "background" || rClear.priority != "5" || rClear.collapseID != "req-secret-host-cmd" {
-		t.Fatalf("unexpected clear headers: %+v", rClear)
+	if rClear.pushType != "background" || rClear.priority != "5" || rClear.collapseID != wantCollapseID {
+		t.Fatalf("unexpected clear headers: %+v (want collapseID=%s)", rClear, wantCollapseID)
 	}
 	if rClear.body != `{"aps":{"content-available":1}}` {
 		t.Fatalf("unexpected clear payload: %s", rClear.body)
 	}
 }
 
-func TestAPNsNotifier_410_And_BadDeviceToken_InvokeCallback(t *testing.T) {
+func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDeleting(t *testing.T) {
 	_, esPEM := generateTestES256PEM(t)
 
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/3/device/gone-token":
+		case "/3/device/gone-token-secret":
 			w.WriteHeader(http.StatusGone)
 			_, _ = w.Write([]byte(`{"reason":"Unregistered","timestamp":1700000000000}`))
-		case "/3/device/bad-token":
+		case "/3/device/bad-token-secret":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"reason":"BadDeviceToken"}`))
 		case "/3/device/other-400":
@@ -214,8 +226,139 @@ func TestAPNsNotifier_410_And_BadDeviceToken_InvokeCallback(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	type unregEvent struct {
+		deviceID  string
+		sentToken string
+	}
 	var mu sync.Mutex
-	var unregistered []string
+	var unregistered []unregEvent
+
+	notifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:            "dev.agent-access.AgentAccess",
+		TeamID:           "TEAM123456",
+		KeyID:            "APNSKEY123",
+		PrivateKeyPEM:    esPEM,
+		EndpointOverride: ts.URL,
+		Logger:           logger,
+		TLSClientConfig:  testTLSConfigForServer(t, ts),
+		OnUnregistered: func(_ context.Context, deviceID, sentToken string) {
+			mu.Lock()
+			unregistered = append(unregistered, unregEvent{deviceID: deviceID, sentToken: sentToken})
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier: %v", err)
+	}
+
+	const rawReqID = "req-raw-sensitive-id"
+	notifier.NotifyMac("user-1", rawReqID, []string{"mac-1"})
+	notifier.NotifyMobilePush("user-1", rawReqID, []*StoredDevice{
+		{ID: "dev-gone", APNSToken: "gone-token-secret"},
+		{ID: "dev-bad", APNSToken: "bad-token-secret"},
+		{ID: "dev-other", APNSToken: "other-400"},
+		{ID: "dev-ok", APNSToken: "ok-token"},
+	})
+
+	mu.Lock()
+	got := append([]unregEvent(nil), unregistered...)
+	mu.Unlock()
+
+	if len(got) != 1 || got[0].deviceID != "dev-gone" || got[0].sentToken != "gone-token-secret" {
+		t.Fatalf("expected only dev-gone with sentToken=gone-token-secret unregistered, got %+v", got)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"event":"apns_error"`) {
+		t.Fatalf("expected event=apns_error in logs, got: %s", logs)
+	}
+	if !strings.Contains(logs, `"reason":"bad_device_token"`) {
+		t.Fatalf("expected reason=bad_device_token in logs, got: %s", logs)
+	}
+	for _, secret := range []string{rawReqID, "gone-token-secret", "bad-token-secret", "other-400", "ok-token"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("logs leaked sensitive value %q: %s", secret, logs)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestAPNsNotifier_SanitizesTransportErrorLogs(t *testing.T) {
+	_, esPEM := generateTestES256PEM(t)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Post",
+				URL: r.URL.String(),
+				Err: errors.New("dial tcp: connection refused"),
+			}
+		}),
+	}
+
+	notifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:         "dev.agent-access.AgentAccess",
+		TeamID:        "TEAM123456",
+		KeyID:         "APNSKEY123",
+		PrivateKeyPEM: esPEM,
+		Logger:        logger,
+		HTTPClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier: %v", err)
+	}
+
+	const rawReqID = "req-secret-transport-id"
+	const secretToken = "deadbeefcafebabe0123456789"
+	notifier.NotifyMobilePush("user-1", rawReqID, []*StoredDevice{
+		{ID: "dev-1", APNSToken: secretToken},
+	})
+	notifier.ClearNotifications("user-1", rawReqID)
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"event":"apns_error"`) {
+		t.Fatalf("expected event=apns_error in logs, got: %s", logs)
+	}
+	if !strings.Contains(logs, "connection refused") {
+		t.Fatalf("expected inner error reason in logs, got: %s", logs)
+	}
+	if strings.Contains(logs, secretToken) || strings.Contains(logs, "/3/device/") || strings.Contains(logs, rawReqID) {
+		t.Fatalf("logs leaked URL, device token, or raw requestID: %s", logs)
+	}
+}
+
+func TestAPNsNotifier_403_InvalidProviderToken_RotationGuard(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	_, esPEM := generateTestES256PEM(t)
+
+	var mu sync.Mutex
+	var authHeaders []string
+	var statusCode int = http.StatusForbidden
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("authorization"))
+		code := statusCode
+		mu.Unlock()
+		w.WriteHeader(code)
+		if code == http.StatusForbidden {
+			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
+		}
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
 		Topic:            "dev.agent-access.AgentAccess",
@@ -224,29 +367,41 @@ func TestAPNsNotifier_410_And_BadDeviceToken_InvokeCallback(t *testing.T) {
 		PrivateKeyPEM:    esPEM,
 		EndpointOverride: ts.URL,
 		TLSClientConfig:  testTLSConfigForServer(t, ts),
-		OnUnregistered: func(_ context.Context, deviceID string) {
-			mu.Lock()
-			unregistered = append(unregistered, deviceID)
-			mu.Unlock()
-		},
+		Clock:            clk,
 	})
 	if err != nil {
 		t.Fatalf("NewAPNsNotifier: %v", err)
 	}
 
-	notifier.NotifyMobilePush("user-1", "req-1", []*StoredDevice{
-		{ID: "dev-gone", APNSToken: "gone-token"},
-		{ID: "dev-bad", APNSToken: "bad-token"},
-		{ID: "dev-other", APNSToken: "other-400"},
-		{ID: "dev-ok", APNSToken: "ok-token"},
-	})
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-1"}}
+
+	// 1. At t=0, 403 InvalidProviderToken must NOT invalidate JWT (too fresh).
+	notifier.NotifyMobilePush("user-1", "req-1", devs)
+	clk.Advance(10 * time.Minute)
+	notifier.NotifyMobilePush("user-1", "req-2", devs)
+
+	// 2. At t=21m (> 20m), 403 InvalidProviderToken invalidates cached JWT so next push rotates.
+	clk.Advance(11 * time.Minute)
+	notifier.NotifyMobilePush("user-1", "req-3", devs)
 
 	mu.Lock()
-	got := append([]string(nil), unregistered...)
+	statusCode = http.StatusOK
 	mu.Unlock()
 
-	if len(got) != 2 || got[0] != "dev-gone" || got[1] != "dev-bad" {
-		t.Fatalf("expected [dev-gone dev-bad] unregistered, got %v", got)
+	notifier.NotifyMobilePush("user-1", "req-4", devs)
+
+	mu.Lock()
+	got := append([]string(nil), authHeaders...)
+	mu.Unlock()
+
+	if len(got) != 4 {
+		t.Fatalf("expected 4 requests, got %d", len(got))
+	}
+	if got[0] != got[1] || got[1] != got[2] {
+		t.Fatalf("expected JWT NOT to rotate on 403 InvalidProviderToken before 20m")
+	}
+	if got[2] == got[3] {
+		t.Fatalf("expected JWT to rotate after 403 InvalidProviderToken when > 20m old")
 	}
 }
 

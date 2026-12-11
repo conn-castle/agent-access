@@ -17,15 +17,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -47,7 +47,7 @@ jobs:
       # Phase 4 will add make check-web here.
 
       - name: Validate GoReleaser configuration
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
           version: "~> v2"
@@ -58,15 +58,51 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
-      - name: Install Protobuf and Apple build tools
-        run: brew install protobuf swift-protobuf xcodegen
+      - name: Install pinned Protobuf and Apple build tools
+        env:
+          PROTOC_VERSION: "36.2"
+          PROTOC_SHA256: "83d0dc80672f53486f54299bca6177159f9cad1fd54d4d3143eeea53c4423e1b"
+          SWIFT_PROTOBUF_VERSION: "1.43.0"
+          SWIFT_PROTOBUF_COMMIT: "0c8bd809d31c7322762454fbc2395ce25d1e661f"
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
+          mkdir -p "${TOOLS_DIR}/bin"
+
+          curl -fsSL -o "${RUNNER_TEMP}/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-osx-universal_binary.zip"
+          echo "${PROTOC_SHA256}  ${RUNNER_TEMP}/protoc.zip" | shasum -a 256 -c -
+          unzip -q -o "${RUNNER_TEMP}/protoc.zip" -d "${TOOLS_DIR}"
+
+          curl -fsSL -o "${RUNNER_TEMP}/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  ${RUNNER_TEMP}/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q -o "${RUNNER_TEMP}/xcodegen.zip" -d "${RUNNER_TEMP}/xcodegen-pkg"
+          PREFIX="${TOOLS_DIR}" "${RUNNER_TEMP}/xcodegen-pkg/xcodegen/install.sh"
+
+          git clone --depth 1 --branch "${SWIFT_PROTOBUF_VERSION}" \
+            https://github.com/apple/swift-protobuf.git "${RUNNER_TEMP}/swift-protobuf"
+          ACTUAL_COMMIT="$(git -C "${RUNNER_TEMP}/swift-protobuf" rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${SWIFT_PROTOBUF_COMMIT}" ]]; then
+            echo "swift-protobuf commit mismatch: got ${ACTUAL_COMMIT}, expected ${SWIFT_PROTOBUF_COMMIT}" >&2
+            exit 1
+          fi
+          swift build --package-path "${RUNNER_TEMP}/swift-protobuf" -c release --product protoc-gen-swift
+          cp "${RUNNER_TEMP}/swift-protobuf/.build/release/protoc-gen-swift" "${TOOLS_DIR}/bin/protoc-gen-swift"
+
+          echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
+          "${TOOLS_DIR}/bin/protoc" --version
+          "${TOOLS_DIR}/bin/protoc-gen-swift" --version
+          "${TOOLS_DIR}/bin/xcodegen" --version
 
       - name: Install protoc-gen-go
         run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11

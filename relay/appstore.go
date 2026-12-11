@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -24,6 +25,11 @@ const (
 	defaultAppStoreSandboxURL    = "https://api.storekit.sandbox.itunes.apple.com"
 	appStoreJWTAudience          = "appstoreconnect-v1"
 	appStoreNotFoundErrorCode    = 4040010
+)
+
+var (
+	appleAppStoreSigningOID = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 11, 1}
+	appleWWDROID            = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 2, 1}
 )
 
 // appleRootCAG3PEM is Apple's official public "Apple Root CA - G3" root
@@ -143,9 +149,14 @@ func defaultAppleRootCAPool() (*x509.CertPool, error) {
 // VerifySignedTransaction verifies a StoreKit 2 compact JWS transaction payload.
 // It accepts both "Production" and "Sandbox" environments.
 func (v *RealAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	tx, _, _, err := v.verifySignedTransactionDetails(signedJWS)
+	return tx, err
+}
+
+func (v *RealAppStoreVerifier) verifySignedTransactionDetails(signedJWS string) (*VerifiedTransaction, time.Time, time.Time, error) {
 	payloadBytes, err := v.verifyAppleJWS(signedJWS)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, time.Time{}, err
 	}
 	var claims struct {
 		OriginalTransactionID  string `json:"originalTransactionId"`
@@ -154,49 +165,50 @@ func (v *RealAppStoreVerifier) VerifySignedTransaction(_ context.Context, signed
 		BundleID               string `json:"bundleId"`
 		ProductID              string `json:"productId"`
 		Environment            string `json:"environment"`
+		SignedDate             int64  `json:"signedDate"`
 		ExpiresDate            int64  `json:"expiresDate"`
 		GracePeriodExpiresDate int64  `json:"gracePeriodExpiresDate"`
 		RevocationDate         int64  `json:"revocationDate"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, fmt.Errorf("decode app store transaction payload: %w", err)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("decode app store transaction payload: %w", err)
+	}
+	if claims.SignedDate <= 0 {
+		return nil, time.Time{}, time.Time{}, errors.New("app store transaction missing signedDate")
 	}
 	if strings.TrimSpace(claims.BundleID) != v.cfg.BundleID {
-		return nil, fmt.Errorf("unexpected app store bundleId %q", claims.BundleID)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("unexpected app store bundleId %q", claims.BundleID)
 	}
 	env := strings.TrimSpace(claims.Environment)
 	if env != "Production" && env != "Sandbox" {
-		return nil, fmt.Errorf("unsupported app store environment %q", claims.Environment)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("unsupported app store environment %q", claims.Environment)
 	}
 	origTxID := strings.TrimSpace(claims.OriginalTransactionID)
 	if origTxID == "" {
 		origTxID = strings.TrimSpace(claims.TransactionID)
 	}
 	if origTxID == "" {
-		return nil, errors.New("app store transaction missing originalTransactionId")
+		return nil, time.Time{}, time.Time{}, errors.New("app store transaction missing originalTransactionId")
 	}
 	productID := strings.TrimSpace(claims.ProductID)
 	if productID == "" {
-		return nil, errors.New("app store transaction missing productId")
+		return nil, time.Time{}, time.Time{}, errors.New("app store transaction missing productId")
 	}
 
-	entitledMS := claims.ExpiresDate
-	if claims.GracePeriodExpiresDate > entitledMS {
-		entitledMS = claims.GracePeriodExpiresDate
-	}
-	var entitledUntil time.Time
-	if entitledMS > 0 {
-		entitledUntil = time.UnixMilli(entitledMS).UTC()
-	}
+	expiresAt := msToTime(claims.ExpiresDate)
+	graceAt := msToTime(claims.GracePeriodExpiresDate)
+	entitledUntil := maxTime(expiresAt, graceAt)
 
-	return &VerifiedTransaction{
+	tx := &VerifiedTransaction{
 		OriginalTransactionID: origTxID,
 		AppAccountToken:       strings.TrimSpace(claims.AppAccountToken),
 		EntitledUntil:         entitledUntil,
 		ProductID:             productID,
 		Revoked:               claims.RevocationDate > 0,
 		Environment:           env,
-	}, nil
+		SignedDate:            msToTime(claims.SignedDate),
+	}
+	return tx, expiresAt, graceAt, nil
 }
 
 // QueryLatestTransaction queries the App Store Server API
@@ -216,11 +228,13 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 		return nil, err
 	}
 
+	expectedEnv := "Production"
 	statusResp, found, err := v.fetchSubscriptionStatus(ctx, v.cfg.ProductionURL, token, origTxID)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
+		expectedEnv = "Sandbox"
 		statusResp, found, err = v.fetchSubscriptionStatus(ctx, v.cfg.SandboxURL, token, origTxID)
 		if err != nil {
 			return nil, err
@@ -233,10 +247,12 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 	if strings.TrimSpace(statusResp.BundleID) != "" && strings.TrimSpace(statusResp.BundleID) != v.cfg.BundleID {
 		return nil, fmt.Errorf("unexpected app store status bundleId %q", statusResp.BundleID)
 	}
-	if env := strings.TrimSpace(statusResp.Environment); env != "" && env != "Production" && env != "Sandbox" {
-		return nil, fmt.Errorf("unsupported app store status environment %q", env)
+	respEnv := strings.TrimSpace(statusResp.Environment)
+	if respEnv != expectedEnv {
+		return nil, fmt.Errorf("app store status environment %q does not match queried %s endpoint", statusResp.Environment, expectedEnv)
 	}
 
+	now := v.clock.Now()
 	var latest *VerifiedTransaction
 	for _, group := range statusResp.Data {
 		for _, item := range group.LastTransactions {
@@ -246,26 +262,60 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 			if strings.TrimSpace(item.SignedTransactionInfo) == "" {
 				continue
 			}
-			tx, err := v.VerifySignedTransaction(ctx, item.SignedTransactionInfo)
+			if item.Status < 1 || item.Status > 5 {
+				return nil, fmt.Errorf("unsupported app store subscription status %d", item.Status)
+			}
+			tx, expiresAt, txGraceAt, err := v.verifySignedTransactionDetails(item.SignedTransactionInfo)
 			if err != nil {
 				return nil, err
 			}
 			if tx.OriginalTransactionID != origTxID {
 				continue
 			}
+			if tx.Environment != expectedEnv {
+				return nil, fmt.Errorf("app store transaction environment %q does not match %s", tx.Environment, expectedEnv)
+			}
+
+			var renewalGrace time.Time
 			if strings.TrimSpace(item.SignedRenewalInfo) != "" {
-				graceUntil, renewalOrigTxID, err := v.verifyRenewalInfo(item.SignedRenewalInfo)
+				var renewalOrigTxID, renewalEnv string
+				renewalGrace, renewalOrigTxID, renewalEnv, err = v.verifyRenewalInfo(item.SignedRenewalInfo)
 				if err != nil {
 					return nil, err
 				}
 				if renewalOrigTxID != "" && renewalOrigTxID != origTxID {
 					return nil, errors.New("app store renewal info originalTransactionId mismatch")
 				}
-				if graceUntil.After(tx.EntitledUntil) {
-					tx.EntitledUntil = graceUntil
+				if renewalEnv != expectedEnv {
+					return nil, fmt.Errorf("app store renewal environment %q does not match %s", renewalEnv, expectedEnv)
 				}
 			}
-			if latest == nil || tx.EntitledUntil.After(latest.EntitledUntil) {
+
+			switch {
+			case item.Status == 5 || tx.Revoked:
+				tx.Revoked = true
+				tx.EntitledUntil = time.Time{}
+			case item.Status == 4:
+				tx.Revoked = false
+				tx.EntitledUntil = expiresAt
+				grace := maxTime(txGraceAt, renewalGrace)
+				if grace.After(now) && grace.After(tx.EntitledUntil) {
+					tx.EntitledUntil = grace
+				}
+			case item.Status == 2 || item.Status == 3:
+				tx.Revoked = false
+				tx.EntitledUntil = expiresAt
+				if tx.EntitledUntil.After(now) {
+					tx.EntitledUntil = now
+				}
+			case item.Status == 1:
+				tx.Revoked = false
+				tx.EntitledUntil = expiresAt
+			}
+
+			if latest == nil ||
+				tx.SignedDate.After(latest.SignedDate) ||
+				(tx.SignedDate.Equal(latest.SignedDate) && tx.EntitledUntil.After(latest.EntitledUntil)) {
 				latest = tx
 			}
 		}
@@ -279,7 +329,7 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 // VerifyNotificationV2 verifies an App Store Server Notifications v2
 // signedPayload JWS along with its nested signedTransactionInfo and
 // signedRenewalInfo JWS payloads.
-func (v *RealAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+func (v *RealAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPayload string) (*AppStoreNotification, error) {
 	outerBytes, err := v.verifyAppleJWS(signedPayload)
 	if err != nil {
 		return nil, err
@@ -289,6 +339,7 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedP
 		NotificationType string `json:"notificationType"`
 		Subtype          string `json:"subtype"`
 		NotificationUUID string `json:"notificationUUID"`
+		SignedDate       int64  `json:"signedDate"`
 		Data             struct {
 			BundleID              string `json:"bundleId"`
 			Environment           string `json:"environment"`
@@ -305,6 +356,30 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedP
 	if notifType == "" || notifUUID == "" {
 		return nil, errors.New("app store notification v2 missing notificationType or notificationUUID")
 	}
+	if outer.SignedDate <= 0 {
+		return nil, errors.New("app store notification v2 missing signedDate")
+	}
+	signedDate := msToTime(outer.SignedDate)
+	subtype := strings.TrimSpace(outer.Subtype)
+
+	if !isSupportedEntitlementNotificationType(notifType) {
+		if b := strings.TrimSpace(outer.Data.BundleID); b != "" && b != v.cfg.BundleID {
+			return nil, fmt.Errorf("unexpected app store notification bundleId %q", outer.Data.BundleID)
+		}
+		env := strings.TrimSpace(outer.Data.Environment)
+		if env != "" && env != "Production" && env != "Sandbox" {
+			return nil, fmt.Errorf("unsupported app store notification environment %q", outer.Data.Environment)
+		}
+		return &AppStoreNotification{
+			NotificationType: notifType,
+			Subtype:          subtype,
+			NotificationUUID: notifUUID,
+			Environment:      env,
+			SignedDate:       signedDate,
+			Ignored:          true,
+		}, nil
+	}
+
 	if strings.TrimSpace(outer.Data.BundleID) != v.cfg.BundleID {
 		return nil, fmt.Errorf("unexpected app store notification bundleId %q", outer.Data.BundleID)
 	}
@@ -312,52 +387,90 @@ func (v *RealAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedP
 	if env != "Production" && env != "Sandbox" {
 		return nil, fmt.Errorf("unsupported app store notification environment %q", outer.Data.Environment)
 	}
-
-	var tx *VerifiedTransaction
-	if strings.TrimSpace(outer.Data.SignedTransactionInfo) != "" {
-		tx, err = v.VerifySignedTransaction(ctx, outer.Data.SignedTransactionInfo)
-		if err != nil {
-			return nil, fmt.Errorf("verify notification signedTransactionInfo: %w", err)
-		}
-		if tx.Environment != env {
-			return nil, errors.New("app store notification environment mismatch with transaction")
-		}
+	if strings.TrimSpace(outer.Data.SignedTransactionInfo) == "" {
+		return nil, errors.New("app store notification v2 missing signedTransactionInfo")
 	}
 
+	tx, expiresAt, txGraceAt, err := v.verifySignedTransactionDetails(outer.Data.SignedTransactionInfo)
+	if err != nil {
+		return nil, fmt.Errorf("verify notification signedTransactionInfo: %w", err)
+	}
+	if tx.Environment != env {
+		return nil, errors.New("app store notification environment mismatch with transaction")
+	}
+
+	var renewalGrace time.Time
 	if strings.TrimSpace(outer.Data.SignedRenewalInfo) != "" {
-		graceUntil, renewalOrigTxID, err := v.verifyRenewalInfo(outer.Data.SignedRenewalInfo)
+		var renewalOrigTxID, renewalEnv string
+		renewalGrace, renewalOrigTxID, renewalEnv, err = v.verifyRenewalInfo(outer.Data.SignedRenewalInfo)
 		if err != nil {
 			return nil, fmt.Errorf("verify notification signedRenewalInfo: %w", err)
 		}
-		if tx != nil {
-			if renewalOrigTxID != "" && renewalOrigTxID != tx.OriginalTransactionID {
-				return nil, errors.New("app store notification renewal originalTransactionId mismatch")
-			}
-			if graceUntil.After(tx.EntitledUntil) {
-				tx.EntitledUntil = graceUntil
-			}
+		if renewalOrigTxID != "" && renewalOrigTxID != tx.OriginalTransactionID {
+			return nil, errors.New("app store notification renewal originalTransactionId mismatch")
+		}
+		if renewalEnv != env {
+			return nil, errors.New("app store notification environment mismatch with renewal info")
 		}
 	}
 
-	if tx != nil {
-		now := v.clock.Now()
-		switch notifType {
-		case "REFUND", "REVOKE":
-			tx.Revoked = true
-		case "EXPIRED", "GRACE_PERIOD_EXPIRED":
-			if tx.EntitledUntil.IsZero() || !now.Before(tx.EntitledUntil) {
-				tx.Revoked = true
+	now := v.clock.Now()
+	switch {
+	case notifType == "REFUND" || notifType == "REVOKE" || tx.Revoked:
+		tx.Revoked = true
+		tx.EntitledUntil = time.Time{}
+	case notifType == "EXPIRED" || notifType == "GRACE_PERIOD_EXPIRED":
+		expiry := maxTime(expiresAt, maxTime(txGraceAt, renewalGrace))
+		if expiry.After(now) {
+			expiry = now
+		}
+		tx.EntitledUntil = expiry
+		tx.Revoked = false
+	case notifType == "DID_FAIL_TO_RENEW":
+		tx.EntitledUntil = expiresAt
+		if subtype == "GRACE_PERIOD" {
+			grace := maxTime(txGraceAt, renewalGrace)
+			if grace.After(now) && grace.After(tx.EntitledUntil) {
+				tx.EntitledUntil = grace
 			}
 		}
+		tx.Revoked = false
+	default:
+		tx.EntitledUntil = expiresAt
+		grace := maxTime(txGraceAt, renewalGrace)
+		if grace.After(now) && grace.After(tx.EntitledUntil) {
+			tx.EntitledUntil = grace
+		}
+		tx.Revoked = false
 	}
 
 	return &AppStoreNotification{
 		NotificationType: notifType,
-		Subtype:          strings.TrimSpace(outer.Subtype),
+		Subtype:          subtype,
 		NotificationUUID: notifUUID,
 		Environment:      env,
+		SignedDate:       signedDate,
 		Transaction:      tx,
 	}, nil
+}
+
+func isSupportedEntitlementNotificationType(notifType string) bool {
+	switch notifType {
+	case "SUBSCRIBED",
+		"DID_RENEW",
+		"DID_CHANGE_RENEWAL_STATUS",
+		"DID_FAIL_TO_RENEW",
+		"GRACE_PERIOD_EXPIRED",
+		"EXPIRED",
+		"REVOKE",
+		"REFUND",
+		"OFFER_REDEEMED",
+		"RENEWAL_EXTENDED",
+		"REFUND_REVERSED":
+		return true
+	default:
+		return false
+	}
 }
 
 type appStoreStatusResponse struct {
@@ -421,10 +534,10 @@ func (v *RealAppStoreVerifier) fetchSubscriptionStatus(
 	return &parsed, true, nil
 }
 
-func (v *RealAppStoreVerifier) verifyRenewalInfo(signedRenewalJWS string) (time.Time, string, error) {
+func (v *RealAppStoreVerifier) verifyRenewalInfo(signedRenewalJWS string) (time.Time, string, string, error) {
 	payloadBytes, err := v.verifyAppleJWS(signedRenewalJWS)
 	if err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, "", "", err
 	}
 	var claims struct {
 		OriginalTransactionID  string `json:"originalTransactionId"`
@@ -432,17 +545,13 @@ func (v *RealAppStoreVerifier) verifyRenewalInfo(signedRenewalJWS string) (time.
 		GracePeriodExpiresDate int64  `json:"gracePeriodExpiresDate"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return time.Time{}, "", fmt.Errorf("decode app store renewal info: %w", err)
+		return time.Time{}, "", "", fmt.Errorf("decode app store renewal info: %w", err)
 	}
 	env := strings.TrimSpace(claims.Environment)
-	if env != "" && env != "Production" && env != "Sandbox" {
-		return time.Time{}, "", fmt.Errorf("unsupported app store renewal environment %q", claims.Environment)
+	if env != "Production" && env != "Sandbox" {
+		return time.Time{}, "", "", fmt.Errorf("unsupported app store renewal environment %q", claims.Environment)
 	}
-	var graceUntil time.Time
-	if claims.GracePeriodExpiresDate > 0 {
-		graceUntil = time.UnixMilli(claims.GracePeriodExpiresDate).UTC()
-	}
-	return graceUntil, strings.TrimSpace(claims.OriginalTransactionID), nil
+	return msToTime(claims.GracePeriodExpiresDate), strings.TrimSpace(claims.OriginalTransactionID), env, nil
 }
 
 func (v *RealAppStoreVerifier) mintServerAPIJWT() (string, error) {
@@ -492,8 +601,8 @@ func (v *RealAppStoreVerifier) verifyAppleJWS(signedJWS string) ([]byte, error) 
 	if header.Alg != "ES256" {
 		return nil, fmt.Errorf("unsupported apple JWS alg %q", header.Alg)
 	}
-	if len(header.X5c) == 0 {
-		return nil, errors.New("missing apple JWS x5c certificate chain")
+	if len(header.X5c) != 3 {
+		return nil, fmt.Errorf("expected 3 apple JWS x5c certificates, got %d", len(header.X5c))
 	}
 
 	certs := make([]*x509.Certificate, 0, len(header.X5c))
@@ -510,17 +619,47 @@ func (v *RealAppStoreVerifier) verifyAppleJWS(signedJWS string) ([]byte, error) 
 	}
 
 	leaf := certs[0]
-	intermediates := x509.NewCertPool()
-	for _, c := range certs[1:] {
-		intermediates.AddCert(c)
+	intermediate := certs[1]
+	if !certHasExtensionOID(leaf, appleAppStoreSigningOID) {
+		return nil, errors.New("apple JWS leaf certificate missing App Store signing extension OID")
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{
+	if !certHasExtensionOID(intermediate, appleWWDROID) {
+		return nil, errors.New("apple JWS intermediate certificate missing Apple WWDR extension OID")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("decode apple JWS payload: %w", err)
+	}
+	verifyTime := v.clock.Now()
+	var dateClaim struct {
+		SignedDate int64 `json:"signedDate"`
+	}
+	if json.Unmarshal(payloadBytes, &dateClaim) == nil && dateClaim.SignedDate > 0 {
+		verifyTime = msToTime(dateClaim.SignedDate)
+	}
+
+	intermediates := x509.NewCertPool()
+	intermediates.AddCert(certs[1])
+	intermediates.AddCert(certs[2])
+	chains, err := leaf.Verify(x509.VerifyOptions{
 		Roots:         v.rootCAs,
 		Intermediates: intermediates,
-		CurrentTime:   v.clock.Now(),
+		CurrentTime:   verifyTime,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("verify apple JWS x5c chain: %w", err)
+	}
+	verifiedViaIntermediate := false
+	for _, chain := range chains {
+		if len(chain) >= 2 && bytes.Equal(chain[1].Raw, intermediate.Raw) {
+			verifiedViaIntermediate = true
+			break
+		}
+	}
+	if !verifiedViaIntermediate {
+		return nil, errors.New("apple JWS x5c leaf did not verify through intermediate certificate")
 	}
 
 	ecPub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
@@ -543,9 +682,31 @@ func (v *RealAppStoreVerifier) verifyAppleJWS(signedJWS string) ([]byte, error) 
 		return nil, errors.New("apple JWS signature verification failed")
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("decode apple JWS payload: %w", err)
-	}
 	return payloadBytes, nil
+}
+
+func certHasExtensionOID(cert *x509.Certificate, oid asn1.ObjectIdentifier) bool {
+	if cert == nil {
+		return false
+	}
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(oid) {
+			return true
+		}
+	}
+	return false
+}
+
+func msToTime(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

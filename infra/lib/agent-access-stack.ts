@@ -3,12 +3,14 @@ import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as sns from 'aws-cdk-lib/aws-sns';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
 
@@ -20,7 +22,7 @@ export interface AgentAccessStackProps extends cdk.StackProps {
   readonly certificateArn?: string;
   /**
    * Optional container image override (primarily for tests).
-   * When omitted, builds from ../relay/Dockerfile if present, otherwise uses RelayImageUri parameter.
+   * When omitted, builds from ../relay/Dockerfile.
    */
   readonly relayImage?: ecs.ContainerImage;
 }
@@ -31,6 +33,7 @@ export class AgentAccessStack extends cdk.Stack {
   public readonly service: ecs.FargateService;
   public readonly loadBalancer: elbv2.ApplicationLoadBalancer;
   public readonly logGroup: logs.LogGroup;
+  public readonly alertTopic: sns.Topic;
 
   public override get availabilityZones(): string[] {
     if (cdk.Token.isUnresolved(this.region)) {
@@ -65,8 +68,10 @@ export class AgentAccessStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
-    // Generic sparse GSIs supporting apple_sub (GSI1), original_tx_id (GSI2),
-    // and user_id active requests (GSI3) in single-table DynamoDB layout.
+    // Generic sparse GSIs in single-table DynamoDB layout:
+    // - GSI1: non-terminal requests (scheduler scan) and user-owned tokens / orig_tx mappings
+    // - GSI2: device lookup by device_id and per-user active requests
+    // - GSI3: sparse per-user request lookups (all requests for account deletion cleanup)
     table.addGlobalSecondaryIndex({
       indexName: 'GSI1',
       partitionKey: { name: 'gsi1_pk', type: dynamodb.AttributeType.STRING },
@@ -96,6 +101,7 @@ export class AgentAccessStack extends cdk.Stack {
 
     const cluster = new ecs.Cluster(this, 'RelayCluster', {
       vpc,
+      containerInsightsV2: ecs.ContainerInsights.ENHANCED,
     });
     this.cluster = cluster;
 
@@ -109,12 +115,17 @@ export class AgentAccessStack extends cdk.Stack {
     });
     table.grantReadWriteData(taskDefinition.taskRole);
 
-    const repoRoot = path.resolve(__dirname, '..', '..');
-    const hasRelayDockerfile = fs.existsSync(path.join(repoRoot, 'relay', 'Dockerfile'));
     let containerImage: ecs.ContainerImage;
     if (props?.relayImage) {
       containerImage = props.relayImage;
-    } else if (hasRelayDockerfile) {
+    } else {
+      const repoRoot = path.resolve(__dirname, '..', '..');
+      const dockerfilePath = path.join(repoRoot, 'relay', 'Dockerfile');
+      if (!fs.existsSync(dockerfilePath)) {
+        throw new Error(
+          `relay/Dockerfile not found at ${dockerfilePath}; pass props.relayImage or provide relay/Dockerfile.`,
+        );
+      }
       containerImage = ecs.ContainerImage.fromAsset(repoRoot, {
         file: 'relay/Dockerfile',
         platform: ecrAssets.Platform.LINUX_ARM64,
@@ -139,13 +150,6 @@ export class AgentAccessStack extends cdk.Stack {
           'web/**',
         ],
       });
-    } else {
-      const relayImageUriParam = new cdk.CfnParameter(this, 'RelayImageUri', {
-        type: 'String',
-        default: 'public.ecr.aws/docker/library/scratch:latest',
-        description: 'Container image URI for the Agent Access relay service.',
-      });
-      containerImage = ecs.ContainerImage.fromRegistry(relayImageUriParam.valueAsString);
     }
 
     const ssmSecretMappings: Array<{ envName: string; id: string; parameterName: string }> = [
@@ -264,20 +268,27 @@ export class AgentAccessStack extends cdk.Stack {
       open: false,
     });
 
+    const alertTopic = new sns.Topic(this, 'AlertTopic', {
+      displayName: 'Agent Access Relay Alerts',
+    });
+    this.alertTopic = alertTopic;
+    const snsAlarmAction = new cwActions.SnsAction(alertTopic);
+
     // CloudWatch Alarms
-    new cloudwatch.Alarm(this, 'EcsRunningTasksLowAlarm', {
-      alarmDescription: 'Alerts when zero ECS relay tasks report CPU metrics (running task count < 1).',
-      metric: service.metricCpuUtilization({
+    const ecsRunningTasksLowAlarm = new cloudwatch.Alarm(this, 'EcsRunningTasksLowAlarm', {
+      alarmDescription: 'Alerts when ECS running task count drops below 1.',
+      metric: service.metric('RunningTaskCount', {
         period: cdk.Duration.minutes(1),
-        statistic: 'SampleCount',
+        statistic: 'Minimum',
       }),
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
       evaluationPeriods: 2,
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
     });
+    ecsRunningTasksLowAlarm.addAlarmAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'AlbElb5xxAlarm', {
+    const albElb5xxAlarm = new cloudwatch.Alarm(this, 'AlbElb5xxAlarm', {
       alarmDescription: 'Alerts when ALB emits >= 5 ELB 5XX responses in 5 minutes.',
       metric: alb.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
         period: cdk.Duration.minutes(5),
@@ -288,8 +299,9 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    albElb5xxAlarm.addAlarmAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'AlbTarget5xxAlarm', {
+    const albTarget5xxAlarm = new cloudwatch.Alarm(this, 'AlbTarget5xxAlarm', {
       alarmDescription: 'Alerts when relay targets emit >= 5 HTTP 5XX responses in 5 minutes.',
       metric: alb.metrics.httpCodeTarget(elbv2.HttpCodeTarget.TARGET_5XX_COUNT, {
         period: cdk.Duration.minutes(5),
@@ -300,8 +312,9 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    albTarget5xxAlarm.addAlarmAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'DynamoReadThrottleAlarm', {
+    const dynamoReadThrottleAlarm = new cloudwatch.Alarm(this, 'DynamoReadThrottleAlarm', {
       alarmDescription: 'Alerts on DynamoDB read throttle events.',
       metric: table.metric('ReadThrottleEvents', {
         period: cdk.Duration.minutes(5),
@@ -312,8 +325,9 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    dynamoReadThrottleAlarm.addAlarmAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'DynamoWriteThrottleAlarm', {
+    const dynamoWriteThrottleAlarm = new cloudwatch.Alarm(this, 'DynamoWriteThrottleAlarm', {
       alarmDescription: 'Alerts on DynamoDB write throttle events.',
       metric: table.metric('WriteThrottleEvents', {
         period: cdk.Duration.minutes(5),
@@ -324,16 +338,17 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    dynamoWriteThrottleAlarm.addAlarmAction(snsAlarmAction);
 
     const apnsErrorFilter = new logs.MetricFilter(this, 'ApnsErrorMetricFilter', {
       logGroup,
       metricNamespace: 'AgentAccess/Relay',
       metricName: 'ApnsErrorCount',
-      filterPattern: logs.FilterPattern.literal('"apns_error"'),
+      filterPattern: logs.FilterPattern.stringValue('$.event', '=', 'apns_error'),
       metricValue: '1',
     });
 
-    new cloudwatch.Alarm(this, 'ApnsErrorAlarm', {
+    const apnsErrorAlarm = new cloudwatch.Alarm(this, 'ApnsErrorAlarm', {
       alarmDescription: 'Alerts when >= 3 apns_error structured log events occur in 5 minutes.',
       metric: apnsErrorFilter.metric({
         period: cdk.Duration.minutes(5),
@@ -344,16 +359,17 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    apnsErrorAlarm.addAlarmAction(snsAlarmAction);
 
     const appleVerifyErrorFilter = new logs.MetricFilter(this, 'AppleVerifyErrorMetricFilter', {
       logGroup,
       metricNamespace: 'AgentAccess/Relay',
       metricName: 'AppleVerifyErrorCount',
-      filterPattern: logs.FilterPattern.literal('"apple_verify_error"'),
+      filterPattern: logs.FilterPattern.stringValue('$.event', '=', 'apple_verify_error'),
       metricValue: '1',
     });
 
-    new cloudwatch.Alarm(this, 'AppleVerifyErrorAlarm', {
+    const appleVerifyErrorAlarm = new cloudwatch.Alarm(this, 'AppleVerifyErrorAlarm', {
       alarmDescription: 'Alerts when >= 3 apple_verify_error structured log events occur in 5 minutes.',
       metric: appleVerifyErrorFilter.metric({
         period: cdk.Duration.minutes(5),
@@ -364,6 +380,7 @@ export class AgentAccessStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    appleVerifyErrorAlarm.addAlarmAction(snsAlarmAction);
 
     new cdk.CfnOutput(this, 'LoadBalancerDnsName', {
       value: alb.loadBalancerDnsName,
@@ -379,6 +396,9 @@ export class AgentAccessStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, 'LogGroupName', {
       value: logGroup.logGroupName,
+    });
+    new cdk.CfnOutput(this, 'AlertTopicArn', {
+      value: alertTopic.topicArn,
     });
   }
 }

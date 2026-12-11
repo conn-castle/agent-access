@@ -24,9 +24,11 @@ type MemoryStore struct {
 	mu sync.RWMutex
 
 	accounts      map[string]*AccountRecord
-	appleSubjects map[string]string         // appleSubject -> userID
-	transactions  map[string]string         // originalTransactionID -> userID
-	tokens        map[string]*AuthPrincipal // hex(sha256(token)) -> principal
+	appleSubjects map[string]string              // appleSubject -> userID
+	chains        map[string]*EntitlementChain   // originalTransactionID -> chain
+	userChains    map[string]map[string]struct{} // userID -> set of originalTransactionID
+	notifications map[string]time.Time           // notificationUUID -> ttl
+	tokens        map[string]*AuthPrincipal      // hex(sha256(token)) -> principal
 	devices       map[string]*StoredDevice
 	hosts         map[string]*StoredHost
 	pairings      map[string]*PairingSession
@@ -34,11 +36,15 @@ type MemoryStore struct {
 	readyAt       map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
 }
 
+const entitlementRequeryRetryBackoff = 10 * time.Second
+
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		accounts:      make(map[string]*AccountRecord),
 		appleSubjects: make(map[string]string),
-		transactions:  make(map[string]string),
+		chains:        make(map[string]*EntitlementChain),
+		userChains:    make(map[string]map[string]struct{}),
+		notifications: make(map[string]time.Time),
 		tokens:        make(map[string]*AuthPrincipal),
 		devices:       make(map[string]*StoredDevice),
 		hosts:         make(map[string]*StoredHost),
@@ -131,6 +137,7 @@ func (s *MemoryStore) EnsureAccount(_ context.Context, userID string, entitledUn
 	if acct, ok := s.accounts[userID]; ok {
 		if !acct.EntitledUntil.Equal(entitledUntil) {
 			acct.LastRequeriedUntil = 0
+			acct.LastRequeryAt = time.Time{}
 		}
 		acct.EntitledUntil = entitledUntil
 		return nil
@@ -173,6 +180,7 @@ func (s *MemoryStore) SetAccountEntitlement(_ context.Context, userID string, en
 	}
 	if !acct.EntitledUntil.Equal(entitledUntil) {
 		acct.LastRequeriedUntil = 0
+		acct.LastRequeryAt = time.Time{}
 	}
 	acct.EntitledUntil = entitledUntil
 	return nil
@@ -206,9 +214,17 @@ func (s *MemoryStore) DeleteAccount(_ context.Context, userID string) error {
 	if acct.AppleSubject != "" {
 		delete(s.appleSubjects, acct.AppleSubject)
 	}
-	for txID, uid := range s.transactions {
-		if uid == userID {
-			delete(s.transactions, txID)
+	if owned := s.userChains[userID]; owned != nil {
+		for txID := range owned {
+			if ch, ok := s.chains[txID]; ok && ch.OwnerUserID == userID {
+				delete(s.chains, txID)
+			}
+		}
+		delete(s.userChains, userID)
+	}
+	for txID, ch := range s.chains {
+		if ch.OwnerUserID == userID {
+			delete(s.chains, txID)
 		}
 	}
 	for k, p := range s.tokens {
@@ -316,14 +332,37 @@ func (s *MemoryStore) SignInWithApple(
 	return userID, devRec, token, entitlementStatus(acct.EntitledUntil, now), nil
 }
 
+func (s *MemoryStore) recomputeAccountEntitlementLocked(userID string) {
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return
+	}
+	var owned []*EntitlementChain
+	for txID := range s.userChains[userID] {
+		if ch := s.chains[txID]; ch != nil && ch.OwnerUserID == userID {
+			owned = append(owned, ch)
+		}
+	}
+	bestTxID, bestUntil, chainLastRequeried := recomputeEntitlementFromChains(owned, acct.OriginalTransactionID)
+	if bestUntil.Unix() != acct.EntitledUntil.Unix() {
+		acct.LastRequeriedUntil = chainLastRequeried
+		acct.LastRequeryAt = time.Time{}
+	}
+	acct.EntitledUntil = bestUntil
+	acct.OriginalTransactionID = bestTxID
+}
+
 func (s *MemoryStore) VerifyOrRestoreEntitlement(
 	_ context.Context,
 	userID, originalTxID, appAccountToken string,
 	entitledUntil time.Time,
+	revoked bool,
+	signedDate time.Time,
 	allowTransfer bool,
 	now time.Time,
 ) (*pb.EntitlementStatus, error) {
-	if strings.TrimSpace(originalTxID) == "" {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if originalTxID == "" {
 		return nil, ErrInvalidState
 	}
 	appAccountToken = strings.TrimSpace(appAccountToken)
@@ -336,32 +375,72 @@ func (s *MemoryStore) VerifyOrRestoreEntitlement(
 		return nil, ErrNotFound
 	}
 
-	boundUserID, bound := s.transactions[originalTxID]
+	existing := s.chains[originalTxID]
+	bound := existing != nil
+	boundUserID := ""
+	if bound {
+		boundUserID = existing.OwnerUserID
+	}
+
 	if !allowTransfer {
 		if bound && boundUserID != userID {
 			return nil, ErrConflict
 		}
-		if appAccountToken != "" && !strings.EqualFold(appAccountToken, userID) {
-			if !bound || boundUserID != userID {
+		if !bound || boundUserID != userID {
+			if appAccountToken == "" {
+				return nil, ErrInvalidState
+			}
+			if !strings.EqualFold(appAccountToken, userID) {
 				return nil, ErrConflict
 			}
 		}
-	} else if bound && boundUserID != userID {
-		if priorAcct, ok := s.accounts[boundUserID]; ok {
-			priorAcct.EntitledUntil = time.Time{}
-			priorAcct.OriginalTransactionID = ""
-			priorAcct.LastRequeriedUntil = 0
-			priorAcct.LastRequeryAt = time.Time{}
-		}
 	}
 
-	s.transactions[originalTxID] = userID
-	acct.OriginalTransactionID = originalTxID
-	if entitledUntil.After(acct.EntitledUntil) {
-		acct.EntitledUntil = entitledUntil
-		acct.LastRequeriedUntil = 0
+	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, true)
+	if !changed {
+		if bound && boundUserID != userID {
+			return nil, ErrConflict
+		}
+		return entitlementStatus(acct.EntitledUntil, now), nil
 	}
+
+	if bound && boundUserID != userID {
+		if set := s.userChains[boundUserID]; set != nil {
+			delete(set, originalTxID)
+			if len(set) == 0 {
+				delete(s.userChains, boundUserID)
+			}
+		}
+		s.chains[originalTxID] = updated
+		if s.userChains[userID] == nil {
+			s.userChains[userID] = make(map[string]struct{})
+		}
+		s.userChains[userID][originalTxID] = struct{}{}
+		s.recomputeAccountEntitlementLocked(boundUserID)
+	} else {
+		s.chains[originalTxID] = updated
+		if s.userChains[userID] == nil {
+			s.userChains[userID] = make(map[string]struct{})
+		}
+		s.userChains[userID][originalTxID] = struct{}{}
+	}
+
+	s.recomputeAccountEntitlementLocked(userID)
 	return entitlementStatus(acct.EntitledUntil, now), nil
+}
+
+func (s *MemoryStore) GetEntitlementChain(_ context.Context, originalTxID string) (*EntitlementChain, error) {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if originalTxID == "" {
+		return nil, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ch, ok := s.chains[originalTxID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneChain(ch), nil
 }
 
 func (s *MemoryStore) GetEntitlementStatus(_ context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error) {
@@ -384,14 +463,18 @@ func (s *MemoryStore) GetUserOriginalTransactionID(_ context.Context, userID str
 		return "", ErrNotFound
 	}
 	if acct.OriginalTransactionID != "" {
-		return acct.OriginalTransactionID, nil
-	}
-	for txID, uid := range s.transactions {
-		if uid == userID {
-			return txID, nil
+		if ch := s.chains[acct.OriginalTransactionID]; ch == nil || (ch.OwnerUserID == userID && !ch.Revoked) {
+			return acct.OriginalTransactionID, nil
 		}
 	}
-	return "", nil
+	var owned []*EntitlementChain
+	for txID := range s.userChains[userID] {
+		if ch := s.chains[txID]; ch != nil && ch.OwnerUserID == userID {
+			owned = append(owned, ch)
+		}
+	}
+	bestTxID, _, _ := recomputeEntitlementFromChains(owned, acct.OriginalTransactionID)
+	return bestTxID, nil
 }
 
 func (s *MemoryStore) TryClaimEntitlementRequery(_ context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error) {
@@ -415,12 +498,42 @@ func (s *MemoryStore) TryClaimEntitlementRequery(_ context.Context, userID strin
 	if acct.LastRequeriedUntil == expiredUnix {
 		return false, nil
 	}
+	if !acct.LastRequeryAt.IsZero() && now.Before(acct.LastRequeryAt.Add(entitlementRequeryRetryBackoff)) {
+		return false, nil
+	}
 	acct.LastRequeriedUntil = expiredUnix
 	acct.LastRequeryAt = now
+	if acct.OriginalTransactionID != "" {
+		if ch := s.chains[acct.OriginalTransactionID]; ch != nil && ch.OwnerUserID == userID {
+			ch.LastRequeriedUntil = expiredUnix
+		}
+	}
 	return true, nil
 }
 
-func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, now time.Time) (*pb.EntitlementStatus, error) {
+func (s *MemoryStore) ReleaseEntitlementRequeryClaim(_ context.Context, userID string, expiredUntil time.Time, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	expiredUnix := expiredUntil.Unix()
+	if expiredUnix <= 0 || acct.EntitledUntil.Unix() != expiredUnix || acct.LastRequeriedUntil != expiredUnix {
+		return nil
+	}
+	acct.LastRequeriedUntil = 0
+	acct.LastRequeryAt = now
+	if acct.OriginalTransactionID != "" {
+		if ch := s.chains[acct.OriginalTransactionID]; ch != nil && ch.OwnerUserID == userID && ch.LastRequeriedUntil == expiredUnix {
+			ch.LastRequeriedUntil = 0
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, signedDate time.Time, now time.Time) (*pb.EntitlementStatus, error) {
 	originalTxID = strings.TrimSpace(originalTxID)
 	if userID == "" && originalTxID == "" {
 		return nil, ErrInvalidState
@@ -429,36 +542,65 @@ func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, original
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var existing *EntitlementChain
+	if originalTxID != "" {
+		existing = s.chains[originalTxID]
+	}
 	if userID == "" {
-		boundUserID, ok := s.transactions[originalTxID]
-		if !ok {
+		if existing == nil {
 			return nil, ErrNotFound
 		}
-		userID = boundUserID
+		userID = existing.OwnerUserID
 	}
 	acct, ok := s.accounts[userID]
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if originalTxID != "" {
-		if boundUserID, bound := s.transactions[originalTxID]; bound && boundUserID != userID {
-			return nil, ErrConflict
-		}
-		s.transactions[originalTxID] = userID
-		if acct.OriginalTransactionID == "" {
-			acct.OriginalTransactionID = originalTxID
-		}
-	}
-	if revoked {
-		acct.EntitledUntil = time.Time{}
-		acct.LastRequeriedUntil = 0
-	} else {
-		if entitledUntil.Unix() != acct.EntitledUntil.Unix() {
+	if originalTxID == "" {
+		if revoked {
+			acct.EntitledUntil = time.Time{}
 			acct.LastRequeriedUntil = 0
+			acct.LastRequeryAt = time.Time{}
+		} else {
+			if entitledUntil.Unix() != acct.EntitledUntil.Unix() {
+				acct.LastRequeriedUntil = 0
+				acct.LastRequeryAt = time.Time{}
+			}
+			acct.EntitledUntil = entitledUntil
 		}
-		acct.EntitledUntil = entitledUntil
+		return entitlementStatus(acct.EntitledUntil, now), nil
 	}
+
+	if existing != nil && existing.OwnerUserID != userID {
+		return nil, ErrConflict
+	}
+
+	updated, changed := applyChainEntitlementUpdate(existing, userID, originalTxID, entitledUntil, revoked, signedDate, false)
+	if !changed {
+		return entitlementStatus(acct.EntitledUntil, now), nil
+	}
+	s.chains[originalTxID] = updated
+	if s.userChains[userID] == nil {
+		s.userChains[userID] = make(map[string]struct{})
+	}
+	s.userChains[userID][originalTxID] = struct{}{}
+
+	s.recomputeAccountEntitlementLocked(userID)
 	return entitlementStatus(acct.EntitledUntil, now), nil
+}
+
+func (s *MemoryStore) RecordNotificationUUID(_ context.Context, notificationUUID string, ttl time.Time) (bool, error) {
+	notificationUUID = strings.TrimSpace(notificationUUID)
+	if notificationUUID == "" {
+		return false, ErrInvalidState
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.notifications[notificationUUID]; exists {
+		return false, nil
+	}
+	s.notifications[notificationUUID] = ttl
+	return true, nil
 }
 
 func (s *MemoryStore) CreateUserSession(_ context.Context, userID string, tokenHash []byte) error {
@@ -483,6 +625,24 @@ func (s *MemoryStore) LookupToken(_ context.Context, tokenHash []byte) (*AuthPri
 	defer s.mu.RUnlock()
 	p, ok := s.tokens[tokenKey(tokenHash)]
 	if !ok {
+		return nil, ErrUnauthorized
+	}
+	if _, ok := s.accounts[p.UserID]; !ok {
+		return nil, ErrUnauthorized
+	}
+	switch p.Kind {
+	case PrincipalUser:
+	case PrincipalDevice:
+		d, ok := s.devices[p.DeviceID]
+		if !ok || d.UserID != p.UserID {
+			return nil, ErrUnauthorized
+		}
+	case PrincipalHost:
+		h, ok := s.hosts[p.HostID]
+		if !ok || h.UserID != p.UserID {
+			return nil, ErrUnauthorized
+		}
+	default:
 		return nil, ErrUnauthorized
 	}
 	cp := *p
@@ -541,10 +701,13 @@ func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID,
 	return nil
 }
 
-func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, deviceID string) error {
+func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, deviceID, expectedToken string) error {
+	if strings.TrimSpace(expectedToken) == "" {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if dev, ok := s.devices[deviceID]; ok {
+	if dev, ok := s.devices[deviceID]; ok && dev.APNSToken == expectedToken {
 		dev.APNSToken = ""
 	}
 	return nil

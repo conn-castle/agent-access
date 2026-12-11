@@ -27,16 +27,32 @@ import (
 // UpdateExpression, ReturnValues, Query pagination, Batch operations, and
 // atomic TransactWriteItems with CancellationReasons.
 type memDynamoDB struct {
-	mu        sync.Mutex
-	tableName string
-	items     map[string]map[string]types.AttributeValue // pk + "\x00" + sk -> item
-	queryPage int                                        // optional page cap for testing pagination
+	mu          sync.Mutex
+	tableName   string
+	items       map[string]map[string]types.AttributeValue // pk + "\x00" + sk -> item
+	queryPage   int                                        // optional page cap for testing pagination
+	lagGSIs     bool
+	gsiSnapshot map[string]map[string]types.AttributeValue
 }
 
 func newMemDynamoDB(tableName string) *memDynamoDB {
 	return &memDynamoDB{
 		tableName: tableName,
 		items:     make(map[string]map[string]types.AttributeValue),
+	}
+}
+
+func (m *memDynamoDB) setGSILag(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lagGSIs = enabled
+	if enabled {
+		m.gsiSnapshot = make(map[string]map[string]types.AttributeValue, len(m.items))
+		for k, v := range m.items {
+			m.gsiSnapshot[k] = cloneItem(v)
+		}
+	} else {
+		m.gsiSnapshot = nil
 	}
 }
 
@@ -214,8 +230,13 @@ func (m *memDynamoDB) Query(_ context.Context, params *dynamodb.QueryInput, _ ..
 		return nil, err
 	}
 
+	source := m.items
+	if indexName != "" && m.lagGSIs {
+		source = m.gsiSnapshot
+	}
+
 	var matched []map[string]types.AttributeValue
-	for _, item := range m.items {
+	for _, item := range source {
 		p := attrString(item[pkAttr])
 		if p == "" || p != pkVal {
 			continue
@@ -923,13 +944,13 @@ func TestDynamoDBStoreEntitlementVerifyRestoreRequeryAndWebhook(t *testing.T) {
 	}
 
 	t1 := now.Add(24 * time.Hour)
-	entA, err := store.VerifyOrRestoreEntitlement(ctx, userA, "tx-shared-1", userA, t1, false, now)
+	entA, err := store.VerifyOrRestoreEntitlement(ctx, userA, "tx-shared-1", userA, t1, false, now, false, now)
 	if err != nil || !entA.Active || entA.EntitledUntil != t1.Unix() {
 		t.Fatalf("verify A: ent=%+v err=%v", entA, err)
 	}
 
 	// Cross-account verify (allowTransfer=false) rejects with ErrConflict and preserves userA.
-	if _, err := store.VerifyOrRestoreEntitlement(ctx, userB, "tx-shared-1", userA, t1, false, now); !errors.Is(err, ErrConflict) {
+	if _, err := store.VerifyOrRestoreEntitlement(ctx, userB, "tx-shared-1", userA, t1, false, now, false, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on cross-account verify, got %v", err)
 	}
 	entCheckA, _ := store.GetEntitlementStatus(ctx, userA, now)
@@ -938,7 +959,7 @@ func TestDynamoDBStoreEntitlementVerifyRestoreRequeryAndWebhook(t *testing.T) {
 	}
 
 	// Cross-account restore (allowTransfer=true) atomically transfers tx-shared-1 to userB and zeros userA.
-	entB, err := store.VerifyOrRestoreEntitlement(ctx, userB, "tx-shared-1", userA, t1, true, now)
+	entB, err := store.VerifyOrRestoreEntitlement(ctx, userB, "tx-shared-1", userA, t1, false, now, true, now)
 	if err != nil || !entB.Active || entB.EntitledUntil != t1.Unix() {
 		t.Fatalf("restore B: ent=%+v err=%v", entB, err)
 	}
@@ -980,11 +1001,11 @@ func TestDynamoDBStoreEntitlementVerifyRestoreRequeryAndWebhook(t *testing.T) {
 
 	// ApplyEntitlementUpdate via originalTxID extends and then revokes.
 	t2 := expiredNow.Add(30 * 24 * time.Hour)
-	updated, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, false, expiredNow)
+	updated, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, false, expiredNow, expiredNow)
 	if err != nil || !updated.Active || updated.EntitledUntil != t2.Unix() {
 		t.Fatalf("ApplyEntitlementUpdate renew: %+v err=%v", updated, err)
 	}
-	revoked, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, true, expiredNow)
+	revoked, err := store.ApplyEntitlementUpdate(ctx, "", "tx-shared-1", t2, true, expiredNow.Add(time.Second), expiredNow)
 	if err != nil || revoked.Active || revoked.EntitledUntil != 0 {
 		t.Fatalf("ApplyEntitlementUpdate revoke: %+v err=%v", revoked, err)
 	}
@@ -1038,15 +1059,22 @@ func TestDynamoDBStoreDevicesAPNsPairingAndDeleteAccount(t *testing.T) {
 		t.Fatalf("expected APNs uniqueness on UpdateDeviceAPNsToken, got %+v, %+v", devs[0], devs[1])
 	}
 
-	// ClearDeviceAPNsToken uses GSI2 lookup by deviceID alone.
-	if err := store.ClearDeviceAPNsToken(ctx, "dev-1"); err != nil {
+	// ClearDeviceAPNsToken uses GSI2 lookup by deviceID alone and requires expectedToken match.
+	if err := store.ClearDeviceAPNsToken(ctx, "dev-1", "different-token"); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken mismatch: %v", err)
+	}
+	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-dev")
+	if devs[0].APNSToken != "apns-tok-shared" {
+		t.Fatalf("expected APNs token preserved on mismatch, got %q", devs[0].APNSToken)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, "dev-1", "apns-tok-shared"); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken: %v", err)
 	}
 	devs, _, _ = store.ListDevicesAndHosts(ctx, "user-dev")
 	if devs[0].APNSToken != "" {
 		t.Fatalf("expected cleared APNs token, got %q", devs[0].APNSToken)
 	}
-	if err := store.ClearDeviceAPNsToken(ctx, "dev-nonexistent"); err != nil {
+	if err := store.ClearDeviceAPNsToken(ctx, "dev-nonexistent", "apns-tok-shared"); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken missing device: %v", err)
 	}
 
@@ -1170,10 +1198,11 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 		t.Fatalf("expected ErrConflict on duplicate CreateRequest, got %v", err)
 	}
 
-	// Verify ttl attribute equals expires_at on AuthRequestRecord.
+	// Verify ttl attribute equals expires_at + 7 days grace on AuthRequestRecord.
 	rawReq := ddb.getRawItem(requestPK("req-1"), metaSK())
-	if ttlAV, ok := rawReq["ttl"].(*types.AttributeValueMemberN); !ok || ttlAV.Value != strconv.FormatInt(rec.ExpiresAt, 10) {
-		t.Fatalf("expected request ttl=%d, got %+v", rec.ExpiresAt, rawReq["ttl"])
+	wantTTL := rec.ExpiresAt + requestTTLGraceSeconds
+	if ttlAV, ok := rawReq["ttl"].(*types.AttributeValueMemberN); !ok || ttlAV.Value != strconv.FormatInt(wantTTL, 10) {
+		t.Fatalf("expected request ttl=%d, got %+v", wantTTL, rawReq["ttl"])
 	}
 
 	// Concurrent TryAcquireReadyLock: exactly 1 device wins, others get ErrAlreadyInProgress.
