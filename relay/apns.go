@@ -1,0 +1,388 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	apnsProductionEndpoint = "https://api.push.apple.com"
+	apnsSandboxEndpoint    = "https://api.sandbox.push.apple.com"
+	defaultAPNsTokenTTL    = 45 * time.Minute
+	minAPNsTokenTTL        = 20 * time.Minute
+	maxAPNsTokenTTL        = 60 * time.Minute
+	apnsRequestTimeout     = 10 * time.Second
+	maxTrackedPushRequests = 10000
+	trackedPushTTL         = 24 * time.Hour
+)
+
+var (
+	apnsAlertPayloadBytes = []byte(`{"aps":{"alert":{"title":"Agent Access","body":"An AI agent is waiting for authentication."},"sound":"default","interruption-level":"time-sensitive","thread-id":"auth-requests"}}`)
+	apnsClearPayloadBytes = []byte(`{"aps":{"content-available":1}}`)
+)
+
+// APNsConfig configures the persistent HTTP/2 APNs notifier.
+type APNsConfig struct {
+	Topic            string
+	TeamID           string
+	KeyID            string
+	PrivateKeyPEM    []byte
+	UseSandbox       bool
+	EndpointOverride string
+	TokenTTL         time.Duration
+	Clock            Clock
+	Logger           *slog.Logger
+	TLSClientConfig  *tls.Config
+	HTTPClient       *http.Client
+	OnUnregistered   func(ctx context.Context, deviceID string)
+}
+
+type apnsTarget struct {
+	deviceID string
+	token    string
+}
+
+type trackedPushEntry struct {
+	recordedAt time.Time
+	targets    []apnsTarget
+}
+
+// APNsNotifier implements relay.Notifier over a persistent HTTP/2 connection
+// to Apple Push Notification service.
+type APNsNotifier struct {
+	topic          string
+	teamID         string
+	keyID          string
+	privateKey     *ecdsa.PrivateKey
+	endpoint       string
+	tokenTTL       time.Duration
+	clock          Clock
+	logger         *slog.Logger
+	httpClient     *http.Client
+	onUnregistered func(ctx context.Context, deviceID string)
+
+	jwtMu       sync.Mutex
+	cachedJWT   string
+	jwtIssuedAt time.Time
+
+	targetsMu sync.Mutex
+	targets   map[string]trackedPushEntry
+}
+
+var _ Notifier = (*APNsNotifier)(nil)
+
+// NewAPNsNotifier constructs a persistent HTTP/2 APNs notifier.
+func NewAPNsNotifier(cfg APNsConfig) (*APNsNotifier, error) {
+	topic := strings.TrimSpace(cfg.Topic)
+	teamID := strings.TrimSpace(cfg.TeamID)
+	keyID := strings.TrimSpace(cfg.KeyID)
+	if topic == "" {
+		return nil, errors.New("apns topic is required")
+	}
+	if teamID == "" {
+		return nil, errors.New("apns team_id is required")
+	}
+	if keyID == "" {
+		return nil, errors.New("apns key_id is required")
+	}
+	privKey, err := parseES256PrivateKey(cfg.PrivateKeyPEM)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoint := apnsProductionEndpoint
+	if cfg.UseSandbox {
+		endpoint = apnsSandboxEndpoint
+	}
+	if strings.TrimSpace(cfg.EndpointOverride) != "" {
+		endpoint = strings.TrimRight(strings.TrimSpace(cfg.EndpointOverride), "/")
+	}
+
+	ttl := cfg.TokenTTL
+	if ttl <= 0 {
+		ttl = defaultAPNsTokenTTL
+	}
+	if ttl < minAPNsTokenTTL {
+		ttl = minAPNsTokenTTL
+	}
+	if ttl > maxAPNsTokenTTL {
+		ttl = maxAPNsTokenTTL
+	}
+
+	clock := cfg.Clock
+	if clock == nil {
+		clock = RealClock{}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		transport := &http.Transport{
+			ForceAttemptHTTP2: true,
+			MaxIdleConns:      10,
+			IdleConnTimeout:   90 * time.Second,
+		}
+		if cfg.TLSClientConfig != nil {
+			transport.TLSClientConfig = cfg.TLSClientConfig.Clone()
+		}
+		httpClient = &http.Client{
+			Timeout:   apnsRequestTimeout,
+			Transport: transport,
+		}
+	}
+
+	return &APNsNotifier{
+		topic:          topic,
+		teamID:         teamID,
+		keyID:          keyID,
+		privateKey:     privKey,
+		endpoint:       endpoint,
+		tokenTTL:       ttl,
+		clock:          clock,
+		logger:         logger,
+		httpClient:     httpClient,
+		onUnregistered: cfg.OnUnregistered,
+		targets:        make(map[string]trackedPushEntry),
+	}, nil
+}
+
+// NotifyMac is a no-op for APNs (macOS devices receive requests over relay polling/WebSocket).
+func (n *APNsNotifier) NotifyMac(userID, requestID string, macDeviceIDs []string) {
+	n.logger.Debug("apns mac notification skipped",
+		slog.String("user_id", userID),
+		slog.String("request_id", requestID),
+		slog.Int("mac_count", len(macDeviceIDs)),
+	)
+}
+
+// NotifyMobilePush sends generic Time-Sensitive APNs alert notifications to
+// registered iOS/iPadOS devices with zero request/host/command/URL metadata.
+func (n *APNsNotifier) NotifyMobilePush(userID, requestID string, mobileDevices []*StoredDevice) {
+	var targets []apnsTarget
+	for _, dev := range mobileDevices {
+		if dev == nil {
+			continue
+		}
+		tok := strings.TrimSpace(dev.APNSToken)
+		if tok == "" {
+			continue
+		}
+		targets = append(targets, apnsTarget{
+			deviceID: dev.ID,
+			token:    tok,
+		})
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	n.recordTargets(requestID, targets)
+
+	ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
+	defer cancel()
+
+	collapseID := apnsCollapseID(requestID)
+	for _, target := range targets {
+		if err := n.sendPush(ctx, target, "alert", "10", collapseID, apnsAlertPayloadBytes); err != nil {
+			n.logger.Warn("apns push failed",
+				slog.String("user_id", userID),
+				slog.String("request_id", requestID),
+				slog.String("device_id", target.deviceID),
+				slog.Any("error", err),
+			)
+		}
+	}
+}
+
+// ClearNotifications sends a silent background collapse notification for any
+// targets previously pushed for requestID.
+func (n *APNsNotifier) ClearNotifications(userID, requestID string) {
+	targets := n.popTargets(requestID)
+	if len(targets) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
+	defer cancel()
+
+	collapseID := apnsCollapseID(requestID)
+	for _, target := range targets {
+		if err := n.sendPush(ctx, target, "background", "5", collapseID, apnsClearPayloadBytes); err != nil {
+			n.logger.Debug("apns clear notification failed",
+				slog.String("user_id", userID),
+				slog.String("request_id", requestID),
+				slog.String("device_id", target.deviceID),
+				slog.Any("error", err),
+			)
+		}
+	}
+}
+
+func (n *APNsNotifier) sendPush(
+	ctx context.Context,
+	target apnsTarget,
+	pushType string,
+	priority string,
+	collapseID string,
+	payload []byte,
+) error {
+	if strings.ContainsAny(target.token, "/?# \t\r\n") {
+		if n.onUnregistered != nil {
+			n.onUnregistered(ctx, target.deviceID)
+		}
+		return errors.New("invalid apns device token format")
+	}
+
+	jwtToken, err := n.providerJWT()
+	if err != nil {
+		return err
+	}
+
+	reqURL := n.endpoint + "/3/device/" + url.PathEscape(target.token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("authorization", "bearer "+jwtToken)
+	req.Header.Set("apns-topic", n.topic)
+	req.Header.Set("apns-push-type", pushType)
+	req.Header.Set("apns-priority", priority)
+	req.Header.Set("apns-collapse-id", collapseID)
+	req.Header.Set("content-type", "application/json")
+
+	resp, err := n.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+
+	var apnsErr struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(body, &apnsErr)
+	reason := strings.TrimSpace(apnsErr.Reason)
+
+	if resp.StatusCode == http.StatusGone ||
+		(resp.StatusCode == http.StatusBadRequest && (reason == "BadDeviceToken" || reason == "Unregistered")) {
+		if n.onUnregistered != nil {
+			n.onUnregistered(ctx, target.deviceID)
+		}
+	}
+	if resp.StatusCode == http.StatusForbidden && (reason == "ExpiredProviderToken" || reason == "InvalidProviderToken") {
+		n.invalidateJWT()
+	}
+
+	if reason != "" {
+		return errors.New("apns status " + http.StatusText(resp.StatusCode) + ": " + reason)
+	}
+	return errors.New("apns status " + http.StatusText(resp.StatusCode))
+}
+
+func (n *APNsNotifier) providerJWT() (string, error) {
+	now := n.clock.Now()
+
+	n.jwtMu.Lock()
+	defer n.jwtMu.Unlock()
+
+	if n.cachedJWT != "" && now.Before(n.jwtIssuedAt.Add(n.tokenTTL)) {
+		return n.cachedJWT, nil
+	}
+
+	header := struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+	}{
+		Alg: "ES256",
+		Kid: n.keyID,
+	}
+	claims := struct {
+		Iss string `json:"iss"`
+		Iat int64  `json:"iat"`
+	}{
+		Iss: n.teamID,
+		Iat: now.Unix(),
+	}
+	tok, err := signES256JWT(n.privateKey, header, claims)
+	if err != nil {
+		return "", err
+	}
+	n.cachedJWT = tok
+	n.jwtIssuedAt = now
+	return tok, nil
+}
+
+func (n *APNsNotifier) invalidateJWT() {
+	n.jwtMu.Lock()
+	n.cachedJWT = ""
+	n.jwtIssuedAt = time.Time{}
+	n.jwtMu.Unlock()
+}
+
+func (n *APNsNotifier) recordTargets(requestID string, targets []apnsTarget) {
+	now := n.clock.Now()
+	copied := append([]apnsTarget(nil), targets...)
+
+	n.targetsMu.Lock()
+	defer n.targetsMu.Unlock()
+
+	for reqID, entry := range n.targets {
+		if now.Sub(entry.recordedAt) > trackedPushTTL {
+			delete(n.targets, reqID)
+		}
+	}
+	if len(n.targets) >= maxTrackedPushRequests {
+		for reqID := range n.targets {
+			delete(n.targets, reqID)
+			if len(n.targets) < maxTrackedPushRequests {
+				break
+			}
+		}
+	}
+	n.targets[requestID] = trackedPushEntry{
+		recordedAt: now,
+		targets:    copied,
+	}
+}
+
+func (n *APNsNotifier) popTargets(requestID string) []apnsTarget {
+	n.targetsMu.Lock()
+	defer n.targetsMu.Unlock()
+
+	entry, ok := n.targets[requestID]
+	if !ok {
+		return nil
+	}
+	delete(n.targets, requestID)
+	return entry.targets
+}
+
+func apnsCollapseID(requestID string) string {
+	if len(requestID) <= 64 {
+		return requestID
+	}
+	sum := sha256.Sum256([]byte(requestID))
+	return hex.EncodeToString(sum[:])
+}

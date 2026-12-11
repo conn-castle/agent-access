@@ -129,6 +129,9 @@ func (s *MemoryStore) EnsureAccount(_ context.Context, userID string, entitledUn
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if acct, ok := s.accounts[userID]; ok {
+		if !acct.EntitledUntil.Equal(entitledUntil) {
+			acct.LastRequeriedUntil = 0
+		}
 		acct.EntitledUntil = entitledUntil
 		return nil
 	}
@@ -167,6 +170,9 @@ func (s *MemoryStore) SetAccountEntitlement(_ context.Context, userID string, en
 	acct, ok := s.accounts[userID]
 	if !ok {
 		return ErrNotFound
+	}
+	if !acct.EntitledUntil.Equal(entitledUntil) {
+		acct.LastRequeriedUntil = 0
 	}
 	acct.EntitledUntil = entitledUntil
 	return nil
@@ -343,12 +349,17 @@ func (s *MemoryStore) VerifyOrRestoreEntitlement(
 	} else if bound && boundUserID != userID {
 		if priorAcct, ok := s.accounts[boundUserID]; ok {
 			priorAcct.EntitledUntil = time.Time{}
+			priorAcct.OriginalTransactionID = ""
+			priorAcct.LastRequeriedUntil = 0
+			priorAcct.LastRequeryAt = time.Time{}
 		}
 	}
 
 	s.transactions[originalTxID] = userID
+	acct.OriginalTransactionID = originalTxID
 	if entitledUntil.After(acct.EntitledUntil) {
 		acct.EntitledUntil = entitledUntil
+		acct.LastRequeriedUntil = 0
 	}
 	return entitlementStatus(acct.EntitledUntil, now), nil
 }
@@ -360,6 +371,92 @@ func (s *MemoryStore) GetEntitlementStatus(_ context.Context, userID string, now
 	acct, ok := s.accounts[userID]
 	if !ok {
 		return nil, ErrNotFound
+	}
+	return entitlementStatus(acct.EntitledUntil, now), nil
+}
+
+func (s *MemoryStore) GetUserOriginalTransactionID(_ context.Context, userID string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return "", ErrNotFound
+	}
+	if acct.OriginalTransactionID != "" {
+		return acct.OriginalTransactionID, nil
+	}
+	for txID, uid := range s.transactions {
+		if uid == userID {
+			return txID, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *MemoryStore) TryClaimEntitlementRequery(_ context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if acct.EntitledUntil.IsZero() || acct.EntitledUntil.Unix() <= 0 {
+		return false, nil
+	}
+	if now.Before(acct.EntitledUntil) {
+		return false, nil
+	}
+	expiredUnix := expiredUntil.Unix()
+	if expiredUnix <= 0 || acct.EntitledUntil.Unix() != expiredUnix {
+		return false, nil
+	}
+	if acct.LastRequeriedUntil == expiredUnix {
+		return false, nil
+	}
+	acct.LastRequeriedUntil = expiredUnix
+	acct.LastRequeryAt = now
+	return true, nil
+}
+
+func (s *MemoryStore) ApplyEntitlementUpdate(_ context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, now time.Time) (*pb.EntitlementStatus, error) {
+	originalTxID = strings.TrimSpace(originalTxID)
+	if userID == "" && originalTxID == "" {
+		return nil, ErrInvalidState
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if userID == "" {
+		boundUserID, ok := s.transactions[originalTxID]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		userID = boundUserID
+	}
+	acct, ok := s.accounts[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if originalTxID != "" {
+		if boundUserID, bound := s.transactions[originalTxID]; bound && boundUserID != userID {
+			return nil, ErrConflict
+		}
+		s.transactions[originalTxID] = userID
+		if acct.OriginalTransactionID == "" {
+			acct.OriginalTransactionID = originalTxID
+		}
+	}
+	if revoked {
+		acct.EntitledUntil = time.Time{}
+		acct.LastRequeriedUntil = 0
+	} else {
+		if entitledUntil.Unix() != acct.EntitledUntil.Unix() {
+			acct.LastRequeriedUntil = 0
+		}
+		acct.EntitledUntil = entitledUntil
 	}
 	return entitlementStatus(acct.EntitledUntil, now), nil
 }
@@ -441,6 +538,15 @@ func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID,
 		}
 	}
 	dev.APNSToken = apnsToken
+	return nil
+}
+
+func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dev, ok := s.devices[deviceID]; ok {
+		dev.APNSToken = ""
+	}
 	return nil
 }
 

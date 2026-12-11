@@ -37,11 +37,14 @@ type AuthPrincipal struct {
 
 // AccountRecord tracks relay-side account state (no plaintext credentials).
 type AccountRecord struct {
-	UserID        string
-	AppleSubject  string
-	KeyID         string
-	EntitledUntil time.Time
-	CreatedAt     time.Time
+	UserID                string
+	AppleSubject          string
+	KeyID                 string
+	OriginalTransactionID string
+	EntitledUntil         time.Time
+	LastRequeryAt         time.Time
+	LastRequeriedUntil    int64
+	CreatedAt             time.Time
 }
 
 // StoredDevice represents a paired Apple device (macOS, iOS, iPadOS).
@@ -89,12 +92,16 @@ type Store interface {
 	SignInWithApple(ctx context.Context, appleSubject, deviceName string, platform pb.DevicePlatform, token string, tokenHash []byte, now time.Time) (userID string, dev *pb.DeviceRecord, deviceToken string, ent *pb.EntitlementStatus, err error)
 	VerifyOrRestoreEntitlement(ctx context.Context, userID, originalTxID, appAccountToken string, entitledUntil time.Time, allowTransfer bool, now time.Time) (*pb.EntitlementStatus, error)
 	GetEntitlementStatus(ctx context.Context, userID string, now time.Time) (*pb.EntitlementStatus, error)
+	GetUserOriginalTransactionID(ctx context.Context, userID string) (string, error)
+	TryClaimEntitlementRequery(ctx context.Context, userID string, expiredUntil time.Time, now time.Time) (bool, error)
+	ApplyEntitlementUpdate(ctx context.Context, userID, originalTxID string, entitledUntil time.Time, revoked bool, now time.Time) (*pb.EntitlementStatus, error)
 
 	CreateUserSession(ctx context.Context, userID string, tokenHash []byte) error
 	LookupToken(ctx context.Context, tokenHash []byte) (*AuthPrincipal, error)
 
 	CreateDevice(ctx context.Context, dev *StoredDevice, tokenHash []byte) error
 	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string) error
+	ClearDeviceAPNsToken(ctx context.Context, deviceID string) error
 	ListDevicesAndHosts(ctx context.Context, userID string) ([]*StoredDevice, []*StoredHost, error)
 	RevokeDeviceOrHost(ctx context.Context, userID, targetID string) (PrincipalKind, error)
 	IsHostActive(ctx context.Context, userID, hostID string) (bool, error)

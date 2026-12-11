@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -3243,5 +3245,533 @@ func TestListRequestsLongPollWakesOnCreateAndStateChange(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for GET /v1/requests?wait_seconds=5 to wake on DenyRequest")
+	}
+}
+
+func makeDevJWS(t *testing.T, claims any) string {
+	t.Helper()
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","typ":"JWT"}`))
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return hdr + "." + payload + ".devsig"
+}
+
+func postAppleNotificationJSON(t *testing.T, handler http.Handler, body string) (int, *pb.ErrorResponse) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/notifications/apple", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var errResp pb.ErrorResponse
+	if rec.Body.Len() > 0 && rec.Code >= 400 {
+		_ = proto.Unmarshal(rec.Body.Bytes(), &errResp)
+	}
+	return rec.Code, &errResp
+}
+
+func pairTestHost(t *testing.T, srv *Server, deviceToken, userID, hostID, hostName string) (string, []byte) {
+	t.Helper()
+	acctKey, _ := e2ee.GenerateAccountKey()
+	hostPair, err := e2ee.StartHostPairing(hostName)
+	if err != nil {
+		t.Fatalf("StartHostPairing: %v", err)
+	}
+	var initResp pb.PairingInitResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
+		LookupId:         hostPair.LookupID,
+		HostEphemeralPub: hostPair.PublicKey,
+		PubMac:           hostPair.PubMAC,
+		HostName:         hostPair.HostName,
+	}, &initResp); code != http.StatusCreated {
+		t.Fatalf("pairing init status %d", code)
+	}
+	var view pb.PairingSessionView
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPair.LookupID, deviceToken, nil, &view); code != http.StatusOK {
+		t.Fatalf("pairing get status %d", code)
+	}
+	hostKey, _ := e2ee.DeriveHostKey(acctKey, hostID)
+	rawHostToken, hostTokenHash, _ := e2ee.GenerateOpaqueToken()
+	enc, ct, err := e2ee.SealPairingSecret(hostPair.Code, &view, &pb.PairingSecretPayload{
+		HostId:    hostID,
+		HostKey:   hostKey,
+		HostToken: rawHostToken,
+		UserId:    userID,
+	})
+	if err != nil {
+		t.Fatalf("SealPairingSecret: %v", err)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPair.LookupID+"/approve", deviceToken, &pb.PairingApproveRequest{
+		HostId:         hostID,
+		HpkeEnc:        enc,
+		HpkeCiphertext: ct,
+		HostName:       view.HostName,
+		HostTokenHash:  hostTokenHash,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("pairing approve status %d", code)
+	}
+	pollReq := httptest.NewRequest(http.MethodGet, "/v1/pairings/"+hostPair.LookupID+"/status", nil)
+	pollReq.Header.Set("X-Pairing-Poll-Token", initResp.PollToken)
+	pollRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pollRec, pollReq)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("pairing poll status %d", pollRec.Code)
+	}
+	var pollResp pb.PairingPollResponse
+	if err := proto.Unmarshal(pollRec.Body.Bytes(), &pollResp); err != nil {
+		t.Fatalf("unmarshal poll: %v", err)
+	}
+	opened, err := hostPair.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
+	if err != nil {
+		t.Fatalf("OpenPairingSecret: %v", err)
+	}
+	return opened.HostToken, hostKey
+}
+
+func TestAppleNotificationWebhookV2(t *testing.T) {
+	t.Run("unconfigured_verifier_returns_503", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		srv := NewServer(NewMemoryStore(), clk, &recordingNotifier{}, nil, DefaultConfig())
+		code, errResp := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"a.b.c"}`)
+		if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
+			t.Fatalf("expected 503 SERVICE_UNREACHABLE, got code=%d err=%+v", code, errResp)
+		}
+	})
+
+	t.Run("did_renew_grace_period_refund_revoke_and_invalid_jws", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		cfg := DefaultConfig()
+		cfg.EnableDevAuth = true
+		srv := NewServer(store, clk, &recordingNotifier{}, logger, cfg)
+
+		// Sign in and verify initial 1-hour subscription.
+		var authA pb.AppleAuthResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+			IdentityToken: "dev-token:sub-notif-a",
+			DeviceName:    "iPhone",
+			Platform:      pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+		}, &authA); code != http.StatusOK {
+			t.Fatalf("apple sign-in status %d", code)
+		}
+		hostToken, hostKey := pairTestHost(t, srv, authA.DeviceToken, authA.UserId, "host-notif", "notif-box")
+
+		initialExpiry := clk.Now().Add(time.Hour)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authA.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+			SignedTransactionJws: "dev-jws:tx-notif-1:" + authA.UserId + ":" + formatInt64(initialExpiry.Unix()),
+		}, nil); code != http.StatusOK {
+			t.Fatalf("verify initial tx status %d", code)
+		}
+
+		// Invalid JSON and invalid JWS must be rejected with 400.
+		for _, badBody := range []string{
+			`not-json`,
+			`{}`,
+			`{"signedPayload":""}`,
+			`{"signedPayload":"not-a-valid-jws"}`,
+			`{"signedPayload":"hdr.!!!invalidbase64.sig"}`,
+		} {
+			code, errResp := postAppleNotificationJSON(t, srv.Handler(), badBody)
+			if code != http.StatusBadRequest || errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+				t.Fatalf("expected 400 INVALID_REQUEST for body %q, got code=%d err=%+v", badBody, code, errResp)
+			}
+		}
+
+		// Unknown transaction returns 200 OK without failing.
+		unknownJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "DID_RENEW",
+			"notificationUUID": "uuid-unknown-tx",
+			"data": map[string]any{
+				"environment": "Sandbox",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-does-not-exist",
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           clk.Now().Add(24 * time.Hour).UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+unknownJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("expected 200 OK for unknown transaction notification, got %d", code)
+		}
+
+		// DID_RENEW extends entitlement to +30 days.
+		renewExpiry := clk.Now().Add(30 * 24 * time.Hour)
+		renewJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "DID_RENEW",
+			"notificationUUID": "uuid-renew-1",
+			"data": map[string]any{
+				"environment": "Sandbox",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-notif-1",
+					"appAccountToken":       authA.UserId,
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           renewExpiry.UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+renewJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("DID_RENEW status %d", code)
+		}
+		var status pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &status); code != http.StatusOK {
+			t.Fatalf("billing status %d", code)
+		}
+		if !status.Active || status.EntitledUntil != renewExpiry.Unix() {
+			t.Fatalf("expected active until %d after DID_RENEW, got %+v", renewExpiry.Unix(), &status)
+		}
+
+		// Advance past renewExpiry, then send DID_FAIL_TO_RENEW with GRACE_PERIOD -> stays active through grace period!
+		clk.Advance(31 * 24 * time.Hour)
+		graceExpiry := clk.Now().Add(16 * 24 * time.Hour)
+		graceJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "DID_FAIL_TO_RENEW",
+			"subtype":          "GRACE_PERIOD",
+			"notificationUUID": "uuid-grace-1",
+			"data": map[string]any{
+				"environment": "Sandbox",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-notif-1",
+					"appAccountToken":       authA.UserId,
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           renewExpiry.UnixMilli(),
+				}),
+				"signedRenewalInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId":  "tx-notif-1",
+					"gracePeriodExpiresDate": graceExpiry.UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+graceJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("DID_FAIL_TO_RENEW grace period status %d", code)
+		}
+		var statusAfterGrace pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusAfterGrace); code != http.StatusOK {
+			t.Fatalf("billing status after grace %d", code)
+		}
+		if !statusAfterGrace.Active || statusAfterGrace.EntitledUntil != graceExpiry.Unix() {
+			t.Fatalf("expected active until grace %d, got %+v", graceExpiry.Unix(), &statusAfterGrace)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      "req-during-grace",
+			Payload: dummyEnvelope(t, hostKey, "req-during-grace", "host-notif"),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("expected request allowed during grace period, got %d", code)
+		}
+
+		// REFUND immediately deactivates even before graceExpiry!
+		refundJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "REFUND",
+			"notificationUUID": "uuid-refund-1",
+			"data": map[string]any{
+				"environment": "Production",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-notif-1",
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           graceExpiry.UnixMilli(),
+					"revocationDate":        clk.Now().UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+refundJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("REFUND status %d", code)
+		}
+		var statusAfterRefund pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusAfterRefund); code != http.StatusOK {
+			t.Fatalf("billing status after refund %d", code)
+		}
+		if statusAfterRefund.Active || statusAfterRefund.EntitledUntil != 0 {
+			t.Fatalf("expected immediate deactivation after REFUND, got %+v", &statusAfterRefund)
+		}
+		var errResp pb.ErrorResponse
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      "req-after-refund",
+			Payload: dummyEnvelope(t, hostKey, "req-after-refund", "host-notif"),
+		}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
+			t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE after REFUND, got code=%d err=%+v", code, &errResp)
+		}
+
+		// Re-activate via DID_RENEW, then verify REVOKE also immediately deactivates.
+		reRenewExpiry := clk.Now().Add(90 * 24 * time.Hour)
+		reRenewJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "DID_RENEW",
+			"notificationUUID": "uuid-renew-2",
+			"data": map[string]any{
+				"environment": "Sandbox",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-notif-1",
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           reRenewExpiry.UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+reRenewJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("re-renew status %d", code)
+		}
+		revokeJWS := makeDevJWS(t, map[string]any{
+			"notificationType": "REVOKE",
+			"notificationUUID": "uuid-revoke-1",
+			"data": map[string]any{
+				"environment": "Sandbox",
+				"signedTransactionInfo": makeDevJWS(t, map[string]any{
+					"originalTransactionId": "tx-notif-1",
+					"productId":             cfg.ExpectedProductID,
+					"expiresDate":           reRenewExpiry.UnixMilli(),
+				}),
+			},
+		})
+		if code, _ := postAppleNotificationJSON(t, srv.Handler(), `{"signedPayload":"`+revokeJWS+`"}`); code != http.StatusOK {
+			t.Fatalf("REVOKE status %d", code)
+		}
+		var statusAfterRevoke pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authA.DeviceToken, nil, &statusAfterRevoke); code != http.StatusOK {
+			t.Fatalf("billing status after revoke %d", code)
+		}
+		if statusAfterRevoke.Active || statusAfterRevoke.EntitledUntil != 0 {
+			t.Fatalf("expected immediate deactivation after REVOKE, got %+v", &statusAfterRevoke)
+		}
+
+		// Structured non-PII logs for app store notifications must contain notification_type,
+		// notification_uuid, environment, and no user_id/tx_id.
+		var notifLogLines []string
+		for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+			if strings.Contains(line, `"app store notification`) {
+				notifLogLines = append(notifLogLines, line)
+			}
+		}
+		notifLogs := strings.Join(notifLogLines, "\n")
+		for _, want := range []string{`"notification_type":"DID_RENEW"`, `"notification_uuid":"uuid-renew-1"`, `"notification_type":"REFUND"`, `"environment":"Production"`} {
+			if !strings.Contains(notifLogs, want) {
+				t.Fatalf("expected structured notification log to contain %s, got logs:\n%s", want, notifLogs)
+			}
+		}
+		if strings.Contains(notifLogs, authA.UserId) || strings.Contains(notifLogs, "tx-notif-1") {
+			t.Fatalf("expected notification logs to omit PII/user_id/tx_id, got logs:\n%s", notifLogs)
+		}
+	})
+}
+
+type recordingAppStoreVerifier struct {
+	mu          sync.Mutex
+	clock       Clock
+	latestTx    *VerifiedTransaction
+	latestErr   error
+	queryCalls  int
+	queriedTxID []string
+}
+
+func (m *recordingAppStoreVerifier) VerifySignedTransaction(ctx context.Context, signedJWS string) (*VerifiedTransaction, error) {
+	return devAppStoreVerifier{clock: m.clock}.VerifySignedTransaction(ctx, signedJWS)
+}
+
+func (m *recordingAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+	return devAppStoreVerifier{clock: m.clock}.VerifyNotificationV2(ctx, signedPayload)
+}
+
+func (m *recordingAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalTransactionID string) (*VerifiedTransaction, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.queryCalls++
+	m.queriedTxID = append(m.queriedTxID, originalTransactionID)
+	if m.latestErr != nil {
+		return nil, m.latestErr
+	}
+	if m.latestTx == nil {
+		return nil, errors.New("no latest tx configured")
+	}
+	cp := *m.latestTx
+	return &cp, nil
+}
+
+func (m *recordingAppStoreVerifier) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queryCalls
+}
+
+func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	verifier := &recordingAppStoreVerifier{clock: clk}
+	cfg := DefaultConfig()
+	cfg.AppleAuthVerifier = devAppleAuthVerifier{}
+	cfg.AppStoreVerifier = verifier
+	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+
+	var authResp pb.AppleAuthResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/auth/apple", "", &pb.AppleAuthRequest{
+		IdentityToken: "dev-token:sub-requery",
+		DeviceName:    "MacBook",
+		Platform:      pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+	}, &authResp); code != http.StatusOK {
+		t.Fatalf("apple sign-in status %d", code)
+	}
+	hostToken, hostKey := pairTestHost(t, srv, authResp.DeviceToken, authResp.UserId, "host-req", "requery-box")
+
+	// Verify initial subscription expiring at T1 (+1h).
+	t1 := clk.Now().Add(time.Hour)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-requery-1:" + authResp.UserId + ":" + formatInt64(t1.Unix()),
+	}, nil); code != http.StatusOK {
+		t.Fatalf("verify tx status %d", code)
+	}
+
+	// While active, neither billing status nor create request triggers Apple re-query.
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, nil); code != http.StatusOK {
+		t.Fatalf("billing status while active: %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-before-expiry",
+		Payload: dummyEnvelope(t, hostKey, "req-before-expiry", "host-req"),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create request before expiry: %d", code)
+	}
+	if verifier.calls() != 0 {
+		t.Fatalf("expected 0 Apple queries while entitled, got %d", verifier.calls())
+	}
+
+	// 1. Advance past T1; Apple reports renewal/grace period T2 (+16 days).
+	clk.Advance(time.Hour + time.Minute)
+	t2 := clk.Now().Add(16 * 24 * time.Hour)
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-requery-1",
+		EntitledUntil:         t2,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+	}
+	verifier.mu.Unlock()
+
+	// CreateRequest triggers exactly 1 Apple re-query, refreshes entitlement to T2, and succeeds (201)!
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-after-t1-renewed",
+		Payload: dummyEnvelope(t, hostKey, "req-after-t1-renewed", "host-req"),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("expected 201 after Apple re-query renewal, got %d", code)
+	}
+	if verifier.calls() != 1 {
+		t.Fatalf("expected exactly 1 Apple re-query on T1 expiry, got %d", verifier.calls())
+	}
+	var status pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &status); code != http.StatusOK {
+		t.Fatalf("billing status after renewal %d", code)
+	}
+	if !status.Active || status.EntitledUntil != t2.Unix() {
+		t.Fatalf("expected active until T2 (%d), got %+v", t2.Unix(), &status)
+	}
+	if verifier.calls() != 1 {
+		t.Fatalf("expected no extra Apple query while T2 active, got %d", verifier.calls())
+	}
+
+	// 2. Advance past T2; Apple reports STILL EXPIRED (same T2).
+	clk.Advance(16*24*time.Hour + time.Minute)
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-after-t2-expired-1",
+		Payload: dummyEnvelope(t, hostKey, "req-after-t2-expired-1", "host-req"),
+	}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
+		t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE after T2 expiry, got code=%d err=%+v", code, &errResp)
+	}
+	if verifier.calls() != 2 {
+		t.Fatalf("expected exactly 1 new Apple re-query on T2 expiry (total 2), got %d", verifier.calls())
+	}
+
+	// 3. Subsequent CreateRequest and GET /v1/billing/status polls MUST stay 402 / inactive WITHOUT calling Apple again!
+	for i := 0; i < 5; i++ {
+		errResp.Reset()
+		reqID := "req-poll-" + formatInt64(int64(i))
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, "host-req"),
+		}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
+			t.Fatalf("poll %d: expected 402 SUBSCRIPTION_INACTIVE, got code=%d err=%+v", i, code, &errResp)
+		}
+		var pollStatus pb.EntitlementStatus
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &pollStatus); code != http.StatusOK || pollStatus.Active {
+			t.Fatalf("poll %d: expected inactive billing status, got code=%d status=%+v", i, code, &pollStatus)
+		}
+	}
+	if verifier.calls() != 2 {
+		t.Fatalf("expected Apple re-query NOT to repeat for same expired T2 (wanted 2 calls), got %d", verifier.calls())
+	}
+
+	// 4. Verify GET /v1/billing/status also triggers the one-time re-query on expiry.
+	t3 := clk.Now().Add(time.Hour)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/billing/appstore/verify", authResp.DeviceToken, &pb.VerifyAppStoreTransactionRequest{
+		SignedTransactionJws: "dev-jws:tx-requery-1:" + authResp.UserId + ":" + formatInt64(t3.Unix()),
+	}, nil); code != http.StatusOK {
+		t.Fatalf("verify T3 status %d", code)
+	}
+	clk.Advance(time.Hour + time.Minute)
+	t4 := clk.Now().Add(7 * 24 * time.Hour)
+	verifier.mu.Lock()
+	verifier.latestTx = &VerifiedTransaction{
+		OriginalTransactionID: "tx-requery-1",
+		EntitledUntil:         t4,
+		ProductID:             cfg.ExpectedProductID,
+		Environment:           "Production",
+	}
+	verifier.mu.Unlock()
+
+	var renewedViaStatus pb.EntitlementStatus
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/billing/status", authResp.DeviceToken, nil, &renewedViaStatus); code != http.StatusOK {
+		t.Fatalf("billing status on T3 expiry %d", code)
+	}
+	if !renewedViaStatus.Active || renewedViaStatus.EntitledUntil != t4.Unix() {
+		t.Fatalf("expected billing status to refresh to T4 (%d), got %+v", t4.Unix(), &renewedViaStatus)
+	}
+	if verifier.calls() != 3 {
+		t.Fatalf("expected 1 re-query via GET /v1/billing/status (total 3), got %d", verifier.calls())
+	}
+}
+
+func TestClearDeviceAPNsToken(t *testing.T) {
+	srv, store, _, _, userToken, _, _, iosID, _, _, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Confirm iOS device starts with APNs token from setupTestEnv.
+	devs, _, err := store.ListDevicesAndHosts(ctx, "user-1")
+	if err != nil {
+		t.Fatalf("ListDevicesAndHosts: %v", err)
+	}
+	var found bool
+	for _, d := range devs {
+		if d.ID == iosID {
+			found = true
+			if d.APNSToken != "apns-token-iphone" {
+				t.Fatalf("expected initial apns-token-iphone, got %q", d.APNSToken)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing ios device %s", iosID)
+	}
+
+	// ClearDeviceAPNsToken removes stale token on 410 Unregistered while keeping device active.
+	if err := store.ClearDeviceAPNsToken(ctx, iosID); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken: %v", err)
+	}
+	devs, _, err = store.ListDevicesAndHosts(ctx, "user-1")
+	if err != nil {
+		t.Fatalf("ListDevicesAndHosts after clear: %v", err)
+	}
+	for _, d := range devs {
+		if d.ID == iosID && d.APNSToken != "" {
+			t.Fatalf("expected empty APNSToken after ClearDeviceAPNsToken, got %q", d.APNSToken)
+		}
+	}
+
+	// Clearing an already-removed or unknown device must succeed without error.
+	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke device status %d", code)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, iosID); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken on deleted device failed: %v", err)
+	}
+	if err := store.ClearDeviceAPNsToken(ctx, "dev_does_not_exist"); err != nil {
+		t.Fatalf("ClearDeviceAPNsToken on unknown device failed: %v", err)
 	}
 }

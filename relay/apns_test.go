@@ -1,0 +1,283 @@
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
+)
+
+type recordedAPNsRequest struct {
+	protoMajor int
+	path       string
+	authHeader string
+	topic      string
+	pushType   string
+	priority   string
+	collapseID string
+	body       string
+}
+
+func testTLSConfigForServer(t *testing.T, ts *httptest.Server) *tls.Config {
+	t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	return &tls.Config{
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	}
+}
+
+func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	esKey, esPEM := generateTestES256PEM(t)
+
+	var mu sync.Mutex
+	var reqs []recordedAPNsRequest
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read failed", http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		reqs = append(reqs, recordedAPNsRequest{
+			protoMajor: r.ProtoMajor,
+			path:       r.URL.Path,
+			authHeader: r.Header.Get("authorization"),
+			topic:      r.Header.Get("apns-topic"),
+			pushType:   r.Header.Get("apns-push-type"),
+			priority:   r.Header.Get("apns-priority"),
+			collapseID: r.Header.Get("apns-collapse-id"),
+			body:       string(body),
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	notifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:            "dev.agent-access.AgentAccess",
+		TeamID:           "TEAM123456",
+		KeyID:            "APNSKEY123",
+		PrivateKeyPEM:    esPEM,
+		EndpointOverride: ts.URL,
+		TLSClientConfig:  testTLSConfigForServer(t, ts),
+		Clock:            clk,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier: %v", err)
+	}
+
+	// Ensure NotifyMac is a safe no-op.
+	notifier.NotifyMac("user-1", "req-secret-1", []string{"mac-1"})
+
+	devs := []*StoredDevice{
+		{
+			ID:        "dev-ios-1",
+			UserID:    "user-1",
+			Name:      "iPhone",
+			Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+			APNSToken: "abcdef0123456789",
+		},
+		{
+			ID:        "dev-ios-notok",
+			UserID:    "user-1",
+			Name:      "iPad",
+			Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IPADOS,
+			APNSToken: "",
+		},
+	}
+
+	// 1. First push + second push within 45m must reuse cached JWT.
+	notifier.NotifyMobilePush("user-1", "req-secret-host-cmd", devs)
+	clk.Advance(44 * time.Minute)
+	notifier.NotifyMobilePush("user-1", "req-other", devs)
+
+	// 2. Advance past 45m -> must rotate JWT.
+	clk.Advance(1 * time.Minute)
+	notifier.NotifyMobilePush("user-1", "req-rotated", devs)
+
+	// 3. ClearNotifications sends silent background collapse for req-secret-host-cmd.
+	notifier.ClearNotifications("user-1", "req-secret-host-cmd")
+
+	mu.Lock()
+	got := append([]recordedAPNsRequest(nil), reqs...)
+	mu.Unlock()
+
+	if len(got) != 4 {
+		t.Fatalf("expected 4 APNs requests, got %d", len(got))
+	}
+
+	for i, r := range got {
+		if r.protoMajor != 2 {
+			t.Fatalf("request %d expected HTTP/2, got HTTP/%d", i, r.protoMajor)
+		}
+		if r.path != "/3/device/abcdef0123456789" {
+			t.Fatalf("request %d unexpected path %q", i, r.path)
+		}
+		if r.topic != "dev.agent-access.AgentAccess" {
+			t.Fatalf("request %d unexpected apns-topic %q", i, r.topic)
+		}
+		if !strings.HasPrefix(r.authHeader, "bearer ") {
+			t.Fatalf("request %d missing bearer auth header", i)
+		}
+		jwtTok := strings.TrimPrefix(r.authHeader, "bearer ")
+		hdr, claims := verifyES256JWT(t, &esKey.PublicKey, jwtTok)
+		if hdr["alg"] != "ES256" || hdr["kid"] != "APNSKEY123" {
+			t.Fatalf("request %d unexpected JWT header: %+v", i, hdr)
+		}
+		if claims["iss"] != "TEAM123456" {
+			t.Fatalf("request %d unexpected JWT iss: %+v", i, claims)
+		}
+	}
+
+	// Verify JWT caching vs rotation.
+	if got[0].authHeader != got[1].authHeader {
+		t.Fatalf("expected identical cached JWT within 45m TTL")
+	}
+	if got[1].authHeader == got[2].authHeader {
+		t.Fatalf("expected new rotated JWT after 45m TTL")
+	}
+
+	// Verify generic Time-Sensitive alert payload and zero leaked metadata.
+	r0 := got[0]
+	if r0.pushType != "alert" || r0.priority != "10" || r0.collapseID != "req-secret-host-cmd" {
+		t.Fatalf("unexpected alert headers: %+v", r0)
+	}
+	if strings.Contains(r0.body, "user-1") || strings.Contains(r0.body, "req-secret-host-cmd") || strings.Contains(r0.body, "dev-ios-1") {
+		t.Fatalf("APNs payload leaked metadata: %s", r0.body)
+	}
+	var payload struct {
+		APS struct {
+			Alert struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			} `json:"alert"`
+			Sound             string `json:"sound"`
+			InterruptionLevel string `json:"interruption-level"`
+			ThreadID          string `json:"thread-id"`
+		} `json:"aps"`
+	}
+	if err := json.Unmarshal([]byte(r0.body), &payload); err != nil {
+		t.Fatalf("decode alert payload: %v", err)
+	}
+	if payload.APS.Alert.Title != "Agent Access" ||
+		payload.APS.Alert.Body != "An AI agent is waiting for authentication." ||
+		payload.APS.Sound != "default" ||
+		payload.APS.InterruptionLevel != "time-sensitive" ||
+		payload.APS.ThreadID != "auth-requests" {
+		t.Fatalf("unexpected alert payload: %+v", payload)
+	}
+
+	// Verify ClearNotifications silent background collapse.
+	rClear := got[3]
+	if rClear.pushType != "background" || rClear.priority != "5" || rClear.collapseID != "req-secret-host-cmd" {
+		t.Fatalf("unexpected clear headers: %+v", rClear)
+	}
+	if rClear.body != `{"aps":{"content-available":1}}` {
+		t.Fatalf("unexpected clear payload: %s", rClear.body)
+	}
+}
+
+func TestAPNsNotifier_410_And_BadDeviceToken_InvokeCallback(t *testing.T) {
+	_, esPEM := generateTestES256PEM(t)
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/device/gone-token":
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"reason":"Unregistered","timestamp":1700000000000}`))
+		case "/3/device/bad-token":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"reason":"BadDeviceToken"}`))
+		case "/3/device/other-400":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"reason":"PayloadTooLarge"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	var mu sync.Mutex
+	var unregistered []string
+
+	notifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:            "dev.agent-access.AgentAccess",
+		TeamID:           "TEAM123456",
+		KeyID:            "APNSKEY123",
+		PrivateKeyPEM:    esPEM,
+		EndpointOverride: ts.URL,
+		TLSClientConfig:  testTLSConfigForServer(t, ts),
+		OnUnregistered: func(_ context.Context, deviceID string) {
+			mu.Lock()
+			unregistered = append(unregistered, deviceID)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier: %v", err)
+	}
+
+	notifier.NotifyMobilePush("user-1", "req-1", []*StoredDevice{
+		{ID: "dev-gone", APNSToken: "gone-token"},
+		{ID: "dev-bad", APNSToken: "bad-token"},
+		{ID: "dev-other", APNSToken: "other-400"},
+		{ID: "dev-ok", APNSToken: "ok-token"},
+	})
+
+	mu.Lock()
+	got := append([]string(nil), unregistered...)
+	mu.Unlock()
+
+	if len(got) != 2 || got[0] != "dev-gone" || got[1] != "dev-bad" {
+		t.Fatalf("expected [dev-gone dev-bad] unregistered, got %v", got)
+	}
+}
+
+func TestAPNsNotifier_TokenTTLClamping(t *testing.T) {
+	_, esPEM := generateTestES256PEM(t)
+
+	low, err := NewAPNsNotifier(APNsConfig{
+		Topic:         "dev.agent-access.AgentAccess",
+		TeamID:        "TEAM123456",
+		KeyID:         "APNSKEY123",
+		PrivateKeyPEM: esPEM,
+		TokenTTL:      5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier low: %v", err)
+	}
+	if low.tokenTTL != 20*time.Minute {
+		t.Fatalf("expected TokenTTL clamped to 20m, got %v", low.tokenTTL)
+	}
+
+	high, err := NewAPNsNotifier(APNsConfig{
+		Topic:         "dev.agent-access.AgentAccess",
+		TeamID:        "TEAM123456",
+		KeyID:         "APNSKEY123",
+		PrivateKeyPEM: esPEM,
+		TokenTTL:      90 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier high: %v", err)
+	}
+	if high.tokenTTL != 60*time.Minute {
+		t.Fatalf("expected TokenTTL clamped to 60m, got %v", high.tokenTTL)
+	}
+}

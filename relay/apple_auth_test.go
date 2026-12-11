@@ -1,0 +1,492 @@
+package relay
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type testClock struct {
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.now = c.now.Add(d)
+}
+
+func generateTestRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	return key
+}
+
+func generateTestES256PEM(t *testing.T) (*ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ES256 key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal PKCS8 key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "PRIVATE KEY",
+		Bytes: der,
+	})
+	return key, pemBytes
+}
+
+func signRS256JWT(t *testing.T, key *rsa.PrivateKey, header map[string]any, claims map[string]any) string {
+	t.Helper()
+	hb, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal jwt header: %v", err)
+	}
+	cb, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal jwt claims: %v", err)
+	}
+	input := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
+	digest := sha256.Sum256([]byte(input))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatalf("sign RS256 jwt: %v", err)
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func rsaPublicKeyToJWK(kid string, pub *rsa.PublicKey) map[string]any {
+	return map[string]any{
+		"kty": "RSA",
+		"kid": kid,
+		"use": "sig",
+		"alg": "RS256",
+		"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
+	}
+}
+
+func verifyES256JWT(t *testing.T, pub *ecdsa.PublicKey, token string) (map[string]any, map[string]any) {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT parts, got %d", len(parts))
+	}
+	hb, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatalf("decode JWT header: %v", err)
+	}
+	cb, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWT claims: %v", err)
+	}
+	sb, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("decode JWT signature: %v", err)
+	}
+	if len(sb) != 64 {
+		t.Fatalf("expected 64-byte ES256 raw signature, got %d", len(sb))
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	r := new(big.Int).SetBytes(sb[:32])
+	s := new(big.Int).SetBytes(sb[32:])
+	if !ecdsa.Verify(pub, digest[:], r, s) {
+		t.Fatalf("ES256 JWT signature invalid")
+	}
+	var hdr, claims map[string]any
+	if err := json.Unmarshal(hb, &hdr); err != nil {
+		t.Fatalf("unmarshal header: %v", err)
+	}
+	if err := json.Unmarshal(cb, &claims); err != nil {
+		t.Fatalf("unmarshal claims: %v", err)
+	}
+	return hdr, claims
+}
+
+func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	rsaKey1 := generateTestRSAKey(t)
+	rsaKey2 := generateTestRSAKey(t)
+
+	var jwksFetches atomic.Int32
+	var activeKid atomic.Value
+	activeKid.Store("kid-1")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/keys" {
+			http.NotFound(w, r)
+			return
+		}
+		jwksFetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=300")
+		var keys []map[string]any
+		if activeKid.Load().(string) == "kid-1" {
+			keys = append(keys, rsaPublicKeyToJWK("kid-1", &rsaKey1.PublicKey))
+		} else {
+			keys = append(keys, rsaPublicKeyToJWK("kid-2", &rsaKey2.PublicKey))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	}))
+	defer srv.Close()
+
+	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:   "dev.agent-access.AgentAccess",
+		JWKSURL:    srv.URL + "/auth/keys",
+		HTTPClient: srv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier: %v", err)
+	}
+
+	ctx := context.Background()
+	validTok1 := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "001234.abcdef.5678",
+			"exp": clk.Now().Add(10 * time.Minute).Unix(),
+		},
+	)
+
+	// 1. Valid token fetches JWKS once and caches across repeated verifications.
+	sub, err := verifier.VerifyIdentityToken(ctx, validTok1)
+	if err != nil {
+		t.Fatalf("VerifyIdentityToken: %v", err)
+	}
+	if sub != "001234.abcdef.5678" {
+		t.Fatalf("unexpected subject: %q", sub)
+	}
+	sub2, err := verifier.VerifyIdentityToken(ctx, validTok1)
+	if err != nil || sub2 != sub {
+		t.Fatalf("cached VerifyIdentityToken failed: sub=%q err=%v", sub2, err)
+	}
+	if got := jwksFetches.Load(); got != 1 {
+		t.Fatalf("expected 1 JWKS fetch while cached, got %d", got)
+	}
+
+	// 2. Clock skew <= 60s allowed; > 60s rejected.
+	skewTok := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-skew",
+			"exp": clk.Now().Add(-30 * time.Second).Unix(),
+		},
+	)
+	if sub, err := verifier.VerifyIdentityToken(ctx, skewTok); err != nil || sub != "sub-skew" {
+		t.Fatalf("expected token within 60s skew to pass, got sub=%q err=%v", sub, err)
+	}
+
+	expiredTok := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-expired",
+			"exp": clk.Now().Add(-61 * time.Second).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, expiredTok); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for expired token, got %v", err)
+	}
+
+	// 3. Invalid aud, iss, alg, empty sub, tampered signature.
+	wrongAud := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "com.other.App",
+			"sub": "sub-1",
+			"exp": clk.Now().Add(5 * time.Minute).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, wrongAud); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for wrong aud, got %v", err)
+	}
+
+	wrongIss := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://evil.example.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-1",
+			"exp": clk.Now().Add(5 * time.Minute).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, wrongIss); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for wrong iss, got %v", err)
+	}
+
+	wrongAlg := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "HS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-1",
+			"exp": clk.Now().Add(5 * time.Minute).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, wrongAlg); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for wrong alg, got %v", err)
+	}
+
+	emptySub := signRS256JWT(t, rsaKey1,
+		map[string]any{"alg": "RS256", "kid": "kid-1"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "   ",
+			"exp": clk.Now().Add(5 * time.Minute).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, emptySub); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for empty sub, got %v", err)
+	}
+
+	parts := strings.Split(validTok1, ".")
+	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://appleid.apple.com","aud":"dev.agent-access.AgentAccess","sub":"attacker","exp":` + "2000000000" + `}`))
+	tamperedTok := parts[0] + "." + tamperedPayload + "." + parts[2]
+	if _, err := verifier.VerifyIdentityToken(ctx, tamperedTok); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for tampered token, got %v", err)
+	}
+
+	// 4. Kid rotation triggers refetch once even before Cache-Control expiry.
+	activeKid.Store("kid-2")
+	tokKid2 := signRS256JWT(t, rsaKey2,
+		map[string]any{"alg": "RS256", "kid": "kid-2"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-rotated",
+			"exp": clk.Now().Add(10 * time.Minute).Unix(),
+		},
+	)
+	subRot, err := verifier.VerifyIdentityToken(ctx, tokKid2)
+	if err != nil || subRot != "sub-rotated" {
+		t.Fatalf("expected rotated kid-2 to verify after refetch, got sub=%q err=%v", subRot, err)
+	}
+	if got := jwksFetches.Load(); got != 2 {
+		t.Fatalf("expected 2 JWKS fetches after kid rotation, got %d", got)
+	}
+
+	// Unknown kid fails after single refetch.
+	tokUnknown := signRS256JWT(t, rsaKey2,
+		map[string]any{"alg": "RS256", "kid": "kid-missing"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-missing",
+			"exp": clk.Now().Add(10 * time.Minute).Unix(),
+		},
+	)
+	if _, err := verifier.VerifyIdentityToken(ctx, tokUnknown); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for missing kid, got %v", err)
+	}
+	if got := jwksFetches.Load(); got != 3 {
+		t.Fatalf("expected 3 JWKS fetches after unknown kid attempt, got %d", got)
+	}
+
+	// 5. Cache TTL expiry triggers fresh JWKS fetch.
+	clk.Advance(301 * time.Second)
+	tokKid2Fresh := signRS256JWT(t, rsaKey2,
+		map[string]any{"alg": "RS256", "kid": "kid-2"},
+		map[string]any{
+			"iss": "https://appleid.apple.com",
+			"aud": "dev.agent-access.AgentAccess",
+			"sub": "sub-fresh",
+			"exp": clk.Now().Add(10 * time.Minute).Unix(),
+		},
+	)
+	if sub, err := verifier.VerifyIdentityToken(ctx, tokKid2Fresh); err != nil || sub != "sub-fresh" {
+		t.Fatalf("expected verify after cache expiry, got sub=%q err=%v", sub, err)
+	}
+	if got := jwksFetches.Load(); got != 4 {
+		t.Fatalf("expected 4 JWKS fetches after TTL expiry, got %d", got)
+	}
+}
+
+func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	rsaKey := generateTestRSAKey(t)
+	esKey, esPEM := generateTestES256PEM(t)
+
+	type mode struct {
+		tokenStatus   int
+		tokenResp     map[string]any
+		revokeStatus  int
+		revokeCalls   int
+		lastRevokeReq url.Values
+	}
+	var cur mode
+	resetMode := func(sub string) {
+		cur = mode{
+			tokenStatus: http.StatusOK,
+			tokenResp: map[string]any{
+				"access_token":  "acc-tok-123",
+				"refresh_token": "ref-tok-456",
+				"id_token": signRS256JWT(t, rsaKey,
+					map[string]any{"alg": "RS256", "kid": "kid-1"},
+					map[string]any{
+						"iss": "https://appleid.apple.com",
+						"aud": "dev.agent-access.AgentAccess",
+						"sub": sub,
+						"exp": clk.Now().Add(5 * time.Minute).Unix(),
+					},
+				),
+			},
+			revokeStatus: http.StatusOK,
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/keys":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{rsaPublicKeyToJWK("kid-1", &rsaKey.PublicKey)},
+			})
+		case "/auth/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			if r.Form.Get("grant_type") != "authorization_code" ||
+				r.Form.Get("client_id") != "dev.agent-access.AgentAccess" ||
+				r.Form.Get("code") == "" {
+				http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
+				return
+			}
+			hdr, claims := verifyES256JWT(t, &esKey.PublicKey, r.Form.Get("client_secret"))
+			if hdr["alg"] != "ES256" || hdr["kid"] != "KEY1234567" {
+				t.Fatalf("unexpected client_secret header: %+v", hdr)
+			}
+			if claims["iss"] != "TEAM123456" || claims["sub"] != "dev.agent-access.AgentAccess" || claims["aud"] != "https://appleid.apple.com" {
+				t.Fatalf("unexpected client_secret claims: %+v", claims)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(cur.tokenStatus)
+			_ = json.NewEncoder(w).Encode(cur.tokenResp)
+		case "/auth/revoke":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			verifyES256JWT(t, &esKey.PublicKey, r.Form.Get("client_secret"))
+			cur.revokeCalls++
+			cur.lastRevokeReq = r.Form
+			w.WriteHeader(cur.revokeStatus)
+			if cur.revokeStatus >= 400 {
+				_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
+		ClientID:      "dev.agent-access.AgentAccess",
+		TeamID:        "TEAM123456",
+		KeyID:         "KEY1234567",
+		PrivateKeyPEM: esPEM,
+		JWKSURL:       srv.URL + "/auth/keys",
+		TokenURL:      srv.URL + "/auth/token",
+		RevokeURL:     srv.URL + "/auth/revoke",
+		HTTPClient:    srv.Client(),
+		Clock:         clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppleAuthVerifier: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Matching subject succeeds and revokes refresh_token.
+	resetMode("apple-sub-1")
+	if err := verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-1"); err != nil {
+		t.Fatalf("RevokeAuthorizationCode: %v", err)
+	}
+	if cur.revokeCalls != 1 {
+		t.Fatalf("expected 1 revoke call, got %d", cur.revokeCalls)
+	}
+	if cur.lastRevokeReq.Get("token") != "ref-tok-456" || cur.lastRevokeReq.Get("token_type_hint") != "refresh_token" {
+		t.Fatalf("unexpected revoke form: %+v", cur.lastRevokeReq)
+	}
+
+	// 2. Falls back to access_token when refresh_token is absent.
+	resetMode("apple-sub-1")
+	delete(cur.tokenResp, "refresh_token")
+	if err := verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-2"); err != nil {
+		t.Fatalf("RevokeAuthorizationCode access_token fallback: %v", err)
+	}
+	if cur.lastRevokeReq.Get("token") != "acc-tok-123" || cur.lastRevokeReq.Get("token_type_hint") != "access_token" {
+		t.Fatalf("unexpected fallback revoke form: %+v", cur.lastRevokeReq)
+	}
+
+	// 3. Mismatched subject fails with ErrUnauthorized and does NOT call /auth/revoke.
+	resetMode("apple-sub-other")
+	err = verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-3")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on subject mismatch, got %v", err)
+	}
+	if cur.revokeCalls != 0 {
+		t.Fatalf("expected 0 revoke calls on subject mismatch, got %d", cur.revokeCalls)
+	}
+
+	// 4. Missing id_token fails with ErrUnauthorized and does NOT call /auth/revoke.
+	resetMode("apple-sub-1")
+	delete(cur.tokenResp, "id_token")
+	err = verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-4")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on missing id_token, got %v", err)
+	}
+	if cur.revokeCalls != 0 {
+		t.Fatalf("expected 0 revoke calls on missing id_token, got %d", cur.revokeCalls)
+	}
+
+	// 5. Apple /auth/token 400 invalid_grant returns ErrUnauthorized.
+	resetMode("apple-sub-1")
+	cur.tokenStatus = http.StatusBadRequest
+	cur.tokenResp = map[string]any{"error": "invalid_grant"}
+	err = verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "bad-code")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on 400 invalid_grant, got %v", err)
+	}
+
+	// 6. Apple /auth/revoke 500 propagates non-ErrUnauthorized error.
+	resetMode("apple-sub-1")
+	cur.revokeStatus = http.StatusInternalServerError
+	err = verifier.RevokeAuthorizationCode(ctx, "apple-sub-1", "auth-code-5")
+	if err == nil || errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected transient 500 error (not ErrUnauthorized), got %v", err)
+	}
+}

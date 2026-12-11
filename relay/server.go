@@ -35,17 +35,32 @@ type AppleAuthVerifier interface {
 }
 
 // VerifiedTransaction holds the verified fields extracted from an App Store
-// StoreKit 2 signed transaction JWS.
+// StoreKit 2 signed transaction JWS or App Store Server API response.
 type VerifiedTransaction struct {
 	OriginalTransactionID string
 	AppAccountToken       string
 	EntitledUntil         time.Time
 	ProductID             string
+	Revoked               bool
+	Environment           string
 }
 
-// AppStoreVerifier verifies StoreKit 2 signed transaction JWS payloads.
+// AppStoreNotification holds the verified fields extracted from an App Store
+// Server Notifications v2 signedPayload.
+type AppStoreNotification struct {
+	NotificationType string
+	Subtype          string
+	NotificationUUID string
+	Environment      string
+	Transaction      *VerifiedTransaction
+}
+
+// AppStoreVerifier verifies StoreKit 2 signed transaction JWS payloads,
+// queries the App Store Server API, and verifies App Store Server Notifications v2.
 type AppStoreVerifier interface {
 	VerifySignedTransaction(ctx context.Context, signedJWS string) (*VerifiedTransaction, error)
+	QueryLatestTransaction(ctx context.Context, originalTransactionID string) (*VerifiedTransaction, error)
+	VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error)
 }
 
 // Config controls relay timings and optional dev-only helpers.
@@ -213,6 +228,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/billing/appstore/verify", s.requireAuth(s.handleVerifyAppStoreTransaction))
 	s.mux.HandleFunc("POST /v1/billing/appstore/restore", s.requireAuth(s.handleRestoreAppStoreTransaction))
 	s.mux.HandleFunc("GET /v1/billing/status", s.requireAuth(s.handleBillingStatus))
+	s.mux.HandleFunc("POST /v1/notifications/apple", s.handleAppleNotificationWebhook)
 
 	// Host pairing (host init + poll, app view + approve).
 	s.mux.HandleFunc("POST /v1/pairings", s.handlePairingInit)
@@ -529,12 +545,16 @@ func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "unexpected app store product_id")
 		return
 	}
+	entitledUntil := tx.EntitledUntil
+	if tx.Revoked {
+		entitledUntil = time.Time{}
+	}
 	ent, err := s.store.VerifyOrRestoreEntitlement(
 		r.Context(),
 		principal.UserID,
 		tx.OriginalTransactionID,
 		tx.AppAccountToken,
-		tx.EntitledUntil,
+		entitledUntil,
 		allowTransfer,
 		s.clock.Now(),
 	)
@@ -545,17 +565,135 @@ func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Reques
 	s.writeProto(w, http.StatusOK, ent)
 }
 
+func (s *Server) ensureCurrentEntitlement(ctx context.Context, userID string) (*pb.EntitlementStatus, error) {
+	now := s.clock.Now()
+	ent, err := s.store.GetEntitlementStatus(ctx, userID, now)
+	if err != nil {
+		return nil, err
+	}
+	if ent.Active || ent.EntitledUntil <= 0 || s.appStoreVerifier == nil {
+		return ent, nil
+	}
+	originalTxID, err := s.store.GetUserOriginalTransactionID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(originalTxID) == "" {
+		return ent, nil
+	}
+	expiredUntil := time.Unix(ent.EntitledUntil, 0).UTC()
+	claimed, err := s.store.TryClaimEntitlementRequery(ctx, userID, expiredUntil, now)
+	if err != nil {
+		return nil, err
+	}
+	if !claimed {
+		if refreshed, getErr := s.store.GetEntitlementStatus(ctx, userID, now); getErr == nil {
+			return refreshed, nil
+		}
+		return ent, nil
+	}
+	tx, err := s.appStoreVerifier.QueryLatestTransaction(ctx, originalTxID)
+	if err != nil || tx == nil {
+		s.logger.Warn("app store entitlement re-query failed",
+			slog.String("user_id", userID),
+			slog.Any("error", err),
+		)
+		return ent, nil
+	}
+	if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
+		s.logger.Warn("app store entitlement re-query returned unexpected product_id",
+			slog.String("user_id", userID),
+			slog.String("product_id", tx.ProductID),
+		)
+		return ent, nil
+	}
+	updated, err := s.store.ApplyEntitlementUpdate(ctx, userID, originalTxID, tx.EntitledUntil, tx.Revoked, now)
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 func (s *Server) handleBillingStatus(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
 	if principal.Kind == PrincipalHost {
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
 		return
 	}
-	ent, err := s.store.GetEntitlementStatus(r.Context(), principal.UserID, s.clock.Now())
+	ent, err := s.ensureCurrentEntitlement(r.Context(), principal.UserID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	s.writeProto(w, http.StatusOK, ent)
+}
+
+func (s *Server) handleAppleNotificationWebhook(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes+1))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "failed reading request body")
+		return
+	}
+	if len(data) > maxHTTPBodyBytes {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "request body exceeds maximum allowed size")
+		return
+	}
+	var payload struct {
+		SignedPayload string `json:"signedPayload"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil || strings.TrimSpace(payload.SignedPayload) == "" {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "signedPayload is required")
+		return
+	}
+	if s.appStoreVerifier == nil {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "app store verifier is not configured")
+		return
+	}
+	notif, err := s.appStoreVerifier.VerifyNotificationV2(r.Context(), payload.SignedPayload)
+	if err != nil || notif == nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid app store notification")
+		return
+	}
+	s.logger.Info("app store notification received",
+		slog.String("notification_type", notif.NotificationType),
+		slog.String("notification_uuid", notif.NotificationUUID),
+		slog.String("environment", notif.Environment),
+	)
+
+	tx := notif.Transaction
+	if tx == nil || strings.TrimSpace(tx.OriginalTransactionID) == "" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if tx.ProductID != "" && tx.ProductID != s.cfg.ExpectedProductID {
+		s.logger.Warn("ignoring app store notification for unexpected product_id",
+			slog.String("notification_type", notif.NotificationType),
+			slog.String("notification_uuid", notif.NotificationUUID),
+			slog.String("product_id", tx.ProductID),
+		)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	revoked := tx.Revoked || notif.NotificationType == "REFUND" || notif.NotificationType == "REVOKE"
+	if !revoked && tx.EntitledUntil.IsZero() {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if _, err := s.store.ApplyEntitlementUpdate(r.Context(), "", tx.OriginalTransactionID, tx.EntitledUntil, revoked, s.clock.Now()); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.logger.Info("ignoring app store notification for unknown transaction",
+				slog.String("notification_type", notif.NotificationType),
+				slog.String("notification_uuid", notif.NotificationUUID),
+			)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -821,12 +959,12 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 		return
 	}
 	now := s.clock.Now()
-	acct, err := s.store.GetAccount(r.Context(), principal.UserID)
+	ent, err := s.ensureCurrentEntitlement(r.Context(), principal.UserID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	if !now.Before(acct.EntitledUntil) {
+	if !ent.Active {
 		s.writeError(w, http.StatusPaymentRequired, pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE, "subscription inactive")
 		return
 	}
@@ -1326,11 +1464,14 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 		if len(parts) > 3 && strings.TrimSpace(parts[3]) != "" {
 			productID = strings.TrimSpace(parts[3])
 		}
+		revoked := len(parts) > 4 && strings.EqualFold(strings.TrimSpace(parts[4]), "revoked")
 		return &VerifiedTransaction{
 			OriginalTransactionID: txID,
 			AppAccountToken:       appAccountToken,
 			EntitledUntil:         entitledUntil,
 			ProductID:             productID,
+			Revoked:               revoked,
+			Environment:           "Sandbox",
 		}, nil
 	}
 	parts := strings.Split(trimmed, ".")
@@ -1344,7 +1485,9 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 			TransactionID         string `json:"transactionId"`
 			AppAccountToken       string `json:"appAccountToken"`
 			ExpiresDate           int64  `json:"expiresDate"`
+			RevocationDate        int64  `json:"revocationDate"`
 			ProductID             string `json:"productId"`
+			Environment           string `json:"environment"`
 		}
 		if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 			return nil, err
@@ -1360,12 +1503,159 @@ func (v devAppStoreVerifier) VerifySignedTransaction(_ context.Context, signedJW
 		if claims.ExpiresDate > 0 {
 			entitledUntil = time.UnixMilli(claims.ExpiresDate).UTC()
 		}
+		env := strings.TrimSpace(claims.Environment)
+		if env == "" {
+			env = "Sandbox"
+		}
 		return &VerifiedTransaction{
 			OriginalTransactionID: txID,
 			AppAccountToken:       strings.TrimSpace(claims.AppAccountToken),
 			EntitledUntil:         entitledUntil,
 			ProductID:             strings.TrimSpace(claims.ProductID),
+			Revoked:               claims.RevocationDate > 0,
+			Environment:           env,
 		}, nil
 	}
 	return nil, errors.New("invalid dev signed transaction jws")
+}
+
+func (v devAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalTransactionID string) (*VerifiedTransaction, error) {
+	txID := strings.TrimSpace(originalTransactionID)
+	if txID == "" {
+		return nil, errors.New("missing originalTransactionId")
+	}
+	now := time.Now().UTC()
+	if v.clock != nil {
+		now = v.clock.Now()
+	}
+	return &VerifiedTransaction{
+		OriginalTransactionID: txID,
+		EntitledUntil:         now.Add(365 * 24 * time.Hour),
+		ProductID:             "dev.agentaccess.pro.yearly",
+		Environment:           "Sandbox",
+	}, nil
+}
+
+func (v devAppStoreVerifier) VerifyNotificationV2(ctx context.Context, signedPayload string) (*AppStoreNotification, error) {
+	trimmed := strings.TrimSpace(signedPayload)
+	if trimmed == "" {
+		return nil, errors.New("empty signedPayload")
+	}
+	now := time.Now().UTC()
+	if v.clock != nil {
+		now = v.clock.Now()
+	}
+	if strings.HasPrefix(trimmed, "dev-notif:") {
+		parts := strings.Split(strings.TrimPrefix(trimmed, "dev-notif:"), ":")
+		notifType := strings.TrimSpace(parts[0])
+		if notifType == "" {
+			return nil, errors.New("missing notificationType in dev-notif")
+		}
+		var subtype, txID string
+		if len(parts) > 1 {
+			subtype = strings.TrimSpace(parts[1])
+		}
+		if len(parts) > 2 {
+			txID = strings.TrimSpace(parts[2])
+		}
+		entitledUntil := now.Add(365 * 24 * time.Hour)
+		if len(parts) > 3 && strings.TrimSpace(parts[3]) != "" {
+			sec, err := strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			if sec <= 0 {
+				entitledUntil = time.Time{}
+			} else {
+				entitledUntil = time.Unix(sec, 0).UTC()
+			}
+		}
+		revoked := (len(parts) > 4 && strings.EqualFold(strings.TrimSpace(parts[4]), "revoked")) ||
+			notifType == "REFUND" || notifType == "REVOKE"
+		var tx *VerifiedTransaction
+		if txID != "" {
+			tx = &VerifiedTransaction{
+				OriginalTransactionID: txID,
+				EntitledUntil:         entitledUntil,
+				ProductID:             "dev.agentaccess.pro.yearly",
+				Revoked:               revoked,
+				Environment:           "Sandbox",
+			}
+		}
+		return &AppStoreNotification{
+			NotificationType: notifType,
+			Subtype:          subtype,
+			NotificationUUID: "dev-uuid-" + notifType,
+			Environment:      "Sandbox",
+			Transaction:      tx,
+		}, nil
+	}
+
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("invalid dev notification jws")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		NotificationType string `json:"notificationType"`
+		Subtype          string `json:"subtype"`
+		NotificationUUID string `json:"notificationUUID"`
+		Data             struct {
+			Environment           string `json:"environment"`
+			SignedTransactionInfo string `json:"signedTransactionInfo"`
+			SignedRenewalInfo     string `json:"signedRenewalInfo"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(payloadBytes, &body); err != nil {
+		return nil, err
+	}
+	notifType := strings.TrimSpace(body.NotificationType)
+	if notifType == "" {
+		return nil, errors.New("missing notificationType in JWS")
+	}
+	env := strings.TrimSpace(body.Data.Environment)
+	if env == "" {
+		env = "Sandbox"
+	}
+
+	var tx *VerifiedTransaction
+	if strings.TrimSpace(body.Data.SignedTransactionInfo) != "" {
+		tx, err = v.VerifySignedTransaction(ctx, body.Data.SignedTransactionInfo)
+		if err != nil {
+			return nil, err
+		}
+		if tx.Environment == "" {
+			tx.Environment = env
+		}
+	}
+	if strings.TrimSpace(body.Data.SignedRenewalInfo) != "" && tx != nil {
+		rParts := strings.Split(strings.TrimSpace(body.Data.SignedRenewalInfo), ".")
+		if len(rParts) == 3 {
+			if rBytes, err := base64.RawURLEncoding.DecodeString(rParts[1]); err == nil {
+				var renewal struct {
+					GracePeriodExpiresDate int64 `json:"gracePeriodExpiresDate"`
+				}
+				if json.Unmarshal(rBytes, &renewal) == nil && renewal.GracePeriodExpiresDate > 0 {
+					grace := time.UnixMilli(renewal.GracePeriodExpiresDate).UTC()
+					if notifType == "DID_FAIL_TO_RENEW" || grace.After(tx.EntitledUntil) {
+						tx.EntitledUntil = grace
+					}
+				}
+			}
+		}
+	}
+	if tx != nil && (notifType == "REFUND" || notifType == "REVOKE") {
+		tx.Revoked = true
+	}
+
+	return &AppStoreNotification{
+		NotificationType: notifType,
+		Subtype:          strings.TrimSpace(body.Subtype),
+		NotificationUUID: strings.TrimSpace(body.NotificationUUID),
+		Environment:      env,
+		Transaction:      tx,
+	}, nil
 }
