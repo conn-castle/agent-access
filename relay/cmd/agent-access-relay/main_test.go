@@ -1,0 +1,303 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
+	"github.com/conn-castle/agent-access/relay"
+)
+
+func mapEnv(values map[string]string) func(string) string {
+	return func(k string) string {
+		return values[k]
+	}
+}
+
+func generateTestP8PEM(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{
+		Type:  "PRIVATE KEY",
+		Bytes: der,
+	}))
+}
+
+func TestValidateProductionGuard(t *testing.T) {
+	cases := []struct {
+		name    string
+		devAuth bool
+		env     map[string]string
+		wantErr bool
+	}{
+		{
+			name:    "dev_auth_false_allows_production_and_table",
+			devAuth: false,
+			env: map[string]string{
+				"RELAY_ENV":            "production",
+				"AGENT_ACCESS_ENV":     "production",
+				"NODE_ENV":             "production",
+				"RELAY_DYNAMODB_TABLE": "AgentAccessStack-RelayTable",
+			},
+			wantErr: false,
+		},
+		{
+			name:    "dev_auth_true_allowed_in_empty_env",
+			devAuth: true,
+			env:     map[string]string{},
+			wantErr: false,
+		},
+		{
+			name:    "dev_auth_true_allowed_in_development_env",
+			devAuth: true,
+			env: map[string]string{
+				"RELAY_ENV":        "development",
+				"AGENT_ACCESS_ENV": "local",
+				"NODE_ENV":         "test",
+			},
+			wantErr: false,
+		},
+		{
+			name:    "dev_auth_true_rejected_when_RELAY_ENV_production",
+			devAuth: true,
+			env: map[string]string{
+				"RELAY_ENV": "production",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "dev_auth_true_rejected_when_RELAY_ENV_case_insensitive_production",
+			devAuth: true,
+			env: map[string]string{
+				"RELAY_ENV": " Production ",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "dev_auth_true_rejected_when_AGENT_ACCESS_ENV_production",
+			devAuth: true,
+			env: map[string]string{
+				"AGENT_ACCESS_ENV": "PRODUCTION",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "dev_auth_true_rejected_when_NODE_ENV_production",
+			devAuth: true,
+			env: map[string]string{
+				"NODE_ENV": "production",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "dev_auth_true_rejected_when_RELAY_DYNAMODB_TABLE_set",
+			devAuth: true,
+			env: map[string]string{
+				"RELAY_DYNAMODB_TABLE": "AgentAccessRelayTable",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProductionGuard(tc.devAuth, mapEnv(tc.env))
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildRelayRuntime(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	p8 := generateTestP8PEM(t)
+
+	validProdEnv := func() map[string]string {
+		return map[string]string{
+			"RELAY_ENV":               "production",
+			"RELAY_DYNAMODB_TABLE":    "AgentAccessRelayTable",
+			"APPLE_BUNDLE_ID":         "dev.agent-access.AgentAccess",
+			"APPLE_TEAM_ID":           "TEAM123456",
+			"APPLE_PRODUCT_ID":        "dev.agentaccess.pro.custom",
+			"SIWA_KEY_ID":             "SIWAKEY1",
+			"SIWA_PRIVATE_KEY_P8":     p8,
+			"APPSTORE_ISSUER_ID":      "11111111-2222-3333-4444-555555555555",
+			"APPSTORE_KEY_ID":         "ASKEY1",
+			"APPSTORE_PRIVATE_KEY_P8": p8,
+			"APNS_KEY_ID":             "APNSKEY1",
+			"APNS_PRIVATE_KEY_P8":     strings.ReplaceAll(p8, "\n", `\n`),
+			"APNS_USE_SANDBOX":        "false",
+		}
+	}
+
+	t.Run("local_dev_defaults_to_memory_store", func(t *testing.T) {
+		rt, err := buildRelayRuntime(context.Background(), true, mapEnv(nil), logger, nil)
+		if err != nil {
+			t.Fatalf("buildRelayRuntime: %v", err)
+		}
+		if _, ok := rt.store.(*relay.MemoryStore); !ok {
+			t.Fatalf("expected *relay.MemoryStore, got %T", rt.store)
+		}
+		if !rt.cfg.EnableDevAuth {
+			t.Fatal("expected EnableDevAuth=true")
+		}
+		if rt.cfg.AppleAuthVerifier != nil || rt.cfg.AppStoreVerifier != nil || rt.notifier != nil {
+			t.Fatal("expected real verifiers and notifier nil when env vars unset")
+		}
+	})
+
+	t.Run("production_rejects_dev_auth", func(t *testing.T) {
+		env := validProdEnv()
+		_, err := buildRelayRuntime(context.Background(), true, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
+			return relay.NewMemoryStore(), nil
+		})
+		if err == nil {
+			t.Fatal("expected error when devAuth=true in production")
+		}
+	})
+
+	t.Run("production_fails_loudly_for_each_missing_required_var", func(t *testing.T) {
+		required := []string{
+			"RELAY_DYNAMODB_TABLE",
+			"APPLE_BUNDLE_ID",
+			"APPLE_TEAM_ID",
+			"SIWA_KEY_ID",
+			"SIWA_PRIVATE_KEY_P8",
+			"APPSTORE_ISSUER_ID",
+			"APPSTORE_KEY_ID",
+			"APPSTORE_PRIVATE_KEY_P8",
+			"APNS_KEY_ID",
+			"APNS_PRIVATE_KEY_P8",
+		}
+		for _, missingKey := range required {
+			env := validProdEnv()
+			delete(env, missingKey)
+			_, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
+				return relay.NewMemoryStore(), nil
+			})
+			if err == nil || !strings.Contains(err.Error(), missingKey) {
+				t.Fatalf("missing %s: expected error mentioning %s, got %v", missingKey, missingKey, err)
+			}
+		}
+	})
+
+	t.Run("production_fails_on_invalid_pem_or_bool_or_store_error", func(t *testing.T) {
+		env := validProdEnv()
+		env["APNS_USE_SANDBOX"] = "not-a-bool"
+		if _, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, nil); err == nil {
+			t.Fatal("expected error for invalid APNS_USE_SANDBOX")
+		}
+
+		env = validProdEnv()
+		env["SIWA_PRIVATE_KEY_P8"] = "not-a-pem"
+		if _, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
+			return relay.NewMemoryStore(), nil
+		}); err == nil {
+			t.Fatal("expected error for invalid SIWA_PRIVATE_KEY_P8")
+		}
+
+		env = validProdEnv()
+		if _, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
+			return nil, errors.New("ddb init boom")
+		}); err == nil {
+			t.Fatal("expected error when ddbFactory fails")
+		}
+	})
+
+	t.Run("production_wires_dynamodb_verifiers_apns_and_product_id", func(t *testing.T) {
+		env := validProdEnv()
+		var gotTable string
+		fakeStore := relay.NewMemoryStore()
+		rt, err := buildRelayRuntime(context.Background(), false, mapEnv(env), logger, func(_ context.Context, tableName string) (relay.Store, error) {
+			gotTable = tableName
+			return fakeStore, nil
+		})
+		if err != nil {
+			t.Fatalf("buildRelayRuntime: %v", err)
+		}
+		if gotTable != "AgentAccessRelayTable" {
+			t.Fatalf("expected table AgentAccessRelayTable, got %q", gotTable)
+		}
+		if rt.store != fakeStore {
+			t.Fatalf("expected store from ddbFactory")
+		}
+		if !rt.isProd || rt.ddbTable != "AgentAccessRelayTable" {
+			t.Fatalf("unexpected runtime flags: isProd=%v ddbTable=%q", rt.isProd, rt.ddbTable)
+		}
+		if rt.cfg.ExpectedProductID != "dev.agentaccess.pro.custom" {
+			t.Fatalf("expected custom product id, got %q", rt.cfg.ExpectedProductID)
+		}
+		if _, ok := rt.cfg.AppleAuthVerifier.(*relay.RealAppleAuthVerifier); !ok {
+			t.Fatalf("expected *relay.RealAppleAuthVerifier, got %T", rt.cfg.AppleAuthVerifier)
+		}
+		if _, ok := rt.cfg.AppStoreVerifier.(*relay.RealAppStoreVerifier); !ok {
+			t.Fatalf("expected *relay.RealAppStoreVerifier, got %T", rt.cfg.AppStoreVerifier)
+		}
+		if _, ok := rt.notifier.(*relay.APNsNotifier); !ok {
+			t.Fatalf("expected *relay.APNsNotifier, got %T", rt.notifier)
+		}
+	})
+
+	t.Run("on_unregistered_clears_device_apns_token", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		ctx := context.Background()
+		now := time.Now().UTC()
+		if err := store.EnsureAccount(ctx, "user-apns", now.Add(time.Hour), now); err != nil {
+			t.Fatalf("EnsureAccount: %v", err)
+		}
+		if err := store.CreateDevice(ctx, &relay.StoredDevice{
+			ID:        "dev-ios-1",
+			UserID:    "user-apns",
+			Name:      "iPhone",
+			Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+			APNSToken: "stale-apns-tok",
+			CreatedAt: now,
+		}, []byte("01234567890123456789012345678901")); err != nil {
+			t.Fatalf("CreateDevice: %v", err)
+		}
+
+		cb := onUnregisteredDeviceToken(store, logger)
+		cb(ctx, "dev-ios-1")
+
+		devs, _, err := store.ListDevicesAndHosts(ctx, "user-apns")
+		if err != nil {
+			t.Fatalf("ListDevicesAndHosts: %v", err)
+		}
+		if len(devs) != 1 || devs[0].APNSToken != "" {
+			t.Fatalf("expected cleared APNSToken, got %+v", devs)
+		}
+	})
+
+	t.Run("resolve_listen_addr", func(t *testing.T) {
+		if got := resolveListenAddr("127.0.0.1:8080", false, mapEnv(map[string]string{"PORT": "9090"})); got != ":9090" {
+			t.Fatalf("expected :9090 from PORT, got %q", got)
+		}
+		if got := resolveListenAddr(":8080", true, mapEnv(map[string]string{"PORT": "9090"})); got != ":8080" {
+			t.Fatalf("expected explicit flag :8080 to win over PORT, got %q", got)
+		}
+		if got := resolveListenAddr("127.0.0.1:8080", false, mapEnv(nil)); got != "127.0.0.1:8080" {
+			t.Fatalf("expected default addr, got %q", got)
+		}
+	})
+}
