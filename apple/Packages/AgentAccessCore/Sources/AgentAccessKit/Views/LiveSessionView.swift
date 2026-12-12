@@ -16,6 +16,7 @@ public struct LiveSessionView: View {
     @State private var stdinText = ""
     @State private var copiedCode: String?
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var autoSentEnterTextLength: Int?
 
     public init(
         session: ActiveLiveSession,
@@ -100,6 +101,13 @@ public struct LiveSessionView: View {
             }
         }
         .padding()
+        .task(id: session.isCompleted) {
+            guard session.isCompleted else { return }
+            try? await Task.sleep(for: .milliseconds(2500))
+            if !Task.isCancelled && session.isCompleted {
+                onDismissCompleted()
+            }
+        }
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
@@ -140,10 +148,6 @@ public struct LiveSessionView: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(remaining <= 30 ? .red : .secondary)
             }
-        } else {
-            Label("Expiry unknown", systemImage: "clock.badge.questionmark")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -151,13 +155,18 @@ public struct LiveSessionView: View {
         let codes = detectedDeviceCodes
         let primaryCode = codes.first
         let primaryLink = session.links.first
+        let extraLinks: [CapturedLink] = if primaryCode != nil, let primaryLink {
+            session.links.filter { $0.id != primaryLink.id }
+        } else {
+            session.links
+        }
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if let primaryCode, let primaryLink {
                     Button {
                         copyToClipboard(primaryCode)
-                        onOpenLink(primaryLink)
+                        openLinkAndUnblockIfNeeded(primaryLink)
                     } label: {
                         Label(
                             copiedCode == primaryCode
@@ -183,9 +192,9 @@ public struct LiveSessionView: View {
                     .buttonStyle(.bordered)
                 }
 
-                ForEach(session.links) { link in
+                ForEach(extraLinks) { link in
                     Button {
-                        onOpenLink(link)
+                        openLinkAndUnblockIfNeeded(link)
                     } label: {
                         Label(link.domain, systemImage: link.hasLoopbackRedirect ? "arrow.triangle.branch" : "safari")
                             .font(.caption.weight(.medium))
@@ -193,6 +202,16 @@ public struct LiveSessionView: View {
                     .buttonStyle(.bordered)
                 }
             }
+        }
+    }
+
+    private func openLinkAndUnblockIfNeeded(_ link: CapturedLink) {
+        onOpenLink(link)
+        if !session.isCompleted,
+           URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: session.terminalText),
+           autoSentEnterTextLength != session.terminalText.count {
+            autoSentEnterTextLength = session.terminalText.count
+            onSendStdin("\r")
         }
     }
 

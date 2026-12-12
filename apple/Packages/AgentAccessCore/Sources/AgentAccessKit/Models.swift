@@ -414,6 +414,28 @@ public enum URLUtilities {
 
         return found
     }
+
+    /// Detects interactive prompts (such as `gh auth login --web`) that wait for
+    /// a bare Enter keypress solely before opening the verification URL in a browser.
+    /// When the user clicks Open / Copy & Open in the app UI, sending `\r` unblocks
+    /// the CLI immediately so polling starts without a manual second step.
+    public static func isAwaitingEnterToOpenBrowser(terminalText: String) -> Bool {
+        let tailLines = terminalText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .suffix(3)
+        guard !tailLines.isEmpty else { return false }
+        let tail = tailLines.joined(separator: " ").lowercased()
+        let markers = [
+            "press enter to open",
+            "hit enter to open",
+            "press return to open",
+            "press [enter] to open",
+            "press <enter> to open",
+        ]
+        return markers.contains { tail.contains($0) }
+    }
 }
 
 public final class ANSIURLScanner: @unchecked Sendable {

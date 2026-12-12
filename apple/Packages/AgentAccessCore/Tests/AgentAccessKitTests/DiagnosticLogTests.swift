@@ -50,3 +50,14 @@ import Testing
     let noise = "Date 2026-1212 one-time link https://example.com/auth?code=ABCD-1234 status ok"
     #expect(URLUtilities.extractDeviceCodes(from: noise).isEmpty)
 }
+
+@Test func detectsPressEnterToOpenBrowserPrompt() {
+    let ghPrompt = """
+    ! First copy your one-time code: 7C43-92CF
+    Press Enter to open https://github.com/login/device in your browser...
+    """
+    #expect(URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: ghPrompt) == true)
+    #expect(URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: "Hit Enter to open the login page") == true)
+    #expect(URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: "Authentication complete!") == false)
+    #expect(URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: "Enter password:") == false)
+}

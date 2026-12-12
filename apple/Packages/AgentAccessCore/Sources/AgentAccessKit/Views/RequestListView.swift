@@ -7,6 +7,18 @@ public struct RequestListView: View {
         self.coordinator = coordinator
     }
 
+    private var clearBrowserSessionAction: (() -> Void)? {
+        #if os(iOS)
+        return {
+            Task {
+                await coordinator.clearBrowserSession()
+            }
+        }
+        #else
+        return nil
+        #endif
+    }
+
     public var body: some View {
         Group {
             if let session = coordinator.activeSession {
@@ -28,11 +40,7 @@ public struct RequestListView: View {
                             await coordinator.openCapturedLink(link)
                         }
                     },
-                    onClearBrowserSession: {
-                        Task {
-                            await coordinator.clearBrowserSession()
-                        }
-                    },
+                    onClearBrowserSession: clearBrowserSessionAction,
                     onAbort: {
                         Task {
                             await coordinator.abortActiveSession()
