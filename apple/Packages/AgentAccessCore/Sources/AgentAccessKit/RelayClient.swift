@@ -319,7 +319,51 @@ public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, U
             }
         }
         let detail = error?.localizedDescription ?? "WebSocket handshake failed"
+        DiagnosticLog.warning("relay.ws", "handshake_failed", fields: [
+            "path": DiagnosticLog.sanitizePath(task.originalRequest?.url?.path ?? ""),
+            "error": detail,
+        ])
         continuation.resume(throwing: RelayClientError.networkError(detail))
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let method = task.originalRequest?.httpMethod ?? "?"
+        let path = DiagnosticLog.sanitizePath(task.originalRequest?.url?.path ?? "")
+        let totalMs = Int((metrics.taskInterval.duration * 1000).rounded())
+        guard let tx = metrics.transactionMetrics.last else {
+            DiagnosticLog.info("net.metrics", "task_metrics", fields: [
+                "method": method,
+                "path": path,
+                "total_ms": "\(totalMs)",
+                "tx_count": "\(metrics.transactionMetrics.count)",
+            ])
+            return
+        }
+        let status = (tx.response as? HTTPURLResponse)?.statusCode ?? 0
+        func ms(_ start: Date?, _ end: Date?) -> String {
+            guard let start, let end else { return "-" }
+            return "\(Int((end.timeIntervalSince(start) * 1000).rounded()))"
+        }
+        DiagnosticLog.info("net.metrics", "task_metrics", fields: [
+            "method": method,
+            "path": path,
+            "status": "\(status)",
+            "proto": tx.networkProtocolName ?? "-",
+            "reused": tx.isReusedConnection ? "true" : "false",
+            "cellular": tx.isCellular ? "true" : "false",
+            "constrained": tx.isConstrained ? "true" : "false",
+            "proxy": tx.isProxyConnection ? "true" : "false",
+            "dns_ms": ms(tx.domainLookupStartDate, tx.domainLookupEndDate),
+            "tcp_ms": ms(tx.connectStartDate, tx.connectEndDate),
+            "tls_ms": ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate),
+            "req_ms": ms(tx.requestStartDate, tx.requestEndDate),
+            "ttfb_ms": ms(tx.requestEndDate, tx.responseStartDate),
+            "total_ms": "\(totalMs)",
+        ])
     }
 }
 
@@ -932,7 +976,11 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
 
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 75
+        let waitSeconds = queryItems
+            .first(where: { $0.name == "wait_seconds" })
+            .flatMap { $0.value.flatMap(Int.init) } ?? 0
+        let timeoutSeconds: TimeInterval = waitSeconds > 0 ? TimeInterval(waitSeconds + 15) : 25
+        request.timeoutInterval = timeoutSeconds
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
 
         if let bodyData {
@@ -947,26 +995,72 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        let sanitizedPath = DiagnosticLog.sanitizePath(cleanPath)
+        let startedAt = Date()
+        DiagnosticLog.info("relay.http", "request_start", fields: [
+            "method": method,
+            "path": sanitizedPath,
+            "timeout_s": "\(Int(timeoutSeconds))",
+            "wait_s": "\(waitSeconds)",
+        ])
+
         let responseData: Data
         let urlResponse: URLResponse
         do {
             (responseData, urlResponse) = try await session.data(for: request)
         } catch {
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            let nsErr = error as NSError
+            DiagnosticLog.error("relay.http", "request_network_error", fields: [
+                "method": method,
+                "path": sanitizedPath,
+                "duration_ms": "\(durationMs)",
+                "domain": nsErr.domain,
+                "code": "\(nsErr.code)",
+                "desc": error.localizedDescription,
+            ])
             throw RelayClientError.networkError(error.localizedDescription)
         }
 
+        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
         guard let httpResponse = urlResponse as? HTTPURLResponse else {
+            DiagnosticLog.error("relay.http", "request_non_http", fields: [
+                "method": method,
+                "path": sanitizedPath,
+                "duration_ms": "\(durationMs)",
+            ])
             throw RelayClientError.invalidResponse("non-HTTP response")
         }
 
         if (300..<400).contains(httpResponse.statusCode) {
+            DiagnosticLog.warning("relay.http", "request_redirect_blocked", fields: [
+                "method": method,
+                "path": sanitizedPath,
+                "status": "\(httpResponse.statusCode)",
+                "duration_ms": "\(durationMs)",
+            ])
             throw RelayClientError.redirectBlocked(httpResponse.statusCode)
         }
 
         if httpResponse.statusCode >= 400 && !allowedErrorStatuses.contains(httpResponse.statusCode) {
-            throw Self.mapErrorResponse(status: httpResponse.statusCode, body: responseData)
+            let mapped = Self.mapErrorResponse(status: httpResponse.statusCode, body: responseData)
+            DiagnosticLog.warning("relay.http", "request_http_error", fields: [
+                "method": method,
+                "path": sanitizedPath,
+                "status": "\(httpResponse.statusCode)",
+                "duration_ms": "\(durationMs)",
+                "error": mapped.localizedDescription,
+            ])
+            throw mapped
         }
 
+        DiagnosticLog.info("relay.http", "request_ok", fields: [
+            "method": method,
+            "path": sanitizedPath,
+            "status": "\(httpResponse.statusCode)",
+            "duration_ms": "\(durationMs)",
+            "bytes": "\(responseData.count)",
+        ])
         return (httpResponse.statusCode, responseData)
     }
 

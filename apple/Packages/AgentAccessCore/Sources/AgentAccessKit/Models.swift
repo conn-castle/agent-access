@@ -347,6 +347,73 @@ public enum URLUtilities {
         }
         return String(format: "%02d:%02d", minutes, seconds)
     }
+
+    /// Extracts one-time device/verification codes (e.g., `7C4C-4605`, `ABCD-EFGH`,
+    /// or keyword-labeled codes like `enter the code: A1B2C3D4`) from sanitized
+    /// terminal output so the app UI can present a one-tap Copy Code button.
+    public static func extractDeviceCodes(from terminalText: String) -> [String] {
+        guard !terminalText.isEmpty else { return [] }
+
+        // Strip URLs first so query/path tokens inside URLs are never mistaken for codes.
+        let urlRegex = try? NSRegularExpression(pattern: #"https?://\S+"#, options: [.caseInsensitive])
+        let stripped: String
+        if let urlRegex {
+            let fullRange = NSRange(terminalText.startIndex..., in: terminalText)
+            stripped = urlRegex.stringByReplacingMatches(in: terminalText, options: [], range: fullRange, withTemplate: " ")
+        } else {
+            stripped = terminalText
+        }
+
+        var found: [String] = []
+        var seen: Set<String> = []
+
+        func appendIfValid(_ candidate: String, allowUnsegmented: Bool) {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let hasUpperLetter = trimmed.unicodeScalars.contains { $0.value >= 65 && $0.value <= 90 }
+            let hasDigit = trimmed.unicodeScalars.contains { $0.value >= 48 && $0.value <= 57 }
+            if trimmed.contains("-") {
+                // Hyphenated codes (e.g. 7C4C-4605, ABCD-EFGH): must contain an uppercase letter
+                // so dates like 2026-1212 or numeric IDs are excluded.
+                guard hasUpperLetter else { return }
+            } else {
+                guard allowUnsegmented, trimmed.count >= 6, trimmed.count <= 12, hasUpperLetter, hasDigit else {
+                    return
+                }
+            }
+            if seen.insert(trimmed).inserted {
+                found.append(trimmed)
+            }
+        }
+
+        // 1. Keyword-labeled codes (supports newline between label and code, e.g. aws sso / codex).
+        let labeledPattern = #"(?i)(?:one-time|user|device|verification|confirmation|login|enter|type|paste)(?:\s+(?:this|the|your))?\s+code(?:\s+is)?\s*[:\s]+\s*([A-Z0-9]{4,5}-[A-Z0-9]{4,5}|[A-Z0-9]{6,12})(?![A-Za-z0-9\-])"#
+        if let regex = try? NSRegularExpression(pattern: labeledPattern) {
+            let range = NSRange(stripped.startIndex..., in: stripped)
+            for match in regex.matches(in: stripped, options: [], range: range) {
+                if match.numberOfRanges > 1, let codeRange = Range(match.range(at: 1), in: stripped) {
+                    let candidate = String(stripped[codeRange])
+                    // Ensure token itself is uppercase/digits (case-insensitive flag applies to the label).
+                    if candidate == candidate.uppercased() {
+                        appendIfValid(candidate, allowUnsegmented: true)
+                    }
+                }
+            }
+        }
+
+        // 2. Standalone uppercase XXXX-XXXX or XXXXX-XXXXX device codes.
+        let standalonePattern = #"(?<![A-Za-z0-9\-/._=])([A-Z0-9]{4,5}-[A-Z0-9]{4,5})(?![A-Za-z0-9\-/._=])"#
+        if let regex = try? NSRegularExpression(pattern: standalonePattern) {
+            let range = NSRange(stripped.startIndex..., in: stripped)
+            for match in regex.matches(in: stripped, options: [], range: range) {
+                if match.numberOfRanges > 1, let codeRange = Range(match.range(at: 1), in: stripped) {
+                    appendIfValid(String(stripped[codeRange]), allowUnsegmented: false)
+                }
+            }
+        }
+
+        return found
+    }
 }
 
 public final class ANSIURLScanner: @unchecked Sendable {

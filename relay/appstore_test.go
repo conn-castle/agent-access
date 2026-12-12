@@ -1155,3 +1155,83 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_UpstreamErrors(t *testing.T
 		t.Fatalf("expected ErrUpstreamApple on body read error, got %v", err)
 	}
 }
+
+func TestRealAppStoreVerifierDefaultSandboxURLAndPreReleaseProduction401Fallback(t *testing.T) {
+	if defaultAppStoreSandboxURL != "https://api.storekit-sandbox.itunes.apple.com" {
+		t.Fatalf("unexpected defaultAppStoreSandboxURL %q", defaultAppStoreSandboxURL)
+	}
+
+	now := time.Date(2026, 12, 12, 19, 0, 0, 0, time.UTC)
+	clk := &testClock{now: now}
+	chain := generateTestAppleCertChain(t, now)
+	_, apiPEM := generateTestES256PEM(t)
+
+	sbxTxJWS := chain.signJWS(t, map[string]any{
+		"originalTransactionId": "orig-prerelease-1",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
+		"environment":           "Sandbox",
+		"signedDate":            now.UnixMilli(),
+		"expiresDate":           now.Add(14 * 24 * time.Hour).UnixMilli(),
+	})
+
+	var sbxUnauthorized atomic.Bool
+	prodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer prodSrv.Close()
+
+	sbxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if sbxUnauthorized.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"environment": "Sandbox",
+			"bundleId":    "com.conncastle.agentaccess",
+			"data": []map[string]any{
+				{
+					"lastTransactions": []map[string]any{
+						{
+							"originalTransactionId": "orig-prerelease-1",
+							"status":                1,
+							"signedTransactionInfo": sbxTxJWS,
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer sbxSrv.Close()
+
+	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
+		BundleID:      "com.conncastle.agentaccess",
+		IssuerID:      "ISSUER-UUID",
+		KeyID:         "STOREKEY1",
+		PrivateKeyPEM: apiPEM,
+		ProductionURL: prodSrv.URL,
+		SandboxURL:    sbxSrv.URL,
+		RootCAs:       chain.rootPool,
+		HTTPClient:    prodSrv.Client(),
+		Clock:         clk,
+	})
+	if err != nil {
+		t.Fatalf("NewRealAppStoreVerifier: %v", err)
+	}
+
+	// Production 401 (pre-release app) falls back to Sandbox and verifies cleanly.
+	tx, err := verifier.QueryLatestTransaction(context.Background(), "orig-prerelease-1")
+	if err != nil {
+		t.Fatalf("expected sandbox fallback to succeed after production 401, got %v", err)
+	}
+	if !tx.Active || tx.Environment != "Sandbox" || tx.OriginalTransactionID != "orig-prerelease-1" {
+		t.Fatalf("unexpected verified sandbox tx: %+v", tx)
+	}
+
+	// If Sandbox ALSO returns 401 (invalid credentials), return ErrUnauthorized.
+	sbxUnauthorized.Store(true)
+	if _, err := verifier.QueryLatestTransaction(context.Background(), "orig-prerelease-1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized when both production and sandbox return 401, got %v", err)
+	}
+}

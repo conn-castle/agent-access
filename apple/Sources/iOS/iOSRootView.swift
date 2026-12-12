@@ -99,6 +99,10 @@ public struct iOSRootView: View {
     // MARK: - Scene & Foreground Lifecycle
 
     func handleScenePhaseChange(_ newPhase: ScenePhase) async {
+        DiagnosticLog.info("ios.lifecycle", "scene_phase_change", fields: [
+            "phase": "\(newPhase)",
+            "signed_in": coordinator.isSignedIn ? "true" : "false",
+        ])
         safariAuthController.syncActiveSession(
             sessionInstanceID: coordinator.activeSession?.sessionInstanceID,
             isCompleted: coordinator.activeSession?.isCompleted ?? false
@@ -114,7 +118,7 @@ public struct iOSRootView: View {
     }
 
     func refreshForegroundAccountAndRequests() async {
-        guard coordinator.isSignedIn else { return }
+        guard coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
         if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
             await coordinator.retryAccountKeySync()
         } else {
@@ -123,6 +127,7 @@ public struct iOSRootView: View {
             } catch is CancellationError {
                 return
             } catch {
+                DiagnosticLog.error("ios.lifecycle", "foreground_refresh_error", fields: ["error": error.localizedDescription])
                 coordinator.lastError = error.localizedDescription
             }
         }

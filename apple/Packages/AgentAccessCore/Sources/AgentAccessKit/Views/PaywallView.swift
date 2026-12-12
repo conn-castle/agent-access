@@ -104,35 +104,56 @@ public struct PaywallView: View {
                         .multilineTextAlignment(.center)
                 }
 
-                Button {
-                    Task {
-                        do {
-                            try await coordinator.purchaseSubscription()
-                        } catch SubscriptionError.purchaseCancelled, is CancellationError {
-                            // User cancelled the StoreKit sheet; do not show an error banner.
-                        } catch {
-                            coordinator.lastError = error.localizedDescription
+                if coordinator.entitlement?.active == true {
+                    VStack(spacing: 8) {
+                        Label("Agent Access Pro is Active", systemImage: "checkmark.seal.fill")
+                            .font(.headline)
+                            .foregroundStyle(.green)
+
+                        if let entitledUntil = coordinator.entitlement?.entitledUntil {
+                            Text("Active through \(entitledUntil.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                } label: {
-                    if coordinator.isBusy {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                    } else {
-                        Text(ctaButtonTitle)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                } else {
+                    Button {
+                        Task {
+                            do {
+                                try await coordinator.purchaseSubscription()
+                                if coordinator.entitlement?.active == true {
+                                    onDismiss?()
+                                }
+                            } catch SubscriptionError.purchaseCancelled, is CancellationError {
+                                // User cancelled the StoreKit sheet; do not show an error banner.
+                            } catch {
+                                coordinator.lastError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        if coordinator.isBusy {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Text(ctaButtonTitle)
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(coordinator.isBusy || !coordinator.isSignedIn)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(coordinator.isBusy || !coordinator.isSignedIn)
 
                 HStack(spacing: 16) {
                     Button("Restore Purchases") {
                         Task {
                             do {
                                 try await coordinator.restorePurchases()
+                                if coordinator.entitlement?.active == true {
+                                    onDismiss?()
+                                }
                             } catch is CancellationError {
                                 // Ignore task cancellation.
                             } catch {
@@ -178,6 +199,11 @@ public struct PaywallView: View {
         .task {
             if coordinator.products.isEmpty {
                 await coordinator.loadSubscriptionProducts()
+            }
+        }
+        .onChange(of: coordinator.entitlement?.active) { _, isActive in
+            if isActive == true {
+                onDismiss?()
             }
         }
     }

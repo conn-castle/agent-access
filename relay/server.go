@@ -241,18 +241,28 @@ func (s *Server) isShuttingDown() bool {
 
 type statusTrackingWriter struct {
 	http.ResponseWriter
+	status      int
+	bytes       int
 	wroteHeader bool
 	hijacked    bool
 }
 
 func (w *statusTrackingWriter) WriteHeader(code int) {
-	w.wroteHeader = true
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *statusTrackingWriter) Write(p []byte) (int, error) {
-	w.wroteHeader = true
-	return w.ResponseWriter.Write(p)
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += n
+	return n, err
 }
 
 func (w *statusTrackingWriter) Flush() {
@@ -277,20 +287,67 @@ func (w *statusTrackingWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+func safeRouteLabel(r *http.Request) string {
+	pattern := strings.TrimSpace(r.Pattern)
+	if pattern == "" {
+		return "unmatched"
+	}
+	if _, path, ok := strings.Cut(pattern, " "); ok && path != "" {
+		return path
+	}
+	return pattern
+}
+
 func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		tw := &statusTrackingWriter{ResponseWriter: w}
+		panicked := false
 		defer func() {
+			route := safeRouteLabel(r)
 			if rec := recover(); rec != nil {
+				panicked = true
 				// Log only safe routing metadata; never log auth headers, tokens, or payloads.
 				s.logger.Error("recovered http handler panic",
 					slog.String("event", "http_panic"),
 					slog.String("method", r.Method),
-					slog.String("path", r.URL.Path),
+					slog.String("route", route),
 				)
 				if !tw.wroteHeader && !tw.hijacked {
 					s.writeError(tw, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_UNSPECIFIED, "internal error")
 				}
+			}
+
+			status := tw.status
+			if status == 0 && !tw.hijacked {
+				status = http.StatusOK
+			}
+			// Suppress noisy healthy ALB health checks; always log non-200 healthz.
+			if r.Method == http.MethodGet && route == "/healthz" && status == http.StatusOK && !panicked {
+				return
+			}
+			clientCanceled := errors.Is(r.Context().Err(), context.Canceled)
+			attrs := []any{
+				slog.String("event", "http_request"),
+				slog.String("method", r.Method),
+				slog.String("route", route),
+				slog.Int("status", status),
+				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+				slog.Int("bytes", tw.bytes),
+			}
+			if tw.hijacked {
+				attrs = append(attrs, slog.Bool("hijacked", true))
+			}
+			if clientCanceled {
+				attrs = append(attrs, slog.Bool("client_canceled", true))
+			}
+			if r.URL.Query().Get("wait_seconds") != "" {
+				attrs = append(attrs, slog.Bool("long_poll", true))
+			}
+			if status >= http.StatusInternalServerError || clientCanceled {
+				s.logger.Warn("http request", attrs...)
+			} else {
+				s.logger.Info("http request", attrs...)
 			}
 		}()
 		next.ServeHTTP(tw, r)
@@ -793,6 +850,12 @@ func (s *Server) handleAppStoreEntitlement(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
+	s.logger.Info("app store entitlement verified",
+		slog.String("operation", op),
+		slog.String("environment", latest.Environment),
+		slog.Bool("active", ent.Active),
+		slog.Bool("revoked", effectiveRevoked),
+	)
 	s.writeProto(w, http.StatusOK, ent)
 }
 

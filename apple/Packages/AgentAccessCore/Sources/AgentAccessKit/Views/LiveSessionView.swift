@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public struct LiveSessionView: View {
     public let session: ActiveLiveSession
@@ -9,6 +14,8 @@ public struct LiveSessionView: View {
     public let onDismissCompleted: () -> Void
 
     @State private var stdinText = ""
+    @State private var copiedCode: String?
+    @State private var copyResetTask: Task<Void, Never>?
 
     public init(
         session: ActiveLiveSession,
@@ -26,12 +33,16 @@ public struct LiveSessionView: View {
         self.onDismissCompleted = onDismissCompleted
     }
 
+    private var detectedDeviceCodes: [String] {
+        URLUtilities.extractDeviceCodes(from: session.terminalText)
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerView
 
-            if !session.links.isEmpty {
-                linksBar
+            if !detectedDeviceCodes.isEmpty || !session.links.isEmpty {
+                quickActionsBar
             }
 
             ScrollViewReader { proxy in
@@ -58,13 +69,13 @@ public struct LiveSessionView: View {
 
             if !session.isCompleted {
                 HStack(spacing: 8) {
-                    TextField("Paste code, redirect URL, or input...", text: $stdinText)
+                    TextField("Type input, or send Enter...", text: $stdinText)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             sendInput()
                         }
 
-                    Button("Send") {
+                    Button(stdinText.isEmpty ? "Send Enter ↵" : "Send") {
                         sendInput()
                     }
                     .buttonStyle(.borderedProminent)
@@ -89,6 +100,10 @@ public struct LiveSessionView: View {
             }
         }
         .padding()
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
     }
 
     private var headerView: some View {
@@ -132,9 +147,42 @@ public struct LiveSessionView: View {
         }
     }
 
-    private var linksBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private var quickActionsBar: some View {
+        let codes = detectedDeviceCodes
+        let primaryCode = codes.first
+        let primaryLink = session.links.first
+
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                if let primaryCode, let primaryLink {
+                    Button {
+                        copyToClipboard(primaryCode)
+                        onOpenLink(primaryLink)
+                    } label: {
+                        Label(
+                            copiedCode == primaryCode
+                                ? "Copied \(primaryCode) • Open \(primaryLink.domain)"
+                                : "Copy \(primaryCode) & Open \(primaryLink.domain)",
+                            systemImage: copiedCode == primaryCode ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                ForEach(codes, id: \.self) { code in
+                    Button {
+                        copyToClipboard(code)
+                    } label: {
+                        Label(
+                            copiedCode == code ? "Copied \(code)" : "Copy \(code)",
+                            systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                }
+
                 ForEach(session.links) { link in
                     Button {
                         onOpenLink(link)
@@ -148,8 +196,26 @@ public struct LiveSessionView: View {
         }
     }
 
+    private func copyToClipboard(_ value: String) {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = value
+        #endif
+        copiedCode = value
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled && copiedCode == value {
+                copiedCode = nil
+            }
+        }
+    }
+
     private func sendInput() {
-        let payload = stdinText + "\n"
+        let payload = stdinText + "\r"
         stdinText = ""
         onSendStdin(payload)
     }

@@ -4776,3 +4776,45 @@ func TestServerPanicRecoveryMiddlewareReturnsProtobuf500WithoutLeakingSecrets(t 
 		t.Fatalf("panic log leaked sensitive value: %s", logs)
 	}
 }
+
+func TestServerHTTPRequestAccessLogsSanitizeMetadata(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	cfg := DefaultConfig()
+	cfg.EnableDevAuth = true
+	srv := NewServer(NewMemoryStore(), clk, &recordingNotifier{}, logger, cfg)
+
+	// Healthy /healthz must not spam access logs.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got %d", rec.Code)
+	}
+	if strings.Contains(logBuf.String(), `"event":"http_request"`) {
+		t.Fatalf("expected healthy /healthz to suppress http_request log, got: %s", logBuf.String())
+	}
+
+	// Authenticated route with dynamic ID and query string logs only sanitized route pattern.
+	secretToken := "super-secret-bearer-token"
+	secretLookup := "lookup-secret-value-123"
+	req := httptest.NewRequest(http.MethodGet, "/v1/pairings/"+secretLookup+"?token=secret-query", nil)
+	req.Header.Set("Authorization", "Bearer "+secretToken)
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid token, got %d", rec2.Code)
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{`"event":"http_request"`, `"method":"GET"`, `"route":"/v1/pairings/{lookup_id}"`, `"status":401`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected access log to contain %s, got:\n%s", want, logs)
+		}
+	}
+	for _, forbidden := range []string{secretToken, secretLookup, "secret-query"} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("access log leaked sensitive value %q:\n%s", forbidden, logs)
+		}
+	}
+}

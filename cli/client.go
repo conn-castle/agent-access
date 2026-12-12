@@ -200,7 +200,11 @@ func mapHTTPError(status int, body []byte) error {
 
 	switch {
 	case errResp.Code == pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE || status == http.StatusPaymentRequired:
-		return &CLIError{Code: ErrCodeSubscriptionInactive, ExitCode: ExitSubscriptionInactive, Message: msg}
+		return &CLIError{
+			Code:     ErrCodeSubscriptionInactive,
+			ExitCode: ExitSubscriptionInactive,
+			Message:  msg + "; open Agent Access on your Apple device to start your free trial or renew",
+		}
 	case errResp.Code == pb.ErrorCode_ERROR_CODE_UNAUTHORIZED || status == http.StatusUnauthorized:
 		return &CLIError{Code: ErrCodeNotPaired, ExitCode: ExitNotPaired, Message: "host pairing invalid or revoked; run `agent-access init`"}
 	case errResp.Code == pb.ErrorCode_ERROR_CODE_NOT_FOUND || status == http.StatusNotFound:

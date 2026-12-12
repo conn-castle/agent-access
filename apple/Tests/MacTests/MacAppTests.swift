@@ -501,6 +501,8 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
     }
 }
 
+@Suite(.serialized)
+struct MacLoopbackHandlerTests {
 @Test func macAppLoopbackHandlerSkipsReplayForLocalMacHostAndForwardsRemoteHost() async throws {
     let recorder = LoopbackTestRecorder()
 
@@ -684,6 +686,7 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
     }
     #expect(recorder.openedURLs.isEmpty)
     #expect(await handler.activeForwarderCount == 0)
+}
 }
 
 @MainActor

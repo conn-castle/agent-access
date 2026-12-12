@@ -67,6 +67,7 @@ public final class AppCoordinator {
     public private(set) var relayURLString: String
     public var lastError: String?
     public private(set) var isBusy: Bool = false
+    public private(set) var isRestoringSession: Bool = false
 
     public let platform: Agentaccess_V1_DevicePlatform
     public let deviceName: String
@@ -147,12 +148,16 @@ public final class AppCoordinator {
     }
 
     public func restoreExistingSession() async {
+        isRestoringSession = true
+        defer { isRestoringSession = false }
+        DiagnosticLog.info("coordinator", "restore_session_start")
         do {
             let origin = currentRelayOrigin
             guard let storedToken = try keychain.loadDeviceToken(relayOrigin: origin), !storedToken.isEmpty,
                   let storedUserID = try keychain.loadUserID(relayOrigin: origin), !storedUserID.isEmpty,
                   let storedDeviceID = try keychain.loadDeviceID(relayOrigin: origin), !storedDeviceID.isEmpty else {
                 isSignedIn = false
+                DiagnosticLog.info("coordinator", "restore_session_none")
                 return
             }
 
@@ -166,7 +171,13 @@ public final class AppCoordinator {
             try await ensureAccountKey()
             try await refreshDevices()
             try await refreshRequests()
+            DiagnosticLog.info("coordinator", "restore_session_ok", fields: [
+                "key_ready": accountKeyReady ? "true" : "false",
+                "entitled": (entitlement?.active == true) ? "true" : "false",
+                "requests": "\(requests.count)",
+            ])
         } catch {
+            DiagnosticLog.error("coordinator", "restore_session_error", fields: ["error": error.localizedDescription])
             lastError = error.localizedDescription
         }
     }
@@ -359,6 +370,7 @@ public final class AppCoordinator {
         do {
             products = try await subscriptionController.loadProducts()
         } catch {
+            DiagnosticLog.error("coordinator", "load_products_error", fields: ["error": error.localizedDescription])
             lastError = error.localizedDescription
         }
     }
@@ -367,7 +379,11 @@ public final class AppCoordinator {
         do {
             let status = try await relayClient.getBillingStatus()
             entitlement = EntitlementSummary(proto: status)
+            DiagnosticLog.info("coordinator", "billing_status_ok", fields: [
+                "active": (entitlement?.active == true) ? "true" : "false",
+            ])
         } catch {
+            DiagnosticLog.error("coordinator", "billing_status_error", fields: ["error": error.localizedDescription])
             lastError = error.localizedDescription
         }
     }
@@ -462,7 +478,10 @@ public final class AppCoordinator {
 
         self.requests = Self.sortRequests(decrypted)
         if decryptFailures > 0 {
+            DiagnosticLog.warning("coordinator", "refresh_requests_decrypt_failures", fields: ["count": "\(decryptFailures)"])
             self.lastError = "Unable to decrypt \(decryptFailures) request(s). Verify iCloud Keychain sync."
+        } else {
+            self.lastError = nil
         }
     }
 

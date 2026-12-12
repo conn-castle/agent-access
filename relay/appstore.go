@@ -22,7 +22,7 @@ import (
 
 const (
 	defaultAppStoreProductionURL = "https://api.storekit.itunes.apple.com"
-	defaultAppStoreSandboxURL    = "https://api.storekit.sandbox.itunes.apple.com"
+	defaultAppStoreSandboxURL    = "https://api.storekit-sandbox.itunes.apple.com"
 	appStoreJWTAudience          = "appstoreconnect-v1"
 	appStoreNotFoundErrorCode    = 4040010
 	maxAppStoreSignedDateSkew    = 5 * time.Minute
@@ -243,8 +243,17 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 
 	expectedEnv := "Production"
 	statusResp, found, err := v.fetchSubscriptionStatus(ctx, v.cfg.ProductionURL, token, origTxID)
+	prodUnauthorized := false
 	if err != nil {
-		return nil, err
+		// Pre-release apps not yet published on the Production App Store return
+		// HTTP 401 on the Production gateway while authenticating normally on
+		// Sandbox. Fall back to Sandbox and require a valid Sandbox response.
+		if errors.Is(err, ErrUnauthorized) {
+			prodUnauthorized = true
+			found = false
+		} else {
+			return nil, err
+		}
 	}
 	if !found {
 		expectedEnv = "Sandbox"
@@ -253,6 +262,9 @@ func (v *RealAppStoreVerifier) QueryLatestTransaction(ctx context.Context, origi
 			return nil, err
 		}
 		if !found {
+			if prodUnauthorized {
+				return nil, fmt.Errorf("%w: app store transaction %q not found in sandbox after production unauthorized", ErrNotFound, origTxID)
+			}
 			return nil, fmt.Errorf("%w: app store transaction %q not found", ErrNotFound, origTxID)
 		}
 	}
@@ -545,6 +557,12 @@ func (v *RealAppStoreVerifier) fetchSubscriptionStatus(
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.ErrorCode == appStoreNotFoundErrorCode {
 			return nil, false, nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			if apiErr.ErrorCode != 0 {
+				return nil, false, fmt.Errorf("%w: app store server API failed (status=%d errorCode=%d)", ErrUnauthorized, resp.StatusCode, apiErr.ErrorCode)
+			}
+			return nil, false, fmt.Errorf("%w: app store server API failed (status=%d)", ErrUnauthorized, resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			if apiErr.ErrorCode != 0 {

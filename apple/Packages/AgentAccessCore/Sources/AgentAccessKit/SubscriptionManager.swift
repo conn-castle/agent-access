@@ -93,8 +93,28 @@ public actor StoreKitSubscriptionManager: SubscriptionControlling {
     }
 
     public func loadProducts() async throws -> [SubscriptionProductInfo] {
-        let products = try await Product.products(for: [Self.productID])
+        let startedAt = Date()
+        DiagnosticLog.info("storekit", "load_products_start", fields: ["product_id": Self.productID])
+        let products: [Product]
+        do {
+            products = try await Product.products(for: [Self.productID])
+        } catch {
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            let nsErr = error as NSError
+            DiagnosticLog.error("storekit", "load_products_error", fields: [
+                "duration_ms": "\(durationMs)",
+                "domain": nsErr.domain,
+                "code": "\(nsErr.code)",
+                "desc": error.localizedDescription,
+            ])
+            throw error
+        }
         self.cachedProducts = products
+        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        DiagnosticLog.info("storekit", "load_products_ok", fields: [
+            "count": "\(products.count)",
+            "duration_ms": "\(durationMs)",
+        ])
 
         var infos: [SubscriptionProductInfo] = []
         infos.reserveCapacity(products.count)
@@ -137,23 +157,51 @@ public actor StoreKitSubscriptionManager: SubscriptionControlling {
             throw SubscriptionError.productUnavailable
         }
 
-        let result = try await product.purchase(options: [.appAccountToken(accountToken)])
+        let startedAt = Date()
+        DiagnosticLog.info("storekit", "purchase_start", fields: ["product_id": Self.productID])
+        let result: Product.PurchaseResult
+        do {
+            result = try await product.purchase(options: [.appAccountToken(accountToken)])
+        } catch {
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            let nsErr = error as NSError
+            DiagnosticLog.error("storekit", "purchase_error", fields: [
+                "duration_ms": "\(durationMs)",
+                "domain": nsErr.domain,
+                "code": "\(nsErr.code)",
+                "desc": error.localizedDescription,
+            ])
+            throw error
+        }
         switch result {
         case .success(let verification):
             let transaction = try verifiedTransaction(verification)
+            DiagnosticLog.info("storekit", "purchase_verified_locally", fields: [
+                "product_id": transaction.productID,
+            ])
             let status = try await relayClient.verifyAppStoreTransaction(jws: verification.jwsRepresentation)
             await transaction.finish()
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            DiagnosticLog.info("storekit", "purchase_relay_verified", fields: [
+                "active": status.active ? "true" : "false",
+                "duration_ms": "\(durationMs)",
+            ])
             return EntitlementSummary(proto: status)
         case .userCancelled:
+            DiagnosticLog.info("storekit", "purchase_cancelled")
             throw SubscriptionError.purchaseCancelled
         case .pending:
+            DiagnosticLog.warning("storekit", "purchase_pending")
             throw SubscriptionError.purchasePending
         @unknown default:
+            DiagnosticLog.warning("storekit", "purchase_unknown_result")
             throw SubscriptionError.purchasePending
         }
     }
 
     public func restorePurchases() async throws -> EntitlementSummary {
+        let startedAt = Date()
+        DiagnosticLog.info("storekit", "restore_start")
         try await AppStore.sync()
 
         var verifiedJWS: [String] = []
@@ -165,7 +213,14 @@ public actor StoreKitSubscriptionManager: SubscriptionControlling {
             verifiedJWS.append(verification.jwsRepresentation)
         }
 
-        return try await restoreVerifiedTransactions(jwsRepresentations: verifiedJWS)
+        let summary = try await restoreVerifiedTransactions(jwsRepresentations: verifiedJWS)
+        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        DiagnosticLog.info("storekit", "restore_ok", fields: [
+            "entitlement_count": "\(verifiedJWS.count)",
+            "active": summary.active ? "true" : "false",
+            "duration_ms": "\(durationMs)",
+        ])
+        return summary
     }
 
     func restoreVerifiedTransactions(jwsRepresentations: [String]) async throws -> EntitlementSummary {

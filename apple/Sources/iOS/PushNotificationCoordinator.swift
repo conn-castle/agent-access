@@ -76,11 +76,13 @@ public final class PushNotificationCoordinator: NSObject {
         do {
             try await coordinator.updateAPNsToken(token)
             lastRegistrationError = nil
+            DiagnosticLog.info("ios.push", "apns_token_sync_ok")
         } catch is CancellationError {
             return
         } catch {
             lastRegistrationError = error.localizedDescription
             coordinator.lastError = error.localizedDescription
+            DiagnosticLog.error("ios.push", "apns_token_sync_error", fields: ["error": error.localizedDescription])
         }
     }
 
