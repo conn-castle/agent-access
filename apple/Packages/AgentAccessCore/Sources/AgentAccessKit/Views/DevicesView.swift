@@ -1,115 +1,184 @@
 import AgentAccessProtocol
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public struct DevicesView: View {
     @Bindable private var coordinator: AppCoordinator
+    private let onAddHost: (() -> Void)?
 
     @State private var pendingRevokeID: String?
     @State private var pendingRevokeName: String = ""
+    @State private var pendingRevokeIsCurrentDevice: Bool = false
 
-    public init(coordinator: AppCoordinator) {
+    public init(
+        coordinator: AppCoordinator,
+        onAddHost: (() -> Void)? = nil
+    ) {
         self.coordinator = coordinator
+        self.onAddHost = onAddHost
     }
 
     public var body: some View {
         List {
             if let error = coordinator.lastError {
                 Section {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    StatusBanner(
+                        tone: .error,
+                        message: error,
+                        onDismiss: { coordinator.clearError() }
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
                 }
             }
 
-            Section("Paired Hosts") {
+            Section("Hosts") {
                 if coordinator.hosts.isEmpty {
-                    Text("No paired hosts yet. Use Add Host to pair a CLI machine.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No paired hosts yet. Run `agent-access init` on a machine to pair it.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        if let onAddHost {
+                            Button("Pair a Host", action: onAddHost)
+                                .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                        }
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     ForEach(coordinator.hosts, id: \.id) { host in
-                        HStack {
+                        HStack(spacing: 12) {
+                            Image(systemName: "terminal")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22)
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(host.name)
-                                    .font(.headline)
-                                Text(coordinator.localPairedHostIDs.contains(host.id) ? "Local Mac • \(host.id)" : host.id)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+
+                                Text(coordinator.localPairedHostIDs.contains(host.id) ? "Local Mac" : "Paired host")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Spacer()
+
+                            Spacer(minLength: 8)
+
                             Button("Revoke", role: .destructive) {
                                 pendingRevokeID = host.id
                                 pendingRevokeName = host.name
+                                pendingRevokeIsCurrentDevice = false
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        }
+                        .contextMenu {
+                            Button {
+                                copyID(host.id)
+                            } label: {
+                                Label("Copy Host ID", systemImage: "doc.on.doc")
+                            }
                         }
                     }
                 }
             }
 
-            Section("Apple Devices") {
+            Section("Your Devices") {
                 if coordinator.devices.isEmpty {
                     Text("No registered Apple devices.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(coordinator.devices, id: \.id) { device in
-                        HStack {
+                        let isCurrent = device.id == coordinator.deviceID
+                        HStack(spacing: 12) {
+                            Image(systemName: platformSymbol(device.platform))
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22)
+
                             VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+
                                 HStack(spacing: 6) {
-                                    Text(device.name)
-                                        .font(.headline)
-                                    if device.id == coordinator.deviceID {
+                                    Text(platformLabel(device.platform))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize()
+
+                                    if isCurrent {
                                         Text("This Device")
                                             .font(.caption2.weight(.medium))
                                             .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(.blue.opacity(0.15), in: Capsule())
-                                            .foregroundStyle(.blue)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.tint)
+                                            .fixedSize()
                                     }
                                 }
-                                Text("\(platformLabel(device.platform)) • \(device.id)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
                             Button("Revoke", role: .destructive) {
                                 pendingRevokeID = device.id
                                 pendingRevokeName = device.name
+                                pendingRevokeIsCurrentDevice = isCurrent
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                            .fixedSize()
+                        }
+                        .contextMenu {
+                            Button {
+                                copyID(device.id)
+                            } label: {
+                                Label("Copy Device ID", systemImage: "doc.on.doc")
+                            }
                         }
                     }
                 }
             }
         }
         .navigationTitle("Devices")
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    Task {
-                        do {
-                            try await coordinator.refreshDevices()
-                        } catch is CancellationError {
-                            // Ignore task cancellation.
-                        } catch {
-                            coordinator.lastError = error.localizedDescription
-                        }
-                    }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
+        .task {
+            guard coordinator.isSignedIn else { return }
+            do {
+                try await coordinator.refreshDevices()
+            } catch is CancellationError {
+                // Ignore task cancellation.
+            } catch {
+                coordinator.lastError = error.localizedDescription
+            }
+        }
+        .refreshable {
+            do {
+                try await coordinator.refreshDevices()
+            } catch is CancellationError {
+                // Ignore task cancellation.
+            } catch {
+                coordinator.lastError = error.localizedDescription
             }
         }
         .confirmationDialog(
-            "Revoke \(pendingRevokeName)?",
+            pendingRevokeIsCurrentDevice
+                ? "Revoke this device?"
+                : "Revoke \(pendingRevokeName)?",
             isPresented: Binding(
                 get: { pendingRevokeID != nil },
                 set: { if !$0 { pendingRevokeID = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Revoke", role: .destructive) {
+            Button(pendingRevokeIsCurrentDevice ? "Revoke & Sign Out" : "Revoke", role: .destructive) {
                 guard let id = pendingRevokeID else { return }
                 pendingRevokeID = nil
                 Task {
@@ -126,7 +195,11 @@ public struct DevicesView: View {
                 pendingRevokeID = nil
             }
         } message: {
-            Text("This device or host will immediately lose access and active sessions will terminate.")
+            if pendingRevokeIsCurrentDevice {
+                Text("You will be signed out on this device and any active session will stop.")
+            } else {
+                Text("\(pendingRevokeName) will stop receiving requests immediately.")
+            }
         }
     }
 
@@ -137,5 +210,24 @@ public struct DevicesView: View {
         case .ipados: return "iPadOS"
         default: return "Apple"
         }
+    }
+
+    private func platformSymbol(_ platform: Agentaccess_V1_DevicePlatform) -> String {
+        switch platform {
+        case .macos: return "laptopcomputer"
+        case .ios: return "iphone"
+        case .ipados: return "ipad"
+        default: return "apple.logo"
+        }
+    }
+
+    private func copyID(_ value: String) {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = value
+        #endif
     }
 }

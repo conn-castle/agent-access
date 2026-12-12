@@ -259,11 +259,11 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     let desktopFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
     #expect(
         FloatingPanelController.topRightFrame(for: FloatingPanelController.collapsedSize, in: desktopFrame)
-            == NSRect(x: 1104, y: 812, width: 320, height: 72)
+            == NSRect(x: 1104, y: 824, width: 320, height: 60)
     )
     #expect(
         FloatingPanelController.topRightFrame(for: FloatingPanelController.expandedSize, in: desktopFrame)
-            == NSRect(x: 1004, y: 504, width: 420, height: 380)
+            == NSRect(x: 1004, y: 404, width: 420, height: 480)
     )
 
     // Live NSPanel frame check uses a frame that fits inside compact headless CI displays (e.g. 1024x768)
@@ -295,30 +295,38 @@ private func findFreeLoopbackPort() throws -> UInt16 {
 
     // Initial collapsed size & top-right corner placement.
     #expect(!controller.isExpanded)
-    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
-    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 512))
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
+    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 524))
 
-    // Toggle to expanded explicit AppKit size (420, 380) anchored at top-right.
+    // Toggle to expanded explicit AppKit size (420, 480) anchored at top-right.
     controller.expand()
     #expect(controller.isExpanded)
-    #expect(controller.panel.frame.size == NSSize(width: 420, height: 380))
-    #expect(controller.panel.frame.origin == NSPoint(x: 364, y: 204))
+    #expect(controller.panel.frame.size == NSSize(width: 420, height: 480))
+    #expect(controller.panel.frame.origin == NSPoint(x: 364, y: 104))
 
-    // Collapse back to (320, 72).
+    // Collapse back to (320, 60).
     controller.collapse()
     #expect(!controller.isExpanded)
-    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
-    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 512))
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
+    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 524))
 
     // Screen-sharing safety: collapsed copy has ONLY generic text and zero sensitive fields.
     let sensitiveRequest = makeSampleRequest()
-    let collapsed = FloatingPanelController.collapsedDisplayContent(requestCount: 3)
-    #expect(collapsed.title == "Agent Access")
-    #expect(collapsed.subtitle == "Authentication Requested")
-    #expect(collapsed.actionPrompt.contains("3"))
-    #expect(collapsed.actionPrompt.contains("Click to review"))
+    let collapsed = FloatingPanelController.collapsedDisplayContent(pendingCount: 3)
+    #expect(collapsed.title == "Authentication requested")
+    #expect(collapsed.subtitle.contains("Agent Access"))
+    #expect(collapsed.subtitle.contains("3 pending"))
+    #expect(collapsed.subtitle.contains("Click to review"))
 
-    let combinedCollapsed = "\(collapsed.title) \(collapsed.subtitle) \(collapsed.actionPrompt)"
+    let activeOnlyCollapsed = FloatingPanelController.collapsedDisplayContent(pendingCount: 0, hasActiveSession: true)
+    #expect(activeOnlyCollapsed.title == "Authentication in progress")
+    #expect(activeOnlyCollapsed.subtitle.contains("Click to view"))
+
+    let otherDeviceCollapsed = FloatingPanelController.collapsedDisplayContent(pendingCount: 0, hasActiveSession: false)
+    #expect(otherDeviceCollapsed.title == "Authentication in progress")
+    #expect(!otherDeviceCollapsed.subtitle.contains("1 pending"))
+
+    let combinedCollapsed = "\(collapsed.title) \(collapsed.subtitle) \(activeOnlyCollapsed.title) \(activeOnlyCollapsed.subtitle) \(otherDeviceCollapsed.title) \(otherDeviceCollapsed.subtitle)"
     #expect(!combinedCollapsed.contains(sensitiveRequest.hostName))
     #expect(!combinedCollapsed.contains(sensitiveRequest.projectDisplay))
     #expect(!combinedCollapsed.contains(sensitiveRequest.commandDisplay))
@@ -332,17 +340,29 @@ private func findFreeLoopbackPort() throws -> UInt16 {
 
     controller.update(requests: [sensitiveRequest, snoozed], activeSession: nil)
     #expect(controller.isVisible)
-    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
     #expect(displayedBatches == [["req-1"]])
 
     controller.expand()
     controller.update(requests: [sensitiveRequest, snoozed], activeSession: nil)
-    #expect(controller.panel.frame.size == NSSize(width: 420, height: 380))
+    #expect(controller.panel.frame.size == NSSize(width: 420, height: 480))
+
+    // When an active session ends while another request remains, the panel auto-collapses
+    // so the remaining request's sensitive fields are not exposed unexpectedly.
+    let activeSession = ActiveLiveSession(request: sensitiveRequest, attempt: 1)
+    controller.update(requests: [sensitiveRequest], activeSession: activeSession)
+    controller.expand()
+    #expect(controller.isExpanded)
+    let secondRequest = makeSampleRequest(id: "req-2", state: .pending)
+    controller.update(requests: [secondRequest], activeSession: nil)
+    #expect(controller.isVisible)
+    #expect(!controller.isExpanded)
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
 
     controller.update(requests: [snoozed], activeSession: nil)
     #expect(!controller.isVisible)
     #expect(!controller.isExpanded)
-    #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
+    #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
 }
 
 @MainActor
@@ -762,7 +782,7 @@ struct MacLoopbackHandlerTests {
         coordinator: coordinator,
         launchAtLoginManager: launchManager,
         authCoordinator: authCoordinator,
-        onOpenMainWindow: {},
+        onOpenMainWindow: { _ in },
         onQuit: {}
     )
 

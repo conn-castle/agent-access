@@ -91,7 +91,62 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
     public var hostName: String { payload.hostName }
 
     public var commandDisplay: String {
-        payload.command.joined(separator: " ")
+        Self.formatCommandArguments(payload.command)
+    }
+
+    /// Formats argv unambiguously so argument boundaries (empty args, spaces, quotes,
+    /// control characters, shell metacharacters) are immediately visible during review.
+    public static func formatCommandArguments(_ arguments: [String]) -> String {
+        arguments.map(formatSingleArgument).joined(separator: " ")
+    }
+
+    private static func formatSingleArgument(_ arg: String) -> String {
+        if arg.isEmpty {
+            return "''"
+        }
+        let isSimple = arg.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2D // -
+                || v == 0x5F // _
+                || v == 0x2E // .
+                || v == 0x2F // /
+                || v == 0x3A // :
+                || v == 0x40 // @
+                || v == 0x3D // =
+                || v == 0x2B // +
+                || v == 0x2C // ,
+        }
+        if isSimple {
+            return arg
+        }
+        let hasControl = arg.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F
+        }
+        if !hasControl {
+            let escaped = arg.replacingOccurrences(of: "'", with: "'\\''")
+            return "'\(escaped)'"
+        }
+        var out = "$'"
+        for scalar in arg.unicodeScalars {
+            switch scalar.value {
+            case 0x07: out += "\\a"
+            case 0x08: out += "\\b"
+            case 0x09: out += "\\t"
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x27: out += "\\'"
+            case 0x5C: out += "\\\\"
+            case 0x00..<0x20, 0x7F:
+                out += String(format: "\\x%02x", scalar.value)
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        out += "'"
+        return out
     }
 
     public var reason: String { payload.reason }

@@ -71,7 +71,7 @@ Usage:
 Commands:
   init      Pair this host with your Agent Access Apple app
   request   Submit a durable auth request and immediately return its request ID
-  wait      Wait (bounded) for a request to complete or change state
+  wait      Wait (bounded) for a request to complete (use --timeout 0 to check status)
   cancel    Cancel an active auth request
 
 Run "agent-access <command> --help" for command-specific flags.
@@ -131,44 +131,71 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
-	fmt.Fprintf(stdout, "Pair this host (%s) in Agent Access -> Add Host:\n\n", pairSess.HostName)
-	fmt.Fprintf(stdout, "  Code: %s\n\n", pairSess.Code)
+	fmt.Fprintf(stdout, "Pair %q with Agent Access:\n\n", pairSess.HostName)
+	fmt.Fprintln(stdout, "  1. Open Agent Access on your Mac, iPhone, or iPad")
+	fmt.Fprintln(stdout, "  2. Go to Devices -> Add Host")
+	fmt.Fprintf(stdout, "  3. Scan the QR code, or enter this code:\n\n")
+	fmt.Fprintf(stdout, "     Code: %s\n\n", pairSess.Code)
 	if qr, err := qrcode.New(pairSess.QRURI, qrcode.Medium); err != nil {
 		fmt.Fprintf(stderr, "warning: unable to render QR code: %v\n", err)
 	} else {
 		fmt.Fprintln(stdout, qr.ToSmallString(false))
 	}
-	fmt.Fprintf(stdout, "Waiting for approval...\n")
+	if initResp.ExpiresAt > 0 {
+		expLocal := time.Unix(initResp.ExpiresAt, 0).Local().Format(time.Kitchen)
+		fmt.Fprintf(stdout, "Waiting for approval until %s... (Ctrl-C to cancel)\n", expLocal)
+	} else {
+		fmt.Fprintln(stdout, "Waiting for approval... (Ctrl-C to cancel)")
+	}
 
 	ticker := time.NewTicker(*pollInterval)
 	defer ticker.Stop()
+	var expiresAt time.Time
+	if initResp.ExpiresAt > 0 {
+		expiresAt = time.Unix(initResp.ExpiresAt, 0)
+	}
+	transientOffline := false
 	for {
+		if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+			return fmt.Errorf("pairing code expired; run 'agent-access init' again: %w", protocol.ErrExpired)
+		}
 		pollResp, err := client.PollPairing(ctx, pairSess.LookupID, initResp.PollToken)
 		if err != nil {
 			var cliErr *CLIError
 			if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
-				// Transient network error while waiting for human approval.
+				if !transientOffline {
+					transientOffline = true
+					fmt.Fprintln(stderr, "Connection to relay interrupted; retrying...")
+				}
+			} else if errors.Is(err, protocol.ErrExpired) {
+				return fmt.Errorf("pairing code expired; run 'agent-access init' again: %w", protocol.ErrExpired)
 			} else {
 				return err
 			}
-		} else if pollResp.Approved {
-			secret, err := pairSess.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
-			if err != nil {
-				return fmt.Errorf("verify pairing approval: %w", err)
+		} else {
+			if transientOffline {
+				transientOffline = false
+				fmt.Fprintln(stderr, "Reconnected to relay; still waiting for approval...")
 			}
-			cfg := &HostConfig{
-				RelayURL:      strings.TrimRight(*relayURL, "/"),
-				HostID:        secret.HostId,
-				HostName:      pairSess.HostName,
-				HostKeyBase64: base64.StdEncoding.EncodeToString(secret.HostKey),
-				HostToken:     secret.HostToken,
-				UserID:        secret.UserId,
+			if pollResp.Approved {
+				secret, err := pairSess.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
+				if err != nil {
+					return fmt.Errorf("verify pairing approval: %w", err)
+				}
+				cfg := &HostConfig{
+					RelayURL:      strings.TrimRight(*relayURL, "/"),
+					HostID:        secret.HostId,
+					HostName:      pairSess.HostName,
+					HostKeyBase64: base64.StdEncoding.EncodeToString(secret.HostKey),
+					HostToken:     secret.HostToken,
+					UserID:        secret.UserId,
+				}
+				if err := SaveConfig(cfg); err != nil {
+					return err
+				}
+				fmt.Fprintf(stdout, "Paired %q successfully (host_id=%s). Agents on this host can now request authentication.\n", cfg.HostName, cfg.HostID)
+				return nil
 			}
-			if err := SaveConfig(cfg); err != nil {
-				return err
-			}
-			fmt.Fprintf(stdout, "Paired successfully (host_id=%s).\n", cfg.HostID)
-			return nil
 		}
 
 		select {

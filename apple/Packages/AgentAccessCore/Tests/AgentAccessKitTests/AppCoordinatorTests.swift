@@ -1852,3 +1852,87 @@ private func makeCoordinator(
 
     await coordinator.abortActiveSession()
 }
+
+@Test func formatCommandArgumentsPreservesArgumentBoundaries() {
+    #expect(
+        DecryptedRequest.formatCommandArguments(["gh", "auth", "login", "--web"])
+            == "gh auth login --web"
+    )
+    #expect(
+        DecryptedRequest.formatCommandArguments(["aws", "sso", "login", "--profile", "work profile"])
+            == "aws sso login --profile 'work profile'"
+    )
+    #expect(
+        DecryptedRequest.formatCommandArguments(["aws", "sso", "login", "--profile", "work", "profile"])
+            == "aws sso login --profile work profile"
+    )
+    #expect(
+        DecryptedRequest.formatCommandArguments(["cmd", "", "a'b", "line1\nline2"])
+            == "cmd '' 'a'\\''b' $'line1\\nline2'"
+    )
+}
+
+@Test @MainActor func pendingCountExcludesSnoozedAndOpenLinkErrorSurfacesOnSession() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let pendingRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-pend-1", hostID: "host-1", state: .pending)
+    let snoozedRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-snooze-2", hostID: "host-1", state: .snoozed)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [pendingRec, snoozedRec]
+        return resp
+    }
+
+    struct FailingLoopbackHandler: LoopbackSessionHandling {
+        func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws {
+            throw LoopbackForwarderError.bindFailed("port 1455 in use")
+        }
+        func clearBrowserSession() async throws {}
+    }
+
+    let coordinator = AppCoordinator(
+        keychain: keychain,
+        relayClient: relay,
+        subscriptionController: MockSubscriptionController(),
+        loopbackHandler: FailingLoopbackHandler(),
+        platform: .macos,
+        deviceName: "Test Mac"
+    )
+
+    try await coordinator.signInWithApple(identityToken: "tok")
+    #expect(coordinator.requests.count == 2)
+    #expect(coordinator.pendingCount == 1)
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x44, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = pendingRec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    try await coordinator.startReady(requestID: "req-pend-1")
+    let link = CapturedLink(url: URL(string: "https://example.com/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb")!, source: "shim")
+    let opened = await coordinator.openCapturedLink(link)
+    #expect(opened == false)
+    #expect(coordinator.activeSession?.errorMessage?.contains("port 1455 in use") == true)
+
+    await coordinator.abortActiveSession()
+
+    // Self-revocation signs out locally while preserving the shared iCloud Keychain account key.
+    let currentDeviceID = try #require(coordinator.deviceID)
+    try await coordinator.revokeDeviceOrHost(id: currentDeviceID)
+    #expect(coordinator.isSignedIn == false)
+    #expect(coordinator.deviceID == nil)
+    #expect(coordinator.requests.isEmpty)
+    #expect(try keychain.loadAccountKey(userID: userID) == accountKey)
+}

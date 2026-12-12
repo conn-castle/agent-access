@@ -20,27 +20,20 @@ public final class FloatingPanelViewModel {
     public var isExpanded: Bool = false
     public var pendingCount: Int = 0
     public var hasActiveSession: Bool = false
-
-    public var displayCount: Int {
-        if pendingCount > 0 {
-            return pendingCount
-        }
-        return hasActiveSession ? 1 : 0
-    }
+    public var scopedRequestID: String?
 
     public init() {}
 }
 
 @MainActor
 public final class FloatingPanelController {
-    public static let collapsedSize = NSSize(width: 320, height: 72)
-    public static let expandedSize = NSSize(width: 420, height: 380)
+    public static let collapsedSize = NSSize(width: 320, height: 60)
+    public static let expandedSize = NSSize(width: 420, height: 480)
     public static let screenMargin: CGFloat = 16
 
     public struct CollapsedDisplayContent: Equatable, Sendable {
         public let title: String
         public let subtitle: String
-        public let actionPrompt: String
     }
 
     public let panel: NonActivatingFloatingPanel
@@ -49,6 +42,7 @@ public final class FloatingPanelController {
     private let coordinator: AppCoordinator
     private let visibleFrameProvider: @MainActor () -> NSRect?
     private let onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)?
+    private var previousHadActiveSession: Bool = false
     public let hostingController: NSHostingController<FloatingPanelRootView>
 
     public init(
@@ -107,12 +101,25 @@ public final class FloatingPanelController {
         panel.isVisible
     }
 
-    public static func collapsedDisplayContent(requestCount: Int) -> CollapsedDisplayContent {
-        let count = max(requestCount, 1)
+    public static func collapsedDisplayContent(
+        pendingCount: Int,
+        hasActiveSession: Bool = false
+    ) -> CollapsedDisplayContent {
+        if pendingCount > 0 {
+            return CollapsedDisplayContent(
+                title: "Authentication requested",
+                subtitle: "Agent Access · \(pendingCount) pending · Click to review"
+            )
+        }
+        if hasActiveSession {
+            return CollapsedDisplayContent(
+                title: "Authentication in progress",
+                subtitle: "Agent Access · Click to view"
+            )
+        }
         return CollapsedDisplayContent(
-            title: "Agent Access",
-            subtitle: "Authentication Requested",
-            actionPrompt: "\(count) pending • Click to review"
+            title: "Authentication in progress",
+            subtitle: "Agent Access · In progress on another device"
         )
     }
 
@@ -132,13 +139,28 @@ public final class FloatingPanelController {
 
     public func update(requests: [DecryptedRequest], activeSession: ActiveLiveSession?) {
         let visibleRequests = Self.visiblePanelRequests(from: requests)
-        viewModel.pendingCount = visibleRequests.count
+        let pendingRequests = requests.filter { $0.state == .pending }
+        viewModel.pendingCount = pendingRequests.count
         viewModel.hasActiveSession = (activeSession != nil)
 
         if visibleRequests.isEmpty && activeSession == nil {
+            previousHadActiveSession = false
             hide()
             return
         }
+
+        // Collapse automatically when an active session ends (regardless of which surface dismissed it)
+        // or when the reviewed request leaves the queue, so a second request is never exposed unexpectedly.
+        let sessionJustEnded = previousHadActiveSession && activeSession == nil
+        let scopedRequestGone = viewModel.isExpanded
+            && activeSession == nil
+            && viewModel.scopedRequestID != nil
+            && !visibleRequests.contains(where: { $0.id == viewModel.scopedRequestID })
+        if sessionJustEnded || scopedRequestGone {
+            viewModel.isExpanded = false
+            viewModel.scopedRequestID = nil
+        }
+        previousHadActiveSession = (activeSession != nil)
 
         if !panel.isVisible {
             applyExplicitFrame(size: viewModel.isExpanded ? Self.expandedSize : Self.collapsedSize)
@@ -154,6 +176,10 @@ public final class FloatingPanelController {
 
     public func expand() {
         viewModel.isExpanded = true
+        if coordinator.activeSession == nil {
+            let visible = Self.visiblePanelRequests(from: coordinator.requests)
+            viewModel.scopedRequestID = visible.first?.id
+        }
         applyExplicitFrame(size: Self.expandedSize)
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -162,6 +188,7 @@ public final class FloatingPanelController {
 
     public func collapse() {
         viewModel.isExpanded = false
+        viewModel.scopedRequestID = nil
         applyExplicitFrame(size: Self.collapsedSize)
     }
 
@@ -175,6 +202,7 @@ public final class FloatingPanelController {
 
     public func hide() {
         viewModel.isExpanded = false
+        viewModel.scopedRequestID = nil
         applyExplicitFrame(size: Self.collapsedSize)
         panel.orderOut(nil)
     }
@@ -229,24 +257,25 @@ public struct FloatingPanelRootView: View {
     }
 
     private var collapsedContent: some View {
-        let copy = FloatingPanelController.collapsedDisplayContent(requestCount: viewModel.displayCount)
+        let copy = FloatingPanelController.collapsedDisplayContent(
+            pendingCount: viewModel.pendingCount,
+            hasActiveSession: viewModel.hasActiveSession
+        )
         return Button(action: onExpand) {
             HStack(spacing: 12) {
                 Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 22))
+                    .font(.system(size: 20))
                     .foregroundStyle(.tint)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(copy.title)
-                        .font(.headline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+
                     Text(copy.subtitle)
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(copy.actionPrompt)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.tint)
                         .lineLimit(1)
                 }
 
@@ -267,18 +296,33 @@ public struct FloatingPanelRootView: View {
 
     private var expandedContent: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label("Agent Access", systemImage: "lock.shield.fill")
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.tint)
+
+                Text("Agent Access")
                     .font(.headline)
+
+                if viewModel.pendingCount > 0 && coordinator.activeSession == nil {
+                    Text("\(viewModel.pendingCount) pending")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.tint)
+                }
 
                 Spacer()
 
                 Button(action: onCollapse) {
                     Image(systemName: "chevron.up")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                         .padding(6)
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
                 .help("Collapse panel")
                 .accessibilityLabel("Collapse panel")
             }
@@ -287,7 +331,11 @@ public struct FloatingPanelRootView: View {
 
             Divider()
 
-            RequestListView(coordinator: coordinator)
+            RequestListView(
+                coordinator: coordinator,
+                includeSnoozed: false,
+                scopedRequestID: viewModel.scopedRequestID
+            )
         }
     }
 }

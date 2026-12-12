@@ -2,9 +2,31 @@ import AgentAccessKit
 import AppKit
 import SwiftUI
 
+public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable {
+    case requests = "Requests"
+    case devices = "Devices"
+    case settings = "Settings"
+
+    public var id: String { rawValue }
+
+    public var systemImage: String {
+        switch self {
+        case .requests: return "checkmark.shield"
+        case .devices: return "laptopcomputer.and.iphone"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+public enum MacWindowDestination: Equatable, Sendable {
+    case tab(MacNavigationTab)
+    case addHost
+    case paywall
+}
+
 @MainActor
 public final class MenuBarController: NSObject, NSPopoverDelegate {
-    public static let popoverSize = NSSize(width: 440, height: 520)
+    public static let popoverSize = NSSize(width: 420, height: 520)
 
     public let statusItem: NSStatusItem
     public let popover: NSPopover
@@ -19,7 +41,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         coordinator: AppCoordinator,
         launchAtLoginManager: LaunchAtLoginManager,
         authCoordinator: AppleAuthCoordinator,
-        onOpenMainWindow: @escaping @MainActor () -> Void,
+        onOpenMainWindow: @escaping @MainActor (MacWindowDestination) -> Void,
         onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
         onPopoverVisibilityChanged: (@MainActor (Bool) -> Void)? = nil,
         statusBar: NSStatusBar = .system
@@ -37,7 +59,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
             onQuit: onQuit
         )
         configureStatusItem()
-        updateBadge(pendingCount: coordinator.requests.count)
+        updateBadge(pendingCount: coordinator.pendingCount)
     }
 
     public static func badgeTitle(forPendingCount count: Int) -> String {
@@ -118,7 +140,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     private func configurePopover(
         launchAtLoginManager: LaunchAtLoginManager,
         authCoordinator: AppleAuthCoordinator,
-        onOpenMainWindow: @escaping @MainActor () -> Void,
+        onOpenMainWindow: @escaping @MainActor (MacWindowDestination) -> Void,
         onQuit: @escaping @MainActor () -> Void
     ) {
         popover.behavior = .transient
@@ -130,9 +152,9 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
             coordinator: coordinator,
             launchAtLoginManager: launchAtLoginManager,
             authCoordinator: authCoordinator,
-            onOpenMainWindow: { [weak self] in
+            onOpenMainWindow: { [weak self] destination in
                 self?.closePopover()
-                onOpenMainWindow()
+                onOpenMainWindow(destination)
             },
             onQuit: onQuit
         )
@@ -140,40 +162,18 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 }
 
-public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable {
-    case requests = "Requests"
-    case addHost = "Add Host"
-    case devices = "Devices"
-    case paywall = "Plan"
-    case settings = "Settings"
-
-    public var id: String { rawValue }
-
-    public var systemImage: String {
-        switch self {
-        case .requests: return "shield.lefthalf.filled"
-        case .addHost: return "plus.circle"
-        case .devices: return "laptopcomputer.and.iphone"
-        case .paywall: return "creditcard"
-        case .settings: return "gearshape"
-        }
-    }
-}
-
 public struct MenuBarPopoverView: View {
     @Bindable private var coordinator: AppCoordinator
     private let launchAtLoginManager: LaunchAtLoginManager
     private let authCoordinator: AppleAuthCoordinator
-    private let onOpenMainWindow: () -> Void
+    private let onOpenMainWindow: (MacWindowDestination) -> Void
     private let onQuit: () -> Void
-
-    @State private var selectedTab: MacNavigationTab = .requests
 
     public init(
         coordinator: AppCoordinator,
         launchAtLoginManager: LaunchAtLoginManager,
         authCoordinator: AppleAuthCoordinator,
-        onOpenMainWindow: @escaping () -> Void,
+        onOpenMainWindow: @escaping (MacWindowDestination) -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.coordinator = coordinator
@@ -192,20 +192,12 @@ public struct MenuBarPopoverView: View {
             if !coordinator.isSignedIn {
                 MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
             } else {
-                Picker("Section", selection: $selectedTab) {
-                    ForEach(MacNavigationTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-
-                Divider()
-
-                tabContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                RequestListView(
+                    coordinator: coordinator,
+                    onAddHost: { onOpenMainWindow(.addHost) },
+                    onShowPaywall: { onOpenMainWindow(.paywall) }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
@@ -216,58 +208,71 @@ public struct MenuBarPopoverView: View {
     }
 
     private var headerBar: some View {
-        HStack {
-            Label("Agent Access", systemImage: "lock.shield.fill")
+        HStack(spacing: 8) {
+            Image(systemName: "lock.shield.fill")
+                .font(.subheadline)
+                .foregroundStyle(.tint)
+
+            Text("Agent Access")
                 .font(.headline)
 
             Spacer()
 
-            if coordinator.requests.count > 0 {
-                Text("\(coordinator.requests.count) pending")
+            if coordinator.pendingCount > 0 {
+                Text("\(coordinator.pendingCount) pending")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(.blue.opacity(0.15), in: Capsule())
-                    .foregroundStyle(.blue)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.tint)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    @ViewBuilder
-    private var tabContent: some View {
-        switch selectedTab {
-        case .requests:
-            RequestListView(coordinator: coordinator)
-        case .addHost:
-            AddHostView(coordinator: coordinator)
-        case .devices:
-            DevicesView(coordinator: coordinator)
-        case .paywall:
-            PaywallView(coordinator: coordinator)
-        case .settings:
-            MacSettingsContainerView(
-                coordinator: coordinator,
-                launchAtLoginManager: launchAtLoginManager,
-                authCoordinator: authCoordinator
-            )
-        }
-    }
-
     private var footerBar: some View {
-        HStack {
-            Button("Open Window", action: onOpenMainWindow)
+        HStack(spacing: 12) {
+            if coordinator.isSignedIn {
+                Button("Hosts & Settings…") {
+                    onOpenMainWindow(.tab(.devices))
+                }
                 .buttonStyle(.borderless)
+            } else {
+                Button("Open Window") {
+                    onOpenMainWindow(.tab(.requests))
+                }
+                .buttonStyle(.borderless)
+            }
 
             Spacer()
 
-            Button("Quit", action: onQuit)
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+            Menu {
+                if coordinator.isSignedIn {
+                    Button("Open Window") {
+                        onOpenMainWindow(.tab(.requests))
+                    }
+                    Button("Add Host…") {
+                        onOpenMainWindow(.addHost)
+                    }
+                    Button("Settings…") {
+                        onOpenMainWindow(.tab(.settings))
+                    }
+                    Divider()
+                }
+                Button("Quit Agent Access", action: onQuit)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("More actions")
         }
         .font(.footnote)
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
     }
 }

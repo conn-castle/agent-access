@@ -16,17 +16,18 @@ public struct iOSRootView: View {
     @Bindable private var pushCoordinator: PushNotificationCoordinator
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: iOSTab = .requests
     @State private var showAddHost = false
     @State private var showQRScanner = false
+    @State private var scannedPairingCode: String?
     @State private var showPaywall = false
     @State private var signInError: String?
     @State private var deleteAccountError: String?
-    @State private var pairingStatusMessage: String?
-    @State private var pairingErrorMessage: String?
 
-    @State private var showFallbackPaste = false
+    @State private var showTroubleshooting = false
+    @State private var showClearBrowserConfirmation = false
     @State private var pastedLoopbackURL = ""
     @State private var pastedForwardStatus: String?
     @State private var pastedForwardError: String?
@@ -70,14 +71,17 @@ public struct iOSRootView: View {
                 sessionInstanceID: newSessionID,
                 isCompleted: coordinator.activeSession?.isCompleted ?? false
             )
-            if newSessionID == nil {
-                resetFallbackPasteState()
-            }
+            resetFallbackPasteState()
         }
         .onChange(of: coordinator.activeSession?.isCompleted) { _, isCompleted in
             if isCompleted == true || coordinator.activeSession == nil {
                 safariAuthController.stopForwarding()
                 resetFallbackPasteState()
+            }
+        }
+        .onChange(of: safariAuthController.lastForwarderError) { _, newError in
+            if newError != nil {
+                showTroubleshooting = true
             }
         }
         .onChange(of: coordinator.isSignedIn) { _, signedIn in
@@ -92,6 +96,7 @@ public struct iOSRootView: View {
                 showPaywall = false
                 showAddHost = false
                 showQRScanner = false
+                scannedPairingCode = nil
             }
         }
     }
@@ -134,7 +139,8 @@ public struct iOSRootView: View {
     }
 
     private func resetFallbackPasteState() {
-        showFallbackPaste = false
+        showTroubleshooting = false
+        showClearBrowserConfirmation = false
         pastedLoopbackURL = ""
         pastedForwardStatus = nil
         pastedForwardError = nil
@@ -147,14 +153,14 @@ public struct iOSRootView: View {
             Spacer()
 
             VStack(spacing: 12) {
-                Image(systemName: "lock.shield")
+                Image(systemName: "lock.shield.fill")
                     .font(.system(size: 56))
                     .foregroundStyle(.tint)
 
                 Text("Agent Access")
                     .font(.largeTitle.bold())
 
-                Text("Approve CLI and MCP authentication requests securely from your iPhone and iPad with end-to-end encryption.")
+                Text("When an AI agent needs you to sign in, get the request here and finish it in seconds. End-to-end encrypted.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -162,11 +168,15 @@ public struct iOSRootView: View {
             }
 
             if let error = signInError ?? coordinator.lastError {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                StatusBanner(
+                    tone: .error,
+                    message: error,
+                    onDismiss: {
+                        signInError = nil
+                        coordinator.clearError()
+                    }
+                )
+                .padding(.horizontal, 16)
             }
 
             SignInWithAppleButton(.signIn) { request in
@@ -174,13 +184,14 @@ public struct iOSRootView: View {
             } onCompletion: { result in
                 handleSignInWithApple(result)
             }
-            .signInWithAppleButtonStyle(.black)
+            .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
+            .id(colorScheme)
             .frame(height: 50)
             .frame(maxWidth: 320)
             .disabled(coordinator.isBusy)
 
             if coordinator.isBusy {
-                ProgressView("Signing in...")
+                ProgressView("Signing in…")
                     .font(.footnote)
             }
 
@@ -203,7 +214,7 @@ public struct iOSRootView: View {
                 .tabItem {
                     Label("Requests", systemImage: "checkmark.shield")
                 }
-                .badge(coordinator.requests.count)
+                .badge(coordinator.pendingCount)
                 .tag(iOSTab.requests)
 
             devicesTab
@@ -218,155 +229,170 @@ public struct iOSRootView: View {
                 }
                 .tag(iOSTab.settings)
         }
+        .sheet(isPresented: $showAddHost) {
+            addHostSheet
+        }
+        .sheet(isPresented: $showPaywall) {
+            NavigationStack {
+                PaywallView(coordinator: coordinator) {
+                    showPaywall = false
+                }
+            }
+        }
     }
 
     private var requestsTab: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let forwarderError = safariAuthController.lastForwarderError {
-                    Text(forwarderError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal)
-                        .padding(.top, 8)
+                    StatusBanner(
+                        tone: .error,
+                        message: forwarderError,
+                        onDismiss: { safariAuthController.clearForwarderError() }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                 }
 
-                RequestListView(coordinator: coordinator)
-            }
-            .safeAreaInset(edge: .bottom) {
-                if let session = coordinator.activeSession, !session.isCompleted {
-                    fallbackLoopbackBar(for: session)
-                }
+                RequestListView(
+                    coordinator: coordinator,
+                    onAddHost: {
+                        scannedPairingCode = nil
+                        showAddHost = true
+                    },
+                    onShowPaywall: {
+                        showPaywall = true
+                    },
+                    sessionTroubleshooting: { session in
+                        sessionTroubleshootingView(for: session)
+                    }
+                )
             }
         }
     }
 
     @ViewBuilder
-    private func fallbackLoopbackBar(for session: ActiveLiveSession) -> some View {
-        let needsFallbackHighlight = session.links.contains { !$0.hasLoopbackRedirect }
+    private func sessionTroubleshootingView(for session: ActiveLiveSession) -> some View {
+        let detectedCodes = URLUtilities.extractDeviceCodes(from: session.terminalText)
+        let shouldShow = !session.isCompleted
+            && !session.links.isEmpty
+            && (detectedCodes.isEmpty || safariAuthController.lastForwarderError != nil)
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(
-                    needsFallbackHighlight
-                        ? "Fallback: Paste Failed Redirect URL"
-                        : "Loopback URL Fallback",
-                    systemImage: "link.badge.plus"
-                )
-                .font(.caption.weight(.semibold))
+        if shouldShow {
+            DisclosureGroup("Trouble signing in?", isExpanded: $showTroubleshooting) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("If the browser shows an error after signing in, copy its address (starting with http://localhost or http://127.0.0.1) and paste it here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                Spacer()
+                    HStack(spacing: 8) {
+                        TextField("http://localhost:8080/callback?code=…", text: $pastedLoopbackURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
 
-                Button(showFallbackPaste ? "Hide" : "Paste URL") {
-                    withAnimation {
-                        showFallbackPaste.toggle()
-                    }
-                }
-                .font(.caption.weight(.medium))
-            }
-
-            if showFallbackPaste {
-                HStack(spacing: 8) {
-                    TextField("http://localhost:8080/callback?code=...", text: $pastedLoopbackURL)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption.monospaced())
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button {
-                        if let clipboard = UIPasteboard.general.string {
-                            pastedLoopbackURL = clipboard
+                        PasteButton(payloadType: String.self) { items in
+                            if let first = items.first {
+                                pastedLoopbackURL = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
                         }
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Paste from Clipboard")
+                        .labelStyle(.iconOnly)
 
-                    Button("Forward") {
-                        submitFallbackLoopbackURL()
+                        Button("Send") {
+                            submitFallbackLoopbackURL(hostName: session.request.hostName)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(
+                            isForwardingPastedURL ||
+                                pastedLoopbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        isForwardingPastedURL ||
-                            pastedLoopbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                }
 
-                if let status = pastedForwardStatus {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.green)
+                    if let status = pastedForwardStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                    if let error = pastedForwardError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    Button("Clear Browser Data…") {
+                        showClearBrowserConfirmation = true
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
                 }
-                if let error = pastedForwardError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
+                .padding(.top, 8)
             }
-        }
-        .padding(12)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) {
-            Divider()
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .confirmationDialog(
+                "Clear browser sign-in data?",
+                isPresented: $showClearBrowserConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Clear Browser Data", role: .destructive) {
+                    Task {
+                        await coordinator.clearBrowserSession()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This stops any active redirect listener and clears Safari sign-in cookies used by Agent Access so you can sign in with a different account.")
+            }
         }
     }
 
     private var devicesTab: some View {
         NavigationStack {
-            DevicesView(coordinator: coordinator)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            pairingStatusMessage = nil
-                            pairingErrorMessage = nil
-                            showAddHost = true
-                        } label: {
-                            Label("Add Host", systemImage: "plus")
-                        }
+            DevicesView(
+                coordinator: coordinator,
+                onAddHost: { showAddHost = true }
+            )
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        scannedPairingCode = nil
+                        showAddHost = true
+                    } label: {
+                        Label("Add Host", systemImage: "plus")
                     }
                 }
-                .sheet(isPresented: $showAddHost) {
-                    addHostSheet
-                }
+            }
         }
     }
 
     private var addHostSheet: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if let pairingStatusMessage {
-                    Label(pairingStatusMessage, systemImage: "checkmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.green)
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.green.opacity(0.1))
-                }
-                if let pairingErrorMessage {
-                    Text(pairingErrorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.red)
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.red.opacity(0.1))
-                }
-
-                AddHostView(coordinator: coordinator) {
+            AddHostView(
+                coordinator: coordinator,
+                onScanQR: {
                     showQRScanner = true
-                }
-            }
+                },
+                onPaired: { _ in
+                    showAddHost = false
+                },
+                externalPairingInput: $scannedPairingCode
+            )
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") {
+                    Button("Cancel") {
                         showAddHost = false
                     }
                 }
             }
             .sheet(isPresented: $showQRScanner) {
                 QRCodeScannerView { scannedCode in
-                    approveScannedPairing(scannedCode)
+                    scannedPairingCode = scannedCode
                 }
             }
         }
@@ -378,6 +404,9 @@ public struct iOSRootView: View {
                 coordinator: coordinator,
                 onShowPaywall: {
                     showPaywall = true
+                },
+                onStartedTestSession: {
+                    selectedTab = .requests
                 },
                 onRequestDeleteAccountReauth: {
                     performDeleteAccountReauth()
@@ -392,13 +421,6 @@ public struct iOSRootView: View {
                 }
             } message: {
                 Text(deleteAccountError ?? "")
-            }
-            .sheet(isPresented: $showPaywall) {
-                NavigationStack {
-                    PaywallView(coordinator: coordinator) {
-                        showPaywall = false
-                    }
-                }
             }
         }
     }
@@ -452,22 +474,7 @@ public struct iOSRootView: View {
         }
     }
 
-    private func approveScannedPairing(_ rawCodeOrURI: String) {
-        pairingStatusMessage = nil
-        pairingErrorMessage = nil
-        Task {
-            do {
-                let host = try await coordinator.approvePairing(rawCodeOrURI: rawCodeOrURI)
-                pairingStatusMessage = "Paired host \(host.name) (\(host.id))"
-            } catch is CancellationError {
-                return
-            } catch {
-                pairingErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func submitFallbackLoopbackURL() {
+    private func submitFallbackLoopbackURL(hostName: String) {
         pastedForwardStatus = nil
         pastedForwardError = nil
         isForwardingPastedURL = true
@@ -481,7 +488,7 @@ public struct iOSRootView: View {
                 if !errText.isEmpty {
                     pastedForwardError = errText
                 } else {
-                    pastedForwardStatus = "Forwarded loopback callback (HTTP \(response.statusCode))."
+                    pastedForwardStatus = "Sent to \(hostName)."
                     pastedLoopbackURL = ""
                 }
             } catch is CancellationError {

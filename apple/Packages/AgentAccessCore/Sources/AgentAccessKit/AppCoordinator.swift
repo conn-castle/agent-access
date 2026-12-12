@@ -60,14 +60,47 @@ public final class AppCoordinator {
     public private(set) var requests: [DecryptedRequest] = []
     public var activeSession: ActiveLiveSession?
     public private(set) var isStartingSession: Bool = false
+    public private(set) var startingRequestID: String?
     public private(set) var devices: [Agentaccess_V1_DeviceRecord] = []
     public private(set) var hosts: [Agentaccess_V1_HostRecord] = []
+    public private(set) var hasLoadedDevices: Bool = false
     public private(set) var localPairedHostIDs: Set<String> = []
     public private(set) var products: [SubscriptionProductInfo] = []
+    public private(set) var isLoadingProducts: Bool = false
+    public private(set) var productsLoadError: String?
     public private(set) var relayURLString: String
     public var lastError: String?
+    public private(set) var lastErrorIsSubscriptionInactive: Bool = false
     public private(set) var isBusy: Bool = false
     public private(set) var isRestoringSession: Bool = false
+
+    /// Canonical count of requests actively awaiting a human decision (excludes snoozed).
+    public var pendingCount: Int {
+        requests.filter { $0.state == .pending }.count
+    }
+
+    public var yearlyProduct: SubscriptionProductInfo? {
+        products.first(where: { $0.id == AgentAccessConstants.yearlyProProductID })
+            ?? products.first
+    }
+
+    public var isEligibleForFreeTrial: Bool {
+        guard let product = yearlyProduct else { return false }
+        return product.hasFreeTrial && product.isEligibleForIntroOffer
+    }
+
+    public func deviceDisplayName(for id: String) -> String? {
+        devices.first(where: { $0.id == id })?.name
+    }
+
+    public func clearError() {
+        lastError = nil
+        lastErrorIsSubscriptionInactive = false
+    }
+
+    public func clearSessionError() {
+        activeSession?.errorMessage = nil
+    }
 
     public let platform: Agentaccess_V1_DevicePlatform
     public let deviceName: String
@@ -91,6 +124,7 @@ public final class AppCoordinator {
     private var sessionReceiveTask: Task<Void, Never>?
     private var urlWrapFlushTask: Task<Void, Never>?
     private var testSessionTask: Task<Void, Never>?
+    private var completedAutoDismissTask: Task<Void, Never>?
     private var transactionListenerTask: Task<Void, Never>?
     private var pendingLoopbackResponses: [String: PendingLoopback] = [:]
 
@@ -361,17 +395,25 @@ public final class AppCoordinator {
         requests = []
         devices = []
         hosts = []
+        hasLoadedDevices = false
         localPairedHostIDs = []
+        lastErrorIsSubscriptionInactive = false
     }
 
     // MARK: - Billing
 
     public func loadSubscriptionProducts() async {
+        isLoadingProducts = true
+        productsLoadError = nil
+        defer { isLoadingProducts = false }
         do {
             products = try await subscriptionController.loadProducts()
+            if products.isEmpty {
+                productsLoadError = "Pricing is currently unavailable."
+            }
         } catch {
             DiagnosticLog.error("coordinator", "load_products_error", fields: ["error": error.localizedDescription])
-            lastError = error.localizedDescription
+            productsLoadError = error.localizedDescription
         }
     }
 
@@ -452,7 +494,18 @@ public final class AppCoordinator {
             throw AppCoordinatorError.accountKeyMissing
         }
 
-        let response = try await relayClient.listRequests(waitSeconds: waitSeconds)
+        let response: Agentaccess_V1_ListRequestsResponse
+        do {
+            response = try await relayClient.listRequests(waitSeconds: waitSeconds)
+        } catch let relayErr as RelayClientError {
+            if case .subscriptionInactive = relayErr {
+                lastErrorIsSubscriptionInactive = true
+                entitlement = EntitlementSummary(active: false, entitledUntil: nil)
+            } else {
+                lastErrorIsSubscriptionInactive = false
+            }
+            throw relayErr
+        }
         let nowUnix = Int64(clock().timeIntervalSince1970)
 
         var decrypted: [DecryptedRequest] = []
@@ -480,8 +533,10 @@ public final class AppCoordinator {
         if decryptFailures > 0 {
             DiagnosticLog.warning("coordinator", "refresh_requests_decrypt_failures", fields: ["count": "\(decryptFailures)"])
             self.lastError = "Unable to decrypt \(decryptFailures) request(s). Verify iCloud Keychain sync."
+            self.lastErrorIsSubscriptionInactive = false
         } else {
             self.lastError = nil
+            self.lastErrorIsSubscriptionInactive = false
         }
     }
 
@@ -520,13 +575,18 @@ public final class AppCoordinator {
 
         // Reserve session slot synchronously BEFORE the first await to prevent concurrent Ready races.
         let sessionInstanceID = UUID()
+        completedAutoDismissTask?.cancel()
+        completedAutoDismissTask = nil
         isStartingSession = true
+        startingRequestID = requestID
         activeSessionInstanceID = sessionInstanceID
         lastError = nil
+        lastErrorIsSubscriptionInactive = false
 
         defer {
             if isStartingSession && activeSessionInstanceID == sessionInstanceID {
                 isStartingSession = false
+                startingRequestID = nil
                 if activeSession == nil {
                     activeSessionInstanceID = nil
                 }
@@ -669,6 +729,7 @@ public final class AppCoordinator {
                 startedAt: clock()
             )
             self.isStartingSession = false
+            self.startingRequestID = nil
 
             sessionReceiveTask?.cancel()
             sessionReceiveTask = Task { [weak self] in
@@ -697,6 +758,7 @@ public final class AppCoordinator {
                 activeSession = nil
                 activeSessionInstanceID = nil
                 isStartingSession = false
+                startingRequestID = nil
                 lastError = error.localizedDescription
             } else if self.activeSessionInstanceID == nil {
                 revertRequestToPending(requestID: requestID)
@@ -714,6 +776,7 @@ public final class AppCoordinator {
             let trimmed = input.trimmingCharacters(in: .newlines)
             activeSession?.terminalText += "\n> \(trimmed)\nTest input accepted. Completing test login...\n"
             activeSession?.isCompleted = true
+            scheduleCompletedAutoDismiss(for: session.sessionInstanceID)
             return
         }
 
@@ -736,6 +799,7 @@ public final class AppCoordinator {
             if isStartingSession {
                 activeSessionInstanceID = nil
                 isStartingSession = false
+                startingRequestID = nil
             }
             return
         }
@@ -778,6 +842,7 @@ public final class AppCoordinator {
         activeTerminalBuffer = nil
         activeSessionInstanceID = nil
         isStartingSession = false
+        startingRequestID = nil
         cancelPendingLoopbackContinuations(
             with: RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: reason)
         )
@@ -787,17 +852,35 @@ public final class AppCoordinator {
 
     public func dismissCompletedSession() {
         guard activeSession?.isCompleted == true else { return }
+        completedAutoDismissTask?.cancel()
+        completedAutoDismissTask = nil
         testSessionTask?.cancel()
         testSessionTask = nil
         activeSession = nil
         activeSessionInstanceID = nil
     }
 
-    public func openCapturedLink(_ link: CapturedLink) async {
-        guard let session = activeSession else { return }
+    private func scheduleCompletedAutoDismiss(for sessionInstanceID: UUID) {
+        completedAutoDismissTask?.cancel()
+        completedAutoDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled,
+                  let self,
+                  self.activeSession?.sessionInstanceID == sessionInstanceID,
+                  self.activeSession?.isCompleted == true else {
+                return
+            }
+            self.dismissCompletedSession()
+        }
+    }
+
+    @discardableResult
+    public func openCapturedLink(_ link: CapturedLink) async -> Bool {
+        guard let session = activeSession else { return false }
+        activeSession?.errorMessage = nil
         if session.isTestSession {
             activeSession?.terminalText += "\n[Test] Opened \(link.domain)\n"
-            return
+            return true
         }
 
         let isLocalMacHost = (platform == .macos && localPairedHostIDs.contains(session.request.hostID))
@@ -824,9 +907,12 @@ public final class AppCoordinator {
 
         do {
             try await loopbackHandler.openCapturedURL(link.url, context: context)
+            return true
         } catch {
-            guard activeSessionInstanceID == sessionInstanceID else { return }
+            guard activeSessionInstanceID == sessionInstanceID else { return false }
+            activeSession?.errorMessage = error.localizedDescription
             lastError = error.localizedDescription
+            return false
         }
     }
 
@@ -855,6 +941,7 @@ public final class AppCoordinator {
         do {
             try await loopbackHandler.clearBrowserSession()
         } catch {
+            activeSession?.errorMessage = error.localizedDescription
             lastError = error.localizedDescription
         }
     }
@@ -1075,9 +1162,10 @@ public final class AppCoordinator {
                 requests.removeAll { $0.id == requestID }
                 socket.close(code: 1000, reason: "completed")
                 cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false)
+                scheduleCompletedAutoDismiss(for: sessionInstanceID)
             } else {
                 let msg = exited.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "Command failed with exit code \(exited.exitCode). Tap Ready to try again."
+                    ? "Command exited with code \(exited.exitCode). Choose Start to try again."
                     : exited.errorMessage
                 handleRecoverableSessionFailure(
                     requestID: requestID,
@@ -1140,6 +1228,8 @@ public final class AppCoordinator {
         urlWrapFlushTask = nil
         testSessionTask?.cancel()
         testSessionTask = nil
+        completedAutoDismissTask?.cancel()
+        completedAutoDismissTask = nil
         if let sender = activeFrameSender {
             await sender.close()
         }
@@ -1152,6 +1242,7 @@ public final class AppCoordinator {
         activeSession = nil
         activeSessionInstanceID = nil
         isStartingSession = false
+        startingRequestID = nil
         cancelPendingLoopbackContinuations(with: loopbackError)
     }
 
@@ -1280,6 +1371,7 @@ public final class AppCoordinator {
         if !hosts.contains(where: { $0.id == response.host.id }) {
             hosts.append(response.host)
         }
+        hasLoadedDevices = true
         return response.host
     }
 
@@ -1287,11 +1379,40 @@ public final class AppCoordinator {
         let response = try await relayClient.listDevices()
         devices = response.devices
         hosts = response.hosts
+        hasLoadedDevices = true
     }
 
     public func revokeDeviceOrHost(id: String) async throws {
         lastError = nil
+        lastErrorIsSubscriptionInactive = false
+        let isSelfRevoke = (id == self.deviceID)
         try await relayClient.revokeDeviceOrHost(id: id)
+        if isSelfRevoke {
+            await tearDownActiveSessionState(
+                closeCode: RelayWebSocketCloseCode.requestTerminal,
+                reason: "device revoked",
+                loopbackError: RelayClientError.sessionClosed(
+                    closeCode: RelayWebSocketCloseCode.requestTerminal,
+                    reason: "device revoked"
+                )
+            )
+            // Preserve the shared iCloud Keychain account key while clearing this device's session.
+            try keychain.clearLocalState(includeAccountKeyForUserID: nil)
+            relayClient.setDeviceToken(nil)
+            isSignedIn = false
+            userID = nil
+            deviceID = nil
+            accountKeyReady = false
+            accountKeySyncPending = false
+            expectedAccountKeyID = nil
+            entitlement = nil
+            requests = []
+            devices = []
+            hosts = []
+            hasLoadedDevices = false
+            localPairedHostIDs = []
+            return
+        }
         devices.removeAll { $0.id == id }
         hosts.removeAll { $0.id == id }
         if localPairedHostIDs.contains(id) {
@@ -1329,6 +1450,7 @@ public final class AppCoordinator {
             activeSession = nil
             activeSessionInstanceID = nil
             isStartingSession = false
+            startingRequestID = nil
             cancelPendingLoopbackContinuations(with: AppCoordinatorError.noActiveSession)
 
             isSignedIn = false
@@ -1341,7 +1463,9 @@ public final class AppCoordinator {
             requests = []
             devices = []
             hosts = []
+            hasLoadedDevices = false
             lastError = nil
+            lastErrorIsSubscriptionInactive = false
         }
     }
 
@@ -1419,6 +1543,7 @@ public final class AppCoordinator {
                     current.terminalText += "Authentication confirmed. Command exited with code 0.\n"
                     current.isCompleted = true
                     self.activeSession = current
+                    self.scheduleCompletedAutoDismiss(for: sessionInstanceID)
                 }
             }
         }

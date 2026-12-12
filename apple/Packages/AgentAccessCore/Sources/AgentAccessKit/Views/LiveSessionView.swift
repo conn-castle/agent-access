@@ -5,26 +5,35 @@ import AppKit
 import UIKit
 #endif
 
-public struct LiveSessionView: View {
+public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let session: ActiveLiveSession
-    public let onSendStdin: (String) -> Void
-    public let onOpenLink: (CapturedLink) -> Void
+    public let onSendStdin: (String) async throws -> Void
+    public let onOpenLink: (CapturedLink) async -> Bool
     public let onClearBrowserSession: (() -> Void)?
     public let onAbort: () -> Void
     public let onDismissCompleted: () -> Void
+    public let onDismissError: (() -> Void)?
+    private let troubleshootingContent: TroubleshootingContent
+
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var stdinText = ""
+    @State private var isSendingStdin = false
+    @State private var localError: String?
     @State private var copiedCode: String?
     @State private var copyResetTask: Task<Void, Never>?
     @State private var autoSentEnterTextLength: Int?
+    @State private var expandCommand = false
 
     public init(
         session: ActiveLiveSession,
-        onSendStdin: @escaping (String) -> Void,
-        onOpenLink: @escaping (CapturedLink) -> Void,
+        onSendStdin: @escaping (String) async throws -> Void,
+        onOpenLink: @escaping (CapturedLink) async -> Bool,
         onClearBrowserSession: (() -> Void)? = nil,
         onAbort: @escaping () -> Void,
-        onDismissCompleted: @escaping () -> Void
+        onDismissCompleted: @escaping () -> Void,
+        onDismissError: (() -> Void)? = nil,
+        @ViewBuilder troubleshootingContent: () -> TroubleshootingContent = { EmptyView() }
     ) {
         self.session = session
         self.onSendStdin = onSendStdin
@@ -32,81 +41,39 @@ public struct LiveSessionView: View {
         self.onClearBrowserSession = onClearBrowserSession
         self.onAbort = onAbort
         self.onDismissCompleted = onDismissCompleted
+        self.onDismissError = onDismissError
+        self.troubleshootingContent = troubleshootingContent()
     }
 
     private var detectedDeviceCodes: [String] {
         URLUtilities.extractDeviceCodes(from: session.terminalText)
     }
 
+    private var hasHeroAction: Bool {
+        !detectedDeviceCodes.isEmpty || !session.links.isEmpty
+    }
+
+    private var activeErrorMessage: String? {
+        localError ?? session.errorMessage
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerView
 
-            if !detectedDeviceCodes.isEmpty || !session.links.isEmpty {
-                quickActionsBar
-            }
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    Text(session.terminalText.isEmpty ? "Waiting for command output..." : session.terminalText)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .id("terminal-bottom")
-                }
-                .background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
-                .foregroundStyle(.green)
-                .onChange(of: session.terminalText) { _, _ in
-                    proxy.scrollTo("terminal-bottom", anchor: .bottom)
-                }
-            }
-
-            if let errorMessage = session.errorMessage {
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            if !session.isCompleted {
-                HStack(spacing: 8) {
-                    TextField("Type input, or send Enter...", text: $stdinText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            sendInput()
-                        }
-
-                    Button(stdinText.isEmpty ? "Send Enter ↵" : "Send") {
-                        sendInput()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-
-            HStack {
-                if let onClearBrowserSession {
-                    Button("Clear Browser Session", action: onClearBrowserSession)
-                        .buttonStyle(.bordered)
-                }
-
-                Spacer()
-
-                if session.isCompleted {
-                    Button("Done", action: onDismissCompleted)
-                        .buttonStyle(.borderedProminent)
-                } else {
-                    Button("Abort", role: .destructive, action: onAbort)
-                        .buttonStyle(.bordered)
-                }
+            if session.isCompleted {
+                completedBody
+            } else {
+                activeBody
             }
         }
-        .padding()
-        .task(id: session.isCompleted) {
-            guard session.isCompleted else { return }
-            try? await Task.sleep(for: .milliseconds(2500))
-            if !Task.isCancelled && session.isCompleted {
-                onDismissCompleted()
-            }
+        .padding(16)
+        .onChange(of: session.sessionInstanceID) { _, _ in
+            stdinText = ""
+            localError = nil
+            copiedCode = nil
+            autoSentEnterTextLength = nil
+            expandCommand = false
         }
         .onDisappear {
             copyResetTask?.cancel()
@@ -114,13 +81,25 @@ public struct LiveSessionView: View {
         }
     }
 
+    // MARK: - Header
+
     private var headerView: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
                 Label(session.request.hostName, systemImage: "terminal")
                     .font(.headline)
+                    .lineLimit(1)
 
-                Spacer()
+                if session.isTestSession {
+                    Text("Test")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.secondary.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
 
                 expiryView
             }
@@ -128,114 +107,409 @@ public struct LiveSessionView: View {
             Text(session.request.commandDisplay)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(expandCommand ? nil : 2)
+                .textSelection(.enabled)
+                .onTapGesture {
+                    expandCommand.toggle()
+                }
         }
     }
 
     @ViewBuilder
     private var expiryView: some View {
         if session.isCompleted {
-            Label("Completed", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.medium))
+            Label("Signed in", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.green)
         } else if let expiresAt = session.expiresAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = Int(expiresAt.timeIntervalSince(context.date).rounded(.down))
+                let color: Color = remaining <= 30 ? .red : (remaining <= 120 ? .orange : .secondary)
                 Label(
-                    URLUtilities.formatCountdown(remainingSeconds: remaining),
+                    "Expires in \(URLUtilities.formatCountdown(remainingSeconds: remaining))",
                     systemImage: "timer"
                 )
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(remaining <= 30 ? .red : .secondary)
+                .foregroundStyle(color)
             }
         }
     }
 
-    private var quickActionsBar: some View {
-        let codes = detectedDeviceCodes
-        let primaryCode = codes.first
-        let primaryLink = session.links.first
-        let extraLinks: [CapturedLink] = if primaryCode != nil, let primaryLink {
-            session.links.filter { $0.id != primaryLink.id }
-        } else {
-            session.links
+    // MARK: - Completed Body
+
+    private var completedSummaryLine: String? {
+        session.terminalText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { !$0.isEmpty })
+    }
+
+    private var completedBody: some View {
+        VStack(spacing: 14) {
+            Spacer(minLength: 8)
+
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(.green)
+
+            VStack(spacing: 4) {
+                Text("Signed in")
+                    .font(.title3.bold())
+
+                Text("\(session.request.hostName) can continue.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            if let summary = completedSummaryLine {
+                Text(summary)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            Spacer(minLength: 8)
+
+            HStack {
+                Spacer()
+                Button("Done", action: onDismissCompleted)
+                    .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Active Body
+
+    @ViewBuilder
+    private var activeBody: some View {
+        if hasHeroAction {
+            heroActionSection
         }
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let primaryCode, let primaryLink {
-                    Button {
-                        copyToClipboard(primaryCode)
-                        openLinkAndUnblockIfNeeded(primaryLink)
-                    } label: {
-                        Label(
-                            copiedCode == primaryCode
-                                ? "Copied \(primaryCode) • Open \(primaryLink.domain)"
-                                : "Copy \(primaryCode) & Open \(primaryLink.domain)",
-                            systemImage: copiedCode == primaryCode ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
+        if let activeErrorMessage {
+            StatusBanner(
+                tone: .error,
+                message: activeErrorMessage,
+                onDismiss: {
+                    localError = nil
+                    onDismissError?()
                 }
+            )
+        }
 
-                ForEach(codes, id: \.self) { code in
+        terminalBox
+
+        stdinRow
+
+        footerRow
+    }
+
+    @ViewBuilder
+    private var heroActionSection: some View {
+        let codes = detectedDeviceCodes
+        let links = session.links
+
+        if codes.count == 1, let code = codes.first {
+            // Single device code: hero code card + one primary action.
+            VStack(spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("One-time code")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Text(code)
+                            .font(.system(.title2, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                    }
+
+                    Spacer(minLength: 8)
+
                     Button {
-                        copyToClipboard(code)
+                        if !copyToClipboard(code) {
+                            localError = "Unable to copy code to clipboard."
+                        }
                     } label: {
                         Label(
-                            copiedCode == code ? "Copied \(code)" : "Copy \(code)",
+                            copiedCode == code ? "Copied" : "Copy",
                             systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
                         )
                         .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Copy code \(code)")
                 }
 
-                ForEach(extraLinks) { link in
+                if links.count == 1, let primaryLink = links.first {
                     Button {
-                        openLinkAndUnblockIfNeeded(link)
+                        guard copyToClipboard(code) else {
+                            localError = "Unable to copy code to clipboard."
+                            return
+                        }
+                        Task {
+                            await openLinkAndUnblockIfNeeded(primaryLink)
+                        }
                     } label: {
-                        Label(link.domain, systemImage: link.hasLoopbackRedirect ? "arrow.triangle.branch" : "safari")
-                            .font(.caption.weight(.medium))
+                        HStack(spacing: 6) {
+                            Image(systemName: copiedCode == code ? "checkmark" : "safari")
+                            Text("Copy & Open \(primaryLink.domain)")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
+                } else {
+                    Button {
+                        if !copyToClipboard(code) {
+                            localError = "Unable to copy code to clipboard."
+                        }
+                    } label: {
+                        Label(
+                            copiedCode == code ? "Code Copied" : "Copy Code",
+                            systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
+
+                    if !links.isEmpty {
+                        extraLinkChips(links)
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1)
+            )
+        } else if codes.isEmpty, let primaryLink = links.first {
+            // OAuth / browser link without a device code: prominent Open button.
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Task {
+                        await openLinkAndUnblockIfNeeded(primaryLink)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "safari")
+                        Text("Open \(primaryLink.domain)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
+
+                if primaryLink.hasLoopbackRedirect {
+                    Label("Sign-in callback forwards automatically.", systemImage: "arrow.left.arrow.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if links.count > 1 {
+                    extraLinkChips(Array(links.dropFirst()))
+                }
+            }
+        } else {
+            // Multiple codes: list each code and each link explicitly without mis-pairing.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(codes, id: \.self) { code in
+                        Button {
+                            _ = copyToClipboard(code)
+                        } label: {
+                            Label(
+                                copiedCode == code ? "Copied \(code)" : "Copy \(code)",
+                                systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    ForEach(links) { link in
+                        Button {
+                            Task {
+                                await openLinkAndUnblockIfNeeded(link)
+                            }
+                        } label: {
+                            Label(link.domain, systemImage: "safari")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
             }
         }
     }
 
-    private func openLinkAndUnblockIfNeeded(_ link: CapturedLink) {
-        onOpenLink(link)
-        if !session.isCompleted,
-           URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: session.terminalText),
-           autoSentEnterTextLength != session.terminalText.count {
-            autoSentEnterTextLength = session.terminalText.count
-            onSendStdin("\r")
+    private func extraLinkChips(_ extraLinks: [CapturedLink]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(extraLinks) { link in
+                    Button {
+                        Task {
+                            await openLinkAndUnblockIfNeeded(link)
+                        }
+                    } label: {
+                        Label(link.domain, systemImage: "safari")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
         }
     }
 
-    private func copyToClipboard(_ value: String) {
+    private var terminalBox: some View {
+        let fill: Color = colorScheme == .dark ? Color.white.opacity(0.06) : Color.primary.opacity(0.05)
+        let border: Color = Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
+
+        return ScrollViewReader { proxy in
+            ScrollView {
+                Text(session.terminalText.isEmpty ? "Starting command…" : session.terminalText)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(session.terminalText.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .id("terminal-bottom")
+            }
+            .frame(minHeight: 48, maxHeight: .infinity)
+            .background(fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(border, lineWidth: 1)
+            )
+            .onChange(of: session.terminalText) { _, _ in
+                proxy.scrollTo("terminal-bottom", anchor: .bottom)
+            }
+        }
+    }
+
+    private var stdinRow: some View {
+        HStack(spacing: 8) {
+            TextField("Reply to prompt…", text: $stdinText)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .disabled(isSendingStdin)
+                .onSubmit {
+                    sendInput()
+                }
+
+            if hasHeroAction {
+                Button(stdinText.isEmpty ? "Send ↵" : "Send") {
+                    sendInput()
+                }
+                .buttonStyle(.bordered)
+                .disabled(isSendingStdin)
+            } else {
+                Button(stdinText.isEmpty ? "Send ↵" : "Send") {
+                    sendInput()
+                }
+                .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                .disabled(isSendingStdin)
+            }
+        }
+    }
+
+    private var footerRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            troubleshootingContent
+
+            HStack {
+                if TroubleshootingContent.self == EmptyView.self, let onClearBrowserSession {
+                    Button("Clear Browser Data", action: onClearBrowserSession)
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button("Stop", role: .destructive, action: onAbort)
+                    .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func openLinkAndUnblockIfNeeded(_ link: CapturedLink) async {
+        localError = nil
+        let targetSessionID = session.sessionInstanceID
+        let opened = await onOpenLink(link)
+        guard opened else { return }
+        guard session.sessionInstanceID == targetSessionID, !session.isCompleted else { return }
+        if URLUtilities.isAwaitingEnterToOpenBrowser(terminalText: session.terminalText),
+           autoSentEnterTextLength != session.terminalText.count {
+            autoSentEnterTextLength = session.terminalText.count
+            do {
+                try await onSendStdin("\r")
+            } catch is CancellationError {
+                return
+            } catch {
+                localError = error.localizedDescription
+            }
+        }
+    }
+
+    @discardableResult
+    private func copyToClipboard(_ value: String) -> Bool {
         #if os(macOS)
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(value, forType: .string)
+        guard pb.setString(value, forType: .string) else {
+            return false
+        }
         #elseif os(iOS)
         UIPasteboard.general.string = value
         #endif
         copiedCode = value
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(4))
             if !Task.isCancelled && copiedCode == value {
                 copiedCode = nil
             }
         }
+        return true
     }
 
     private func sendInput() {
+        guard !isSendingStdin else { return }
         let payload = stdinText + "\r"
-        stdinText = ""
-        onSendStdin(payload)
+        isSendingStdin = true
+        localError = nil
+        Task {
+            defer { isSendingStdin = false }
+            do {
+                try await onSendStdin(payload)
+                stdinText = ""
+            } catch is CancellationError {
+                return
+            } catch {
+                localError = error.localizedDescription
+            }
+        }
     }
 }

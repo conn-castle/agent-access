@@ -92,6 +92,7 @@ public struct AppleSignInButton: NSViewRepresentable {
 public struct MacSignInView: View {
     @Bindable private var coordinator: AppCoordinator
     @Bindable private var authCoordinator: AppleAuthCoordinator
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator) {
         self.coordinator = coordinator
@@ -109,7 +110,7 @@ public struct MacSignInView: View {
             Text("Agent Access")
                 .font(.title2.bold())
 
-            Text("Sign in with your Apple ID to pair CLI hosts and receive non-activating authentication prompts on your Mac.")
+            Text("When an AI agent needs you to sign in, get the request here and finish it in seconds. End-to-end encrypted.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -120,23 +121,36 @@ public struct MacSignInView: View {
                     await authCoordinator.signIn(using: coordinator)
                 }
             }
+            .id(colorScheme)
             .frame(width: 240, height: 42)
             .disabled(coordinator.isBusy || authCoordinator.isAuthenticating)
 
             if coordinator.isBusy || authCoordinator.isAuthenticating {
-                ProgressView()
+                ProgressView("Signing in…")
                     .controlSize(.small)
+                    .font(.footnote)
             }
 
             if let error = authCoordinator.lastAuthError ?? coordinator.lastError {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 320)
+                StatusBanner(
+                    tone: .error,
+                    message: error,
+                    onDismiss: {
+                        authCoordinator.lastAuthError = nil
+                        coordinator.clearError()
+                    }
+                )
+                .frame(maxWidth: 340)
             }
 
             Spacer(minLength: 8)
+
+            HStack(spacing: 16) {
+                Link("Privacy Policy", destination: AgentAccessConstants.privacyPolicyURL)
+                Link("Terms of Use (EULA)", destination: AgentAccessConstants.termsOfUseURL)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -147,23 +161,34 @@ public struct MacSettingsContainerView: View {
     @Bindable private var coordinator: AppCoordinator
     @Bindable private var launchAtLoginManager: LaunchAtLoginManager
     @Bindable private var authCoordinator: AppleAuthCoordinator
+    private let onStartedTestSession: () -> Void
 
     @State private var showPaywall = false
 
     public init(
         coordinator: AppCoordinator,
         launchAtLoginManager: LaunchAtLoginManager,
-        authCoordinator: AppleAuthCoordinator
+        authCoordinator: AppleAuthCoordinator,
+        onStartedTestSession: @escaping () -> Void = {}
     ) {
         self.coordinator = coordinator
         self.launchAtLoginManager = launchAtLoginManager
         self.authCoordinator = authCoordinator
+        self.onStartedTestSession = onStartedTestSession
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section("macOS") {
+        SettingsView(
+            coordinator: coordinator,
+            onShowPaywall: { showPaywall = true },
+            onStartedTestSession: onStartedTestSession,
+            onRequestDeleteAccountReauth: {
+                Task {
+                    await authCoordinator.reauthenticateAndDeleteAccount(using: coordinator)
+                }
+            },
+            leadingSections: {
+                Section("General") {
                     Toggle(
                         "Launch at Login",
                         isOn: Binding(
@@ -185,35 +210,50 @@ public struct MacSettingsContainerView: View {
                     }
                 }
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: 130)
-
-            if let authError = authCoordinator.lastAuthError {
-                Text(authError)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal)
-                    .padding(.top, 4)
-            }
-
-            SettingsView(
-                coordinator: coordinator,
-                onShowPaywall: { showPaywall = true },
-                onRequestDeleteAccountReauth: {
-                    Task {
-                        await authCoordinator.reauthenticateAndDeleteAccount(using: coordinator)
-                    }
-                }
-            )
-        }
+        )
         .onAppear {
             launchAtLoginManager.refresh()
         }
-        .sheet(isPresented: $showPaywall) {
-            PaywallView(coordinator: coordinator) {
-                showPaywall = false
+        .alert("Account Deletion Failed", isPresented: Binding(
+            get: { authCoordinator.lastAuthError != nil },
+            set: { if !$0 { authCoordinator.lastAuthError = nil } }
+        )) {
+            Button("OK", role: .cancel) {
+                authCoordinator.lastAuthError = nil
             }
-            .frame(minWidth: 420, minHeight: 520)
+        } message: {
+            Text(authCoordinator.lastAuthError ?? "")
+        }
+        .sheet(isPresented: $showPaywall) {
+            NavigationStack {
+                PaywallView(coordinator: coordinator) {
+                    showPaywall = false
+                }
+            }
+            .frame(minWidth: 420, minHeight: 500)
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class MacMainWindowRouter {
+    public var selectedTab: MacNavigationTab? = .requests
+    public var showAddHostSheet: Bool = false
+    public var showPaywallSheet: Bool = false
+
+    public init() {}
+
+    public func navigate(to destination: MacWindowDestination) {
+        switch destination {
+        case .tab(let tab):
+            selectedTab = tab
+        case .addHost:
+            selectedTab = .devices
+            showAddHostSheet = true
+        case .paywall:
+            selectedTab = .settings
+            showPaywallSheet = true
         }
     }
 }
@@ -222,17 +262,18 @@ public struct MacMainContentView: View {
     @Bindable private var coordinator: AppCoordinator
     private let launchAtLoginManager: LaunchAtLoginManager
     private let authCoordinator: AppleAuthCoordinator
-
-    @State private var selection: MacNavigationTab? = .requests
+    @Bindable private var router: MacMainWindowRouter
 
     public init(
         coordinator: AppCoordinator,
         launchAtLoginManager: LaunchAtLoginManager,
-        authCoordinator: AppleAuthCoordinator
+        authCoordinator: AppleAuthCoordinator,
+        router: MacMainWindowRouter = MacMainWindowRouter()
     ) {
         self.coordinator = coordinator
         self.launchAtLoginManager = launchAtLoginManager
         self.authCoordinator = authCoordinator
+        self.router = router
     }
 
     public var body: some View {
@@ -241,46 +282,77 @@ public struct MacMainContentView: View {
                 MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
             } else {
                 NavigationSplitView {
-                    List(MacNavigationTab.allCases, selection: $selection) { tab in
-                        HStack {
-                            Label(tab.rawValue, systemImage: tab.systemImage)
-                            Spacer()
-                            if tab == .requests && coordinator.requests.count > 0 {
-                                Text("\(coordinator.requests.count)")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.blue.opacity(0.15), in: Capsule())
-                                    .foregroundStyle(.blue)
-                            }
-                        }
-                        .tag(tab)
+                    List(MacNavigationTab.allCases, selection: $router.selectedTab) { tab in
+                        Label(tab.rawValue, systemImage: tab.systemImage)
+                            .badge(tab == .requests ? coordinator.pendingCount : 0)
+                            .tag(tab)
                     }
                     .navigationSplitViewColumnWidth(min: 170, ideal: 190)
                 } detail: {
-                    detailView(for: selection ?? .requests)
+                    detailView(for: router.selectedTab ?? .requests)
                 }
             }
         }
         .frame(minWidth: 680, minHeight: 500)
+        .sheet(isPresented: $router.showAddHostSheet) {
+            NavigationStack {
+                AddHostView(
+                    coordinator: coordinator,
+                    onPaired: { _ in
+                        router.showAddHostSheet = false
+                    }
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            router.showAddHostSheet = false
+                        }
+                    }
+                }
+            }
+            .frame(minWidth: 440, minHeight: 360)
+        }
+        .sheet(isPresented: $router.showPaywallSheet) {
+            NavigationStack {
+                PaywallView(coordinator: coordinator) {
+                    router.showPaywallSheet = false
+                }
+            }
+            .frame(minWidth: 420, minHeight: 500)
+        }
     }
 
     @ViewBuilder
     private func detailView(for tab: MacNavigationTab) -> some View {
         switch tab {
         case .requests:
-            RequestListView(coordinator: coordinator)
-        case .addHost:
-            AddHostView(coordinator: coordinator)
+            RequestListView(
+                coordinator: coordinator,
+                onAddHost: { router.navigate(to: .addHost) },
+                onShowPaywall: { router.navigate(to: .paywall) }
+            )
         case .devices:
-            DevicesView(coordinator: coordinator)
-        case .paywall:
-            PaywallView(coordinator: coordinator)
+            DevicesView(
+                coordinator: coordinator,
+                onAddHost: { router.showAddHostSheet = true }
+            )
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        router.showAddHostSheet = true
+                    } label: {
+                        Label("Add Host", systemImage: "plus")
+                    }
+                }
+            }
         case .settings:
             MacSettingsContainerView(
                 coordinator: coordinator,
                 launchAtLoginManager: launchAtLoginManager,
-                authCoordinator: authCoordinator
+                authCoordinator: authCoordinator,
+                onStartedTestSession: {
+                    router.selectedTab = .requests
+                }
             )
         }
     }
@@ -292,6 +364,7 @@ public final class MacMainWindowController {
     private let coordinator: AppCoordinator
     private let launchAtLoginManager: LaunchAtLoginManager
     private let authCoordinator: AppleAuthCoordinator
+    public let router = MacMainWindowRouter()
 
     public init(
         coordinator: AppCoordinator,
@@ -303,7 +376,10 @@ public final class MacMainWindowController {
         self.authCoordinator = authCoordinator
     }
 
-    public func showWindow() {
+    public func showWindow(destination: MacWindowDestination? = nil) {
+        if let destination {
+            router.navigate(to: destination)
+        }
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -314,7 +390,8 @@ public final class MacMainWindowController {
         let contentView = MacMainContentView(
             coordinator: coordinator,
             launchAtLoginManager: launchAtLoginManager,
-            authCoordinator: authCoordinator
+            authCoordinator: authCoordinator,
+            router: router
         )
         let hostingController = NSHostingController(rootView: contentView)
         let createdWindow = NSWindow(contentViewController: hostingController)
@@ -389,8 +466,8 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             coordinator: coordinator,
             launchAtLoginManager: launchAtLoginManager,
             authCoordinator: authCoordinator,
-            onOpenMainWindow: { [weak mainWindowController] in
-                mainWindowController?.showWindow()
+            onOpenMainWindow: { [weak mainWindowController] destination in
+                mainWindowController?.showWindow(destination: destination)
             },
             onPopoverVisibilityChanged: { [weak presenceMonitor, weak coordinator] isVisible in
                 guard isVisible, let coordinator else { return }
@@ -531,7 +608,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncUIWithCoordinator() {
         guard let coordinator else { return }
-        menuBarController?.updateBadge(pendingCount: coordinator.requests.count)
+        menuBarController?.updateBadge(pendingCount: coordinator.pendingCount)
         floatingPanelController?.update(
             requests: coordinator.requests,
             activeSession: coordinator.activeSession
@@ -636,7 +713,10 @@ public struct AgentAccessMacApp: App {
                 MacSettingsContainerView(
                     coordinator: coordinator,
                     launchAtLoginManager: launchAtLoginManager,
-                    authCoordinator: authCoordinator
+                    authCoordinator: authCoordinator,
+                    onStartedTestSession: {
+                        appDelegate.mainWindowController?.showWindow(destination: .tab(.requests))
+                    }
                 )
                 .frame(minWidth: 460, minHeight: 520)
             } else {

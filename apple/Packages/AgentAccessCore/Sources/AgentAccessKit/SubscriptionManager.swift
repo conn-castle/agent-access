@@ -44,6 +44,7 @@ public struct SubscriptionProductInfo: Identifiable, Equatable, Sendable {
     public let description: String
     public let hasFreeTrial: Bool
     public let isEligibleForIntroOffer: Bool
+    public let introOfferPeriodDisplay: String?
 
     public init(
         id: String,
@@ -52,7 +53,8 @@ public struct SubscriptionProductInfo: Identifiable, Equatable, Sendable {
         monthlyEquivalentDisplay: String = "",
         description: String,
         hasFreeTrial: Bool = true,
-        isEligibleForIntroOffer: Bool = true
+        isEligibleForIntroOffer: Bool = true,
+        introOfferPeriodDisplay: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -61,6 +63,7 @@ public struct SubscriptionProductInfo: Identifiable, Equatable, Sendable {
         self.description = description
         self.hasFreeTrial = hasFreeTrial
         self.isEligibleForIntroOffer = isEligibleForIntroOffer
+        self.introOfferPeriodDisplay = introOfferPeriodDisplay
     }
 }
 
@@ -119,7 +122,13 @@ public actor StoreKitSubscriptionManager: SubscriptionControlling {
         var infos: [SubscriptionProductInfo] = []
         infos.reserveCapacity(products.count)
         for product in products {
-            let hasTrial = product.subscription?.introductoryOffer?.paymentMode == .freeTrial
+            let introOffer = product.subscription?.introductoryOffer
+            let hasTrial = introOffer?.paymentMode == .freeTrial
+            let introPeriodDisplay: String? = if hasTrial, let period = introOffer?.period {
+                Self.formatSubscriptionPeriod(period)
+            } else {
+                nil
+            }
             let isEligible: Bool
             if let subscription = product.subscription {
                 isEligible = await subscription.isEligibleForIntroOffer
@@ -138,11 +147,25 @@ public actor StoreKitSubscriptionManager: SubscriptionControlling {
                     monthlyEquivalentDisplay: monthlyDisplay,
                     description: product.description,
                     hasFreeTrial: hasTrial,
-                    isEligibleForIntroOffer: isEligible
+                    isEligibleForIntroOffer: isEligible,
+                    introOfferPeriodDisplay: introPeriodDisplay
                 )
             )
         }
         return infos
+    }
+
+    public static func formatSubscriptionPeriod(_ period: Product.SubscriptionPeriod) -> String {
+        let value = period.value
+        let unit: String
+        switch period.unit {
+        case .day: unit = "day"
+        case .week: unit = "week"
+        case .month: unit = "month"
+        case .year: unit = "year"
+        @unknown default: unit = "day"
+        }
+        return "\(value)-\(unit)"
     }
 
     public func purchase(userID: String) async throws -> EntitlementSummary {

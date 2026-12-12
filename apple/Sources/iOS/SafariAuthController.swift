@@ -20,6 +20,10 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         super.init()
     }
 
+    public func clearForwarderError() {
+        lastForwarderError = nil
+    }
+
     public func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws {
         stopForwarding()
         let expectedGeneration = forwarderGeneration
@@ -51,7 +55,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         }
 
         lastOpenedURL = url
-        presentSafariViewController(url: url)
+        try await presentSafariViewController(url: url)
     }
 
     public func clearBrowserSession() async throws {
@@ -103,24 +107,29 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         activeForwarder = nil
     }
 
-    private func presentSafariViewController(url: URL) {
+    private func presentSafariViewController(url: URL) async throws {
         if let existing = presentedSafariController {
             presentedSafariController = nil
             if existing.presentingViewController != nil {
-                existing.dismiss(animated: false) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.presentNewSafariViewController(url: url)
+                await withCheckedContinuation { continuation in
+                    existing.dismiss(animated: false) {
+                        continuation.resume()
                     }
                 }
-                return
             }
         }
-        presentNewSafariViewController(url: url)
+        try presentNewSafariViewController(url: url)
     }
 
-    private func presentNewSafariViewController(url: URL) {
+    private func presentNewSafariViewController(url: URL) throws {
         guard let presenter = Self.topViewController() else {
-            return
+            let err = NSError(
+                domain: "SafariAuthController",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to open browser right now. Return to the app and try again."]
+            )
+            lastForwarderError = err.localizedDescription
+            throw err
         }
 
         let configuration = SFSafariViewController.Configuration()

@@ -14,19 +14,8 @@ public struct PaywallView: View {
             ?? coordinator.products.first
     }
 
-    private var primaryPriceText: String {
-        if let product = yearlyProduct {
-            return "\(product.displayPrice)/year"
-        }
-        return "$12/year"
-    }
-
-    private var secondaryPriceText: String? {
-        if let product = yearlyProduct {
-            guard !product.monthlyEquivalentDisplay.isEmpty else { return nil }
-            return "(\(product.monthlyEquivalentDisplay)/month)"
-        }
-        return "($1/month)"
+    private var isActive: Bool {
+        coordinator.entitlement?.active == true
     }
 
     private var isEligibleForIntroTrial: Bool {
@@ -37,113 +26,56 @@ public struct PaywallView: View {
     }
 
     private var ctaButtonTitle: String {
+        guard let product = yearlyProduct else {
+            return coordinator.isLoadingProducts ? "Loading…" : "Unavailable"
+        }
         if isEligibleForIntroTrial {
-            return "Start 14-Day Free Trial"
+            if let period = product.introOfferPeriodDisplay {
+                return "Start \(period.capitalized) Free Trial"
+            }
+            return "Start Free Trial"
         }
-        if let product = yearlyProduct {
-            return "Subscribe for \(product.displayPrice)/year"
-        }
-        return "Subscribe"
+        return "Subscribe for \(product.displayPrice)/year"
     }
 
-    private var finePrintText: String {
-        let price = yearlyProduct?.displayPrice ?? "$12.00"
+    private var finePrintText: String? {
+        guard let product = yearlyProduct else { return nil }
         if isEligibleForIntroTrial {
-            return "Includes a 14-day free trial, then \(price)/year. Payment is charged to your Apple ID account at confirmation or at the end of the trial. Subscription automatically renews unless cancelled at least 24 hours before the end of the current period."
+            let trialText = product.introOfferPeriodDisplay.map { "\($0) free trial" } ?? "free trial"
+            return "Includes a \(trialText), then \(product.displayPrice)/year. Payment is charged to your Apple Account at confirmation or at the end of the trial. Subscription automatically renews unless cancelled at least 24 hours before the end of the current period."
         }
-        return "\(price)/year. Payment is charged to your Apple ID account at confirmation. Subscription automatically renews unless cancelled at least 24 hours before the end of the current period."
+        return "\(product.displayPrice)/year. Payment is charged to your Apple Account at confirmation. Subscription automatically renews unless cancelled at least 24 hours before the end of the current period."
     }
 
     public var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 VStack(spacing: 8) {
-                    Image(systemName: "lock.shield")
-                        .font(.system(size: 44))
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 40))
                         .foregroundStyle(.tint)
 
                     Text("Agent Access Pro")
-                        .font(.title.bold())
+                        .font(.title2.bold())
 
-                    Text("Hosted end-to-end encrypted authentication relay across your Mac, iPhone, and iPad.")
+                    Text("Get agent login requests on your Mac, iPhone, and iPad, and finish them in seconds.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
 
-                VStack(spacing: 4) {
-                    Text(primaryPriceText)
-                        .font(.system(size: 42, weight: .bold, design: .rounded))
-                        .accessibilityIdentifier("paywall.primaryPrice")
-
-                    if let secondaryPriceText {
-                        Text(secondaryPriceText)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("paywall.secondaryPrice")
-                    }
+                if isActive {
+                    activePlanCard
+                } else {
+                    inactivePlanContent
                 }
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 14))
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if isEligibleForIntroTrial {
-                        Label("14-day free trial included", systemImage: "checkmark.circle.fill")
-                    }
-                    Label("Unlocks all paired CLI hosts and Apple devices", systemImage: "checkmark.circle.fill")
-                    Label("End-to-end encrypted payloads with zero relay visibility", systemImage: "checkmark.circle.fill")
-                }
-                .font(.subheadline)
-                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let error = coordinator.lastError {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                }
-
-                if coordinator.entitlement?.active == true {
-                    VStack(spacing: 8) {
-                        Label("Agent Access Pro is Active", systemImage: "checkmark.seal.fill")
-                            .font(.headline)
-                            .foregroundStyle(.green)
-
-                        if let entitledUntil = coordinator.entitlement?.entitledUntil {
-                            Text("Active through \(entitledUntil.formatted(date: .abbreviated, time: .omitted))")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 8)
-                } else {
-                    Button {
-                        Task {
-                            do {
-                                try await coordinator.purchaseSubscription()
-                                if coordinator.entitlement?.active == true {
-                                    onDismiss?()
-                                }
-                            } catch SubscriptionError.purchaseCancelled, is CancellationError {
-                                // User cancelled the StoreKit sheet; do not show an error banner.
-                            } catch {
-                                coordinator.lastError = error.localizedDescription
-                            }
-                        }
-                    } label: {
-                        if coordinator.isBusy {
-                            ProgressView()
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            Text(ctaButtonTitle)
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(coordinator.isBusy || !coordinator.isSignedIn)
+                    StatusBanner(
+                        tone: .error,
+                        message: error,
+                        onDismiss: { coordinator.clearError() }
+                    )
                 }
 
                 HStack(spacing: 16) {
@@ -161,9 +93,12 @@ public struct PaywallView: View {
                             }
                         }
                     }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.tint)
+                    .lineLimit(1)
                     .disabled(coordinator.isBusy)
 
-                    Button("Manage Subscriptions") {
+                    Button("Manage Subscription") {
                         Task {
                             do {
                                 try await coordinator.manageSubscriptions()
@@ -174,37 +109,148 @@ public struct PaywallView: View {
                             }
                         }
                     }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.tint)
+                    .lineLimit(1)
                 }
                 .font(.footnote)
 
-                Text(finePrintText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if !isActive, let finePrintText {
+                    Text(finePrintText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
 
                 HStack(spacing: 16) {
                     Link("Privacy Policy", destination: AgentAccessConstants.privacyPolicyURL)
                     Link("Terms of Use (EULA)", destination: AgentAccessConstants.termsOfUseURL)
                 }
                 .font(.caption)
-
-                if let onDismiss {
-                    Button("Close", action: onDismiss)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
             }
             .padding(24)
         }
+        .toolbar {
+            if let onDismiss {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", action: onDismiss)
+                }
+            }
+        }
         .task {
-            if coordinator.products.isEmpty {
+            if coordinator.products.isEmpty && !coordinator.isLoadingProducts {
                 await coordinator.loadSubscriptionProducts()
             }
         }
-        .onChange(of: coordinator.entitlement?.active) { _, isActive in
-            if isActive == true {
-                onDismiss?()
+    }
+
+    private var activePlanCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(.green)
+
+            Text("Agent Access Pro is Active")
+                .font(.headline)
+
+            if let entitledUntil = coordinator.entitlement?.entitledUntil {
+                Text("Active through \(entitledUntil.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
         }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.green.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var inactivePlanContent: some View {
+        VStack(spacing: 4) {
+            if let product = yearlyProduct {
+                Text("\(product.displayPrice)/year")
+                    .font(.title.bold())
+                    .accessibilityIdentifier("paywall.primaryPrice")
+
+                if !product.monthlyEquivalentDisplay.isEmpty {
+                    Text("\(product.monthlyEquivalentDisplay)/month, billed yearly")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("paywall.secondaryPrice")
+                }
+            } else if coordinator.isLoadingProducts {
+                ProgressView("Loading price…")
+                    .font(.subheadline)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 8) {
+                    Text("Pricing unavailable")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+
+                    if let loadError = coordinator.productsLoadError, !loadError.isEmpty {
+                        Text(loadError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Button("Retry") {
+                        Task {
+                            await coordinator.loadSubscriptionProducts()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(.vertical, 16)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+        VStack(alignment: .leading, spacing: 10) {
+            if isEligibleForIntroTrial {
+                let trialLabel = yearlyProduct?.introOfferPeriodDisplay.map { "\($0) free trial included" } ?? "Free trial included"
+                Label(trialLabel, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.primary, .tint)
+            }
+            Label("Works with every paired host and Apple device", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.primary, .tint)
+            Label("End-to-end encrypted — the relay never sees your logins", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.primary, .tint)
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        Button {
+            Task {
+                do {
+                    try await coordinator.purchaseSubscription()
+                    if coordinator.entitlement?.active == true {
+                        onDismiss?()
+                    }
+                } catch SubscriptionError.purchaseCancelled, is CancellationError {
+                    // User cancelled the StoreKit sheet; do not show an error banner.
+                } catch {
+                    coordinator.lastError = error.localizedDescription
+                }
+            }
+        } label: {
+            if coordinator.isBusy {
+                ProgressView()
+                    .tint(.white)
+            } else {
+                Text(ctaButtonTitle)
+            }
+        }
+        .buttonStyle(PrimaryActionButtonStyle(fullWidth: true))
+        .disabled(coordinator.isBusy || !coordinator.isSignedIn || yearlyProduct == nil)
     }
 }

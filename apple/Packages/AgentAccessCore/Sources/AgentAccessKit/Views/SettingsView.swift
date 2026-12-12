@@ -1,29 +1,46 @@
 import SwiftUI
 
-public struct SettingsView: View {
+public struct SettingsView<LeadingSections: View>: View {
     @Bindable private var coordinator: AppCoordinator
     private let onShowPaywall: () -> Void
+    private let onStartedTestSession: () -> Void
     private let onRequestDeleteAccountReauth: () -> Void
+    private let leadingSections: LeadingSections
 
     @State private var showDeleteConfirmation = false
 
     public init(
         coordinator: AppCoordinator,
         onShowPaywall: @escaping () -> Void = {},
-        onRequestDeleteAccountReauth: @escaping () -> Void = {}
+        onStartedTestSession: @escaping () -> Void = {},
+        onRequestDeleteAccountReauth: @escaping () -> Void = {},
+        @ViewBuilder leadingSections: () -> LeadingSections = { EmptyView() }
     ) {
         self.coordinator = coordinator
         self.onShowPaywall = onShowPaywall
+        self.onStartedTestSession = onStartedTestSession
         self.onRequestDeleteAccountReauth = onRequestDeleteAccountReauth
+        self.leadingSections = leadingSections()
     }
 
-    private var planButtonTitle: String {
-        if let product = coordinator.products.first(where: { $0.id == AgentAccessConstants.yearlyProProductID })
-            ?? coordinator.products.first {
+    private var yearlyProduct: SubscriptionProductInfo? {
+        coordinator.products.first(where: { $0.id == AgentAccessConstants.yearlyProProductID })
+            ?? coordinator.products.first
+    }
+
+    private var isSubscriptionActive: Bool {
+        coordinator.entitlement?.active == true
+    }
+
+    private var inactivePlanButtonTitle: String {
+        if let product = yearlyProduct {
             if product.hasFreeTrial && product.isEligibleForIntroOffer {
-                return "View Plan & Trial (\(product.displayPrice)/year)"
+                if let period = product.introOfferPeriodDisplay {
+                    return "Start \(period.capitalized) Free Trial"
+                }
+                return "Start Free Trial"
             }
-            return "View Plan (\(product.displayPrice)/year)"
+            return "Subscribe (\(product.displayPrice)/year)"
         }
         return "View Plan & Pricing"
     }
@@ -32,29 +49,35 @@ public struct SettingsView: View {
         Form {
             if let error = coordinator.lastError {
                 Section {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    StatusBanner(
+                        tone: .error,
+                        message: error,
+                        onDismiss: { coordinator.clearError() }
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
                 }
             }
+
+            leadingSections
 
             Section("Account") {
                 LabeledContent("Status") {
                     Text(coordinator.isSignedIn ? "Signed in with Apple" : "Signed Out")
+                        .foregroundStyle(.secondary)
                 }
-                if let userID = coordinator.userID {
-                    LabeledContent("Account ID") {
-                        Text(userID)
-                            .font(.caption.monospaced())
-                    }
-                }
+
                 LabeledContent("Encryption Key") {
                     if coordinator.accountKeySyncPending {
-                        Text("Syncing via iCloud Keychain...")
+                        Text("Syncing via iCloud Keychain…")
                             .foregroundStyle(.orange)
                     } else if coordinator.accountKeyReady {
-                        Text("Ready")
-                            .foregroundStyle(.green)
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.subheadline)
+                            Text("Ready")
+                        }
+                        .foregroundStyle(.green)
                     } else {
                         Text("Unavailable")
                             .foregroundStyle(.secondary)
@@ -72,7 +95,7 @@ public struct SettingsView: View {
             }
 
             Section("Subscription") {
-                LabeledContent("Entitlement") {
+                LabeledContent("Plan") {
                     if let entitlement = coordinator.entitlement, entitlement.active {
                         if let until = entitlement.entitledUntil {
                             Text("Active until \(until.formatted(date: .abbreviated, time: .omitted))")
@@ -87,9 +110,13 @@ public struct SettingsView: View {
                     }
                 }
 
-                Button(planButtonTitle, action: onShowPaywall)
+                if !isSubscriptionActive {
+                    Button(inactivePlanButtonTitle, action: onShowPaywall)
+                } else {
+                    Button("Plan Details", action: onShowPaywall)
+                }
 
-                Button("Manage Subscriptions") {
+                Button("Manage Subscription") {
                     Task {
                         do {
                             try await coordinator.manageSubscriptions()
@@ -102,19 +129,34 @@ public struct SettingsView: View {
                 }
             }
 
-            Section("Diagnostics") {
-                Button("Send Test Request") {
+            Section("Troubleshooting") {
+                Button("Try a Test Session") {
                     do {
                         try coordinator.startTestRequest()
+                        onStartedTestSession()
                     } catch {
                         coordinator.lastError = error.localizedDescription
                     }
                 }
                 .disabled(coordinator.activeSession != nil || coordinator.isStartingSession)
 
-                LabeledContent("Relay URL") {
+                if let userID = coordinator.userID {
+                    LabeledContent("Account ID") {
+                        Text(userID)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                LabeledContent("Relay Server") {
                     Text(coordinator.relayURLString)
                         .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .textSelection(.enabled)
                 }
             }
@@ -125,16 +167,20 @@ public struct SettingsView: View {
             }
 
             if coordinator.isSignedIn {
-                Section("Danger Zone") {
-                    Button("Delete Account", role: .destructive) {
+                Section {
+                    Button(role: .destructive) {
                         showDeleteConfirmation = true
+                    } label: {
+                        Text("Delete Account")
+                            .foregroundStyle(.red)
                     }
                 }
             }
         }
+        .formStyle(.grouped)
         .navigationTitle("Settings")
         .task {
-            if coordinator.products.isEmpty {
+            if coordinator.products.isEmpty && !coordinator.isLoadingProducts {
                 await coordinator.loadSubscriptionProducts()
             }
         }
