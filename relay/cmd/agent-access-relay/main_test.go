@@ -137,7 +137,7 @@ func TestBuildRelayRuntime(t *testing.T) {
 		return map[string]string{
 			"RELAY_ENV":               "production",
 			"RELAY_DYNAMODB_TABLE":    "AgentAccessRelayTable",
-			"APPLE_BUNDLE_ID":         "dev.agent-access.AgentAccess",
+			"APPLE_BUNDLE_ID":         "com.conncastle.agentaccess",
 			"APPLE_TEAM_ID":           "TEAM123456",
 			"APPLE_PRODUCT_ID":        "dev.agentaccess.pro.custom",
 			"SIWA_KEY_ID":             "SIWAKEY1",

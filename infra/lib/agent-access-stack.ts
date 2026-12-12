@@ -178,8 +178,8 @@ export class AgentAccessStack extends cdk.Stack {
         RELAY_ENV: 'production',
         RELAY_DYNAMODB_TABLE: table.tableName,
         PORT: '8080',
-        APPLE_BUNDLE_ID: 'dev.agent-access.AgentAccess',
-        APPLE_PRODUCT_ID: 'dev.agentaccess.pro.yearly',
+        APPLE_BUNDLE_ID: 'com.conncastle.agentaccess',
+        APPLE_PRODUCT_ID: 'com.conncastle.agentaccess.pro.yearly',
       },
       secrets,
       logging: ecs.LogDrivers.awsLogs({

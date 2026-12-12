@@ -6,7 +6,7 @@ public enum AgentAccessConstants {
     public static let privacyPolicyURL = URL(string: "https://agent-access.dev/privacy")!
     public static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
     public static let manageSubscriptionsURL = URL(string: "https://apps.apple.com/account/subscriptions")!
-    public static let yearlyProProductID = "dev.agentaccess.pro.yearly"
+    public static let yearlyProProductID = "com.conncastle.agentaccess.pro.yearly"
     public static let snooze15MinutesSeconds: UInt32 = 15 * 60
     public static let snooze1HourSeconds: UInt32 = 60 * 60
     public static let maxLoopbackBodyBytes = 2 * 1024 * 1024

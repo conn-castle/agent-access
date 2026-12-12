@@ -94,7 +94,7 @@
               "locale" : "en_US"
             }
           ],
-          "productID" : "dev.agentaccess.pro.yearly",
+          "productID" : "com.conncastle.agentaccess.pro.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Agent Access Pro Yearly",
           "subscriptionGroupID" : "21489001",

@@ -157,7 +157,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 	defer srv.Close()
 
 	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:   "dev.agent-access.AgentAccess",
+		ClientID:   "com.conncastle.agentaccess",
 		JWKSURL:    srv.URL + "/auth/keys",
 		HTTPClient: srv.Client(),
 		Clock:      clk,
@@ -171,7 +171,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "001234.abcdef.5678",
 			"exp": clk.Now().Add(10 * time.Minute).Unix(),
 		},
@@ -198,7 +198,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-skew",
 			"exp": clk.Now().Add(-30 * time.Second).Unix(),
 		},
@@ -211,7 +211,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-expired",
 			"exp": clk.Now().Add(-61 * time.Second).Unix(),
 		},
@@ -238,7 +238,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://evil.example.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-1",
 			"exp": clk.Now().Add(5 * time.Minute).Unix(),
 		},
@@ -251,7 +251,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "HS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-1",
 			"exp": clk.Now().Add(5 * time.Minute).Unix(),
 		},
@@ -264,7 +264,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "   ",
 			"exp": clk.Now().Add(5 * time.Minute).Unix(),
 		},
@@ -274,7 +274,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 	}
 
 	parts := strings.Split(validTok1, ".")
-	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://appleid.apple.com","aud":"dev.agent-access.AgentAccess","sub":"attacker","exp":` + "2000000000" + `}`))
+	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://appleid.apple.com","aud":"com.conncastle.agentaccess","sub":"attacker","exp":` + "2000000000" + `}`))
 	tamperedTok := parts[0] + "." + tamperedPayload + "." + parts[2]
 	if _, err := verifier.VerifyIdentityToken(ctx, tamperedTok); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for tampered token, got %v", err)
@@ -286,7 +286,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-2"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-rotated",
 			"exp": clk.Now().Add(10 * time.Minute).Unix(),
 		},
@@ -305,7 +305,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-missing"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-missing",
 			"exp": clk.Now().Add(10 * time.Minute).Unix(),
 		},
@@ -323,7 +323,7 @@ func TestRealAppleAuthVerifier_VerifyIdentityToken(t *testing.T) {
 		map[string]any{"alg": "RS256", "kid": "kid-2"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-fresh",
 			"exp": clk.Now().Add(10 * time.Minute).Unix(),
 		},
@@ -375,7 +375,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	// 1. Cold start failure wraps ErrUpstreamApple.
 	return500.Store(true)
 	coldVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:   "dev.agent-access.AgentAccess",
+		ClientID:   "com.conncastle.agentaccess",
 		JWKSURL:    srv.URL + "/auth/keys",
 		HTTPClient: srv.Client(),
 		Clock:      clk,
@@ -387,7 +387,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 		map[string]any{"alg": "RS256", "kid": "kid-1"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-1",
 			"exp": clk.Now().Add(4 * time.Hour).Unix(),
 		},
@@ -400,7 +400,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	return500.Store(false)
 	fetches.Store(0)
 	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:   "dev.agent-access.AgentAccess",
+		ClientID:   "com.conncastle.agentaccess",
 		JWKSURL:    srv.URL + "/auth/keys",
 		HTTPClient: srv.Client(),
 		Clock:      clk,
@@ -424,7 +424,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 		map[string]any{"alg": "RS256", "kid": "kid-2"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-2",
 			"exp": clk.Now().Add(4 * time.Hour).Unix(),
 		},
@@ -471,7 +471,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 		map[string]any{"alg": "RS256", "kid": "kid-3"},
 		map[string]any{
 			"iss": "https://appleid.apple.com",
-			"aud": "dev.agent-access.AgentAccess",
+			"aud": "com.conncastle.agentaccess",
 			"sub": "sub-3",
 			"exp": clk.Now().Add(4 * time.Hour).Unix(),
 		},
@@ -508,7 +508,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 
 	// 6. Concurrent fetches coalesce under fetchMu.
 	coalesceVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:   "dev.agent-access.AgentAccess",
+		ClientID:   "com.conncastle.agentaccess",
 		JWKSURL:    srv.URL + "/auth/keys",
 		HTTPClient: srv.Client(),
 		Clock:      clk,
@@ -566,7 +566,7 @@ func TestRealAppleAuthVerifier_JWKSCacheControl_Cooldown_StaleFallback_And_Upstr
 	defer outageSrv.Close()
 
 	cooldownVerifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:   "dev.agent-access.AgentAccess",
+		ClientID:   "com.conncastle.agentaccess",
 		JWKSURL:    outageSrv.URL + "/auth/keys",
 		HTTPClient: outageSrv.Client(),
 		Clock:      clk,
@@ -646,7 +646,7 @@ func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
 					map[string]any{"alg": "RS256", "kid": "kid-1"},
 					map[string]any{
 						"iss": "https://appleid.apple.com",
-						"aud": "dev.agent-access.AgentAccess",
+						"aud": "com.conncastle.agentaccess",
 						"sub": sub,
 						"exp": clk.Now().Add(5 * time.Minute).Unix(),
 					},
@@ -669,7 +669,7 @@ func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
 				return
 			}
 			if r.Form.Get("grant_type") != "authorization_code" ||
-				r.Form.Get("client_id") != "dev.agent-access.AgentAccess" ||
+				r.Form.Get("client_id") != "com.conncastle.agentaccess" ||
 				r.Form.Get("code") == "" {
 				http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
 				return
@@ -678,7 +678,7 @@ func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
 			if hdr["alg"] != "ES256" || hdr["kid"] != "KEY1234567" {
 				t.Fatalf("unexpected client_secret header: %+v", hdr)
 			}
-			if claims["iss"] != "TEAM123456" || claims["sub"] != "dev.agent-access.AgentAccess" || claims["aud"] != "https://appleid.apple.com" {
+			if claims["iss"] != "TEAM123456" || claims["sub"] != "com.conncastle.agentaccess" || claims["aud"] != "https://appleid.apple.com" {
 				t.Fatalf("unexpected client_secret claims: %+v", claims)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -703,7 +703,7 @@ func TestRealAppleAuthVerifier_RevokeAuthorizationCode(t *testing.T) {
 	defer srv.Close()
 
 	verifier, err := NewRealAppleAuthVerifier(AppleAuthConfig{
-		ClientID:      "dev.agent-access.AgentAccess",
+		ClientID:      "com.conncastle.agentaccess",
 		TeamID:        "TEAM123456",
 		KeyID:         "KEY1234567",
 		PrivateKeyPEM: esPEM,

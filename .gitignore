@@ -35,6 +35,9 @@ cdk.out/
 *.tsbuildinfo
 .wrangler/
 
+# Local browser automation scratch
+/.playwright-cli/
+
 # >>> agent-layer
 # Template hash: 09e06ee0842cf061f4503be86f36257b668a783e7bc938c67dff1f73c314a032
 # Managed by Agent Layer. To customize, edit .agent-layer/gitignore.block

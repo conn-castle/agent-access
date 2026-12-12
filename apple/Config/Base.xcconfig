@@ -1,4 +1,4 @@
-AGENT_ACCESS_BUNDLE_ID = dev.agent-access.AgentAccess
+AGENT_ACCESS_BUNDLE_ID = com.conncastle.agentaccess
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic
 #include? "LocalSigning.xcconfig"

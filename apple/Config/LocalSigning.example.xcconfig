@@ -4,6 +4,6 @@
 //
 // Example:
 // DEVELOPMENT_TEAM = <YOUR_APPLE_TEAM_ID>
-// AGENT_ACCESS_BUNDLE_ID = dev.agent-access.AgentAccess
+// AGENT_ACCESS_BUNDLE_ID = com.conncastle.agentaccess
 
 DEVELOPMENT_TEAM = <YOUR_APPLE_TEAM_ID>

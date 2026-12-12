@@ -1,6 +1,6 @@
 name: AgentAccess
 options:
-  bundleIdPrefix: dev.agent-access
+  bundleIdPrefix: com.conncastle
   deploymentTarget:
     macOS: "15.0"
     iOS: "18.0"

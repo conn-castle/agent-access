@@ -97,7 +97,7 @@ func DefaultConfig() Config {
 		TickInterval:        250 * time.Millisecond,
 		WSKeepaliveInterval: 30 * time.Second,
 		EnableDevAuth:       false,
-		ExpectedProductID:   "dev.agentaccess.pro.yearly",
+		ExpectedProductID:   "com.conncastle.agentaccess.pro.yearly",
 	}
 }
 
@@ -1851,7 +1851,7 @@ func (v devAppStoreVerifier) parseSignedTransaction(signedJWS string) (*Verified
 				entitledUntil = time.Unix(sec, 0).UTC()
 			}
 		}
-		productID := "dev.agentaccess.pro.yearly"
+		productID := "com.conncastle.agentaccess.pro.yearly"
 		if len(parts) > 3 && strings.TrimSpace(parts[3]) != "" {
 			productID = strings.TrimSpace(parts[3])
 		}
@@ -1955,7 +1955,7 @@ func (v devAppStoreVerifier) QueryLatestTransaction(_ context.Context, originalT
 	return &VerifiedTransaction{
 		OriginalTransactionID: txID,
 		EntitledUntil:         now.Add(365 * 24 * time.Hour),
-		ProductID:             "dev.agentaccess.pro.yearly",
+		ProductID:             "com.conncastle.agentaccess.pro.yearly",
 		Active:                true,
 		Environment:           "Sandbox",
 		SignedDate:            now,
@@ -2003,7 +2003,7 @@ func (v devAppStoreVerifier) VerifyNotificationV2(_ context.Context, signedPaylo
 			tx = &VerifiedTransaction{
 				OriginalTransactionID: txID,
 				EntitledUntil:         entitledUntil,
-				ProductID:             "dev.agentaccess.pro.yearly",
+				ProductID:             "com.conncastle.agentaccess.pro.yearly",
 				Revoked:               revoked,
 				Active:                !revoked && !entitledUntil.IsZero() && now.Before(entitledUntil),
 				Environment:           "Sandbox",

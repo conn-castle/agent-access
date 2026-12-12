@@ -75,7 +75,7 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 	defer ts.Close()
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:            "dev.agent-access.AgentAccess",
+		Topic:            "com.conncastle.agentaccess",
 		TeamID:           "TEAM123456",
 		KeyID:            "APNSKEY123",
 		PrivateKeyPEM:    esPEM,
@@ -134,7 +134,7 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		if r.path != "/3/device/abcdef0123456789" {
 			t.Fatalf("request %d unexpected path %q", i, r.path)
 		}
-		if r.topic != "dev.agent-access.AgentAccess" {
+		if r.topic != "com.conncastle.agentaccess" {
 			t.Fatalf("request %d unexpected apns-topic %q", i, r.topic)
 		}
 		if !strings.HasPrefix(r.authHeader, "bearer ") {
@@ -243,7 +243,7 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	var unregistered []unregEvent
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:            "dev.agent-access.AgentAccess",
+		Topic:            "com.conncastle.agentaccess",
 		TeamID:           "TEAM123456",
 		KeyID:            "APNSKEY123",
 		PrivateKeyPEM:    esPEM,
@@ -323,7 +323,7 @@ func TestAPNsNotifier_SanitizesTransportErrorLogs(t *testing.T) {
 	}
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:         "dev.agent-access.AgentAccess",
+		Topic:         "com.conncastle.agentaccess",
 		TeamID:        "TEAM123456",
 		KeyID:         "APNSKEY123",
 		PrivateKeyPEM: esPEM,
@@ -376,7 +376,7 @@ func TestAPNsNotifier_403_InvalidProviderToken_RotationGuard(t *testing.T) {
 	defer ts.Close()
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:            "dev.agent-access.AgentAccess",
+		Topic:            "com.conncastle.agentaccess",
 		TeamID:           "TEAM123456",
 		KeyID:            "APNSKEY123",
 		PrivateKeyPEM:    esPEM,
@@ -424,7 +424,7 @@ func TestAPNsNotifier_TokenTTLClamping(t *testing.T) {
 	_, esPEM := generateTestES256PEM(t)
 
 	low, err := NewAPNsNotifier(APNsConfig{
-		Topic:         "dev.agent-access.AgentAccess",
+		Topic:         "com.conncastle.agentaccess",
 		TeamID:        "TEAM123456",
 		KeyID:         "APNSKEY123",
 		PrivateKeyPEM: esPEM,
@@ -438,7 +438,7 @@ func TestAPNsNotifier_TokenTTLClamping(t *testing.T) {
 	}
 
 	high, err := NewAPNsNotifier(APNsConfig{
-		Topic:         "dev.agent-access.AgentAccess",
+		Topic:         "com.conncastle.agentaccess",
 		TeamID:        "TEAM123456",
 		KeyID:         "APNSKEY123",
 		PrivateKeyPEM: esPEM,
@@ -477,7 +477,7 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 	defer ts.Close()
 
 	notifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:            "dev.agent-access.AgentAccess",
+		Topic:            "com.conncastle.agentaccess",
 		TeamID:           "TEAM123456",
 		KeyID:            "APNSKEY123",
 		PrivateKeyPEM:    esPEM,
@@ -531,7 +531,7 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 		}),
 	}
 	rtNotifier, err := NewAPNsNotifier(APNsConfig{
-		Topic:         "dev.agent-access.AgentAccess",
+		Topic:         "com.conncastle.agentaccess",
 		TeamID:        "TEAM123456",
 		KeyID:         "APNSKEY123",
 		PrivateKeyPEM: esPEM,

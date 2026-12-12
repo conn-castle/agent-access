@@ -204,7 +204,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	untrustedChain := generateTestAppleCertChain(t, clk.Now())
 
 	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID: "dev.agent-access.AgentAccess",
+		BundleID: "com.conncastle.agentaccess",
 		RootCAs:  chain.rootPool,
 		Clock:    clk,
 	})
@@ -222,8 +222,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"originalTransactionId": "orig-tx-prod",
 		"transactionId":         "tx-prod-1",
 		"appAccountToken":       "acct-uuid-1",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -234,7 +234,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	}
 	if tx.OriginalTransactionID != "orig-tx-prod" ||
 		tx.AppAccountToken != "acct-uuid-1" ||
-		tx.ProductID != "dev.agentaccess.pro.yearly" ||
+		tx.ProductID != "com.conncastle.agentaccess.pro.yearly" ||
 		!tx.EntitledUntil.Equal(exp) ||
 		!tx.SignedDate.Equal(signedAt) ||
 		tx.Revoked ||
@@ -248,8 +248,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		"originalTransactionId":  "orig-tx-sbx",
 		"transactionId":          "tx-sbx-1",
 		"appAccountToken":        "acct-uuid-2",
-		"bundleId":               "dev.agent-access.AgentAccess",
-		"productId":              "dev.agentaccess.pro.yearly",
+		"bundleId":               "com.conncastle.agentaccess",
+		"productId":              "com.conncastle.agentaccess.pro.yearly",
 		"environment":            "Sandbox",
 		"signedDate":             signedAt.UnixMilli(),
 		"expiresDate":            exp.UnixMilli(),
@@ -267,8 +267,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	// 2b. Expired non-revoked transaction sets Active=false.
 	expiredJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-exp",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           clk.Now().Add(-time.Minute).UnixMilli(),
@@ -284,8 +284,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	// 2c. Future signedDate > now + 5m is rejected; within 5m skew is accepted.
 	skewAcceptedJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-skew-ok",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            clk.Now().Add(5 * time.Minute).UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -295,8 +295,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	}
 	futureSignedDateJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-future-signed",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            clk.Now().Add(5*time.Minute + time.Second).UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -308,8 +308,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	// 3. Untrusted x5c root CA rejected.
 	untrustedJWS := untrustedChain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-evil",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -322,7 +322,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	wrongBundleJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-wrong-bundle",
 		"bundleId":              "com.evil.OtherApp",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -334,8 +334,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	// 5. Missing signedDate rejected.
 	noSignedDateJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-no-signed-date",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"expiresDate":           exp.UnixMilli(),
 	})
@@ -345,7 +345,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 
 	// 6. Tampered signature rejected.
 	parts := strings.Split(prodJWS, ".")
-	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"originalTransactionId":"hack","bundleId":"dev.agent-access.AgentAccess","productId":"p","environment":"Production","signedDate":1700000000000}`)) + "." + parts[2]
+	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"originalTransactionId":"hack","bundleId":"com.conncastle.agentaccess","productId":"p","environment":"Production","signedDate":1700000000000}`)) + "." + parts[2]
 	if _, err := verifier.VerifySignedTransaction(ctx, tampered); err == nil {
 		t.Fatal("expected error for tampered JWS")
 	}
@@ -353,8 +353,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	// 7. x5c length != 3 rejected (2 certs and 4 certs).
 	validPayload := map[string]any{
 		"originalTransactionId": "orig-tx-x5c",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -384,7 +384,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		interNotAfter:          clk.Now().Add(365 * 24 * time.Hour),
 	})
 	noLeafOIDVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID: "dev.agent-access.AgentAccess",
+		BundleID: "com.conncastle.agentaccess",
 		RootCAs:  noLeafOIDChain.rootPool,
 		Clock:    clk,
 	})
@@ -403,7 +403,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		interNotAfter:          clk.Now().Add(365 * 24 * time.Hour),
 	})
 	noInterOIDVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID: "dev.agent-access.AgentAccess",
+		BundleID: "com.conncastle.agentaccess",
 		RootCAs:  noInterOIDChain.rootPool,
 		Clock:    clk,
 	})
@@ -423,7 +423,7 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 		interNotAfter:          histTime.Add(365 * 24 * time.Hour),
 	})
 	histVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID: "dev.agent-access.AgentAccess",
+		BundleID: "com.conncastle.agentaccess",
 		RootCAs:  histChain.rootPool,
 		Clock:    clk,
 	})
@@ -432,8 +432,8 @@ func TestRealAppStoreVerifier_VerifySignedTransaction(t *testing.T) {
 	}
 	histJWS := histChain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-tx-hist",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            histTime.UnixMilli(),
 		"expiresDate":           exp.UnixMilli(),
@@ -466,7 +466,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		if hdr["alg"] != "ES256" || hdr["kid"] != "STOREKEY1" {
 			t.Fatalf("unexpected App Store API JWT header: %+v", hdr)
 		}
-		if claims["iss"] != "ISSUER-UUID" || claims["aud"] != "appstoreconnect-v1" || claims["bid"] != "dev.agent-access.AgentAccess" {
+		if claims["iss"] != "ISSUER-UUID" || claims["aud"] != "appstoreconnect-v1" || claims["bid"] != "com.conncastle.agentaccess" {
 			t.Fatalf("unexpected App Store API JWT claims: %+v", claims)
 		}
 
@@ -475,8 +475,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId":  "orig-prod-1",
 				"appAccountToken":        "acct-prod-1",
-				"bundleId":               "dev.agent-access.AgentAccess",
-				"productId":              "dev.agentaccess.pro.yearly",
+				"bundleId":               "com.conncastle.agentaccess",
+				"productId":              "com.conncastle.agentaccess.pro.yearly",
 				"environment":            "Production",
 				"signedDate":             signedAt.UnixMilli(),
 				"expiresDate":            exp.UnixMilli(),
@@ -484,7 +484,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -501,8 +501,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-expired":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-expired",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           pastExp.UnixMilli(),
@@ -514,7 +514,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -532,8 +532,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-retry":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-retry",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           pastExp.UnixMilli(),
@@ -545,7 +545,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -563,8 +563,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-grace-expired":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-grace-expired",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           pastExp.UnixMilli(),
@@ -576,7 +576,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -594,15 +594,15 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-revoked":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-revoked",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           exp.UnixMilli(),
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -619,15 +619,15 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-env-mismatch":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-env-mismatch",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           exp.UnixMilli(),
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Sandbox",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -644,8 +644,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		case "/inApps/v1/subscriptions/orig-renewal-env-mismatch":
 			txJWS := chain.signJWS(t, map[string]any{
 				"originalTransactionId": "orig-renewal-env-mismatch",
-				"bundleId":              "dev.agent-access.AgentAccess",
-				"productId":             "dev.agentaccess.pro.yearly",
+				"bundleId":              "com.conncastle.agentaccess",
+				"productId":             "com.conncastle.agentaccess.pro.yearly",
 				"environment":           "Production",
 				"signedDate":            signedAt.UnixMilli(),
 				"expiresDate":           exp.UnixMilli(),
@@ -656,7 +656,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"environment": "Production",
-				"bundleId":    "dev.agent-access.AgentAccess",
+				"bundleId":    "com.conncastle.agentaccess",
 				"data": []map[string]any{
 					{
 						"lastTransactions": []map[string]any{
@@ -691,8 +691,8 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		txJWS := chain.signJWS(t, map[string]any{
 			"originalTransactionId": "orig-sbx-1",
 			"appAccountToken":       "acct-sbx-1",
-			"bundleId":              "dev.agent-access.AgentAccess",
-			"productId":             "dev.agentaccess.pro.yearly",
+			"bundleId":              "com.conncastle.agentaccess",
+			"productId":             "com.conncastle.agentaccess.pro.yearly",
 			"environment":           "Sandbox",
 			"signedDate":            signedAt.UnixMilli(),
 			"expiresDate":           pastExp.UnixMilli(),
@@ -704,7 +704,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 		})
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"environment": "Sandbox",
-			"bundleId":    "dev.agent-access.AgentAccess",
+			"bundleId":    "com.conncastle.agentaccess",
 			"data": []map[string]any{
 				{
 					"lastTransactions": []map[string]any{
@@ -722,7 +722,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_FallbackAndRenewal(t *testi
 	defer sbxSrv.Close()
 
 	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID:      "dev.agent-access.AgentAccess",
+		BundleID:      "com.conncastle.agentaccess",
 		IssuerID:      "ISSUER-UUID",
 		KeyID:         "STOREKEY1",
 		PrivateKeyPEM: apiPEM,
@@ -815,7 +815,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	chain := generateTestAppleCertChain(t, clk.Now())
 
 	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID: "dev.agent-access.AgentAccess",
+		BundleID: "com.conncastle.agentaccess",
 		RootCAs:  chain.rootPool,
 		Clock:    clk,
 	})
@@ -833,8 +833,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	txGraceJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-notif-1",
 		"appAccountToken":       "acct-1",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Sandbox",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           pastExp.UnixMilli(),
@@ -850,7 +850,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-grace-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Sandbox",
 			"signedTransactionInfo": txGraceJWS,
 			"signedRenewalInfo":     renewalGraceJWS,
@@ -873,7 +873,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-retry-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Sandbox",
 			"signedTransactionInfo": txGraceJWS,
 			"signedRenewalInfo":     renewalGraceJWS,
@@ -891,8 +891,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	futureExp := clk.Now().Add(30 * 24 * time.Hour).Truncate(time.Millisecond)
 	txRefundJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-notif-2",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            signedAt.UnixMilli(),
 		"expiresDate":           futureExp.UnixMilli(),
@@ -902,7 +902,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-refund-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Production",
 			"signedTransactionInfo": txRefundJWS,
 		},
@@ -927,7 +927,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-expired-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Sandbox",
 			"signedTransactionInfo": txGraceJWS,
 			"signedRenewalInfo":     renewalExpiredGraceJWS,
@@ -950,7 +950,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-revoke-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Production",
 			"signedTransactionInfo": txRefundJWS,
 		},
@@ -969,7 +969,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-test-1",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":    "dev.agent-access.AgentAccess",
+			"bundleId":    "com.conncastle.agentaccess",
 			"environment": "Sandbox",
 		},
 	})
@@ -986,7 +986,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationType": "TEST",
 		"notificationUUID": "uuid-test-2",
 		"data": map[string]any{
-			"bundleId":    "dev.agent-access.AgentAccess",
+			"bundleId":    "com.conncastle.agentaccess",
 			"environment": "Sandbox",
 		},
 	})
@@ -1000,7 +1000,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-test-future",
 		"signedDate":       clk.Now().Add(6 * time.Minute).UnixMilli(),
 		"data": map[string]any{
-			"bundleId":    "dev.agent-access.AgentAccess",
+			"bundleId":    "com.conncastle.agentaccess",
 			"environment": "Sandbox",
 		},
 	})
@@ -1011,8 +1011,8 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 	// 9. Future nested signedTransactionInfo signedDate > now + 5m rejected.
 	futureInnerTxJWS := chain.signJWS(t, map[string]any{
 		"originalTransactionId": "orig-notif-future",
-		"bundleId":              "dev.agent-access.AgentAccess",
-		"productId":             "dev.agentaccess.pro.yearly",
+		"bundleId":              "com.conncastle.agentaccess",
+		"productId":             "com.conncastle.agentaccess.pro.yearly",
 		"environment":           "Production",
 		"signedDate":            clk.Now().Add(6 * time.Minute).UnixMilli(),
 		"expiresDate":           futureExp.UnixMilli(),
@@ -1022,7 +1022,7 @@ func TestRealAppStoreVerifier_VerifyNotificationV2(t *testing.T) {
 		"notificationUUID": "uuid-sub-future",
 		"signedDate":       signedAt.UnixMilli(),
 		"data": map[string]any{
-			"bundleId":              "dev.agent-access.AgentAccess",
+			"bundleId":              "com.conncastle.agentaccess",
 			"environment":           "Production",
 			"signedTransactionInfo": futureInnerTxJWS,
 		},
@@ -1067,7 +1067,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_UpstreamErrors(t *testing.T
 	defer sbxSrv.Close()
 
 	verifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID:      "dev.agent-access.AgentAccess",
+		BundleID:      "com.conncastle.agentaccess",
 		IssuerID:      "ISSUER-UUID",
 		KeyID:         "STOREKEY1",
 		PrivateKeyPEM: apiPEM,
@@ -1108,7 +1108,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_UpstreamErrors(t *testing.T
 
 	// 4. Transport error returns ErrUpstreamApple.
 	transportVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID:      "dev.agent-access.AgentAccess",
+		BundleID:      "com.conncastle.agentaccess",
 		IssuerID:      "ISSUER-UUID",
 		KeyID:         "STOREKEY1",
 		PrivateKeyPEM: apiPEM,
@@ -1131,7 +1131,7 @@ func TestRealAppStoreVerifier_QueryLatestTransaction_UpstreamErrors(t *testing.T
 
 	// 5. Response body read error returns ErrUpstreamApple.
 	readErrVerifier, err := NewRealAppStoreVerifier(AppStoreConfig{
-		BundleID:      "dev.agent-access.AgentAccess",
+		BundleID:      "com.conncastle.agentaccess",
 		IssuerID:      "ISSUER-UUID",
 		KeyID:         "STOREKEY1",
 		PrivateKeyPEM: apiPEM,
