@@ -254,7 +254,21 @@ private func findFreeLoopbackPort() throws -> UInt16 {
 @MainActor
 @Test func floatingPanelControllerUsesExplicitAppKitSizingAndGenericCollapsedCopy() throws {
     let coordinator = makeTestCoordinator()
-    let visibleFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+    // Pure geometry check against a standard 1440x900 desktop frame (independent of host display size).
+    let desktopFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    #expect(
+        FloatingPanelController.topRightFrame(for: FloatingPanelController.collapsedSize, in: desktopFrame)
+            == NSRect(x: 1104, y: 812, width: 320, height: 72)
+    )
+    #expect(
+        FloatingPanelController.topRightFrame(for: FloatingPanelController.expandedSize, in: desktopFrame)
+            == NSRect(x: 1004, y: 504, width: 420, height: 380)
+    )
+
+    // Live NSPanel frame check uses a frame that fits inside compact headless CI displays (e.g. 1024x768)
+    // so AppKit's screen-bound clamping does not alter the expected origin.
+    let visibleFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
     var displayedBatches: [[String]] = []
     let controller = FloatingPanelController(
         coordinator: coordinator,
@@ -282,19 +296,19 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     // Initial collapsed size & top-right corner placement.
     #expect(!controller.isExpanded)
     #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
-    #expect(controller.panel.frame.origin == NSPoint(x: 1104, y: 812))
+    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 512))
 
     // Toggle to expanded explicit AppKit size (420, 380) anchored at top-right.
     controller.expand()
     #expect(controller.isExpanded)
     #expect(controller.panel.frame.size == NSSize(width: 420, height: 380))
-    #expect(controller.panel.frame.origin == NSPoint(x: 1004, y: 504))
+    #expect(controller.panel.frame.origin == NSPoint(x: 364, y: 204))
 
     // Collapse back to (320, 72).
     controller.collapse()
     #expect(!controller.isExpanded)
     #expect(controller.panel.frame.size == NSSize(width: 320, height: 72))
-    #expect(controller.panel.frame.origin == NSPoint(x: 1104, y: 812))
+    #expect(controller.panel.frame.origin == NSPoint(x: 464, y: 512))
 
     // Screen-sharing safety: collapsed copy has ONLY generic text and zero sensitive fields.
     let sensitiveRequest = makeSampleRequest()

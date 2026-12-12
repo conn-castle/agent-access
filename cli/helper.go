@@ -1043,5 +1043,6 @@ func runPTYAttempt(
 		logHelperEvent(requestID, "completion_not_confirmed", nil)
 		return false, nil
 	}
+	logHelperEvent(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), nil)
 	return false, nil
 }

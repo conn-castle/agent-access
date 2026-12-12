@@ -527,6 +527,28 @@ func dialTestWS(t *testing.T, httpBaseURL, path, bearer string) *websocket.Conn 
 	return conn
 }
 
+func waitForHostAttached(t *testing.T, srv *Server, reqID string) {
+	t.Helper()
+	waitUntil(t, 2*time.Second, "host attached for "+reqID, func() bool {
+		return srv.hub.hasOnlineHost(reqID)
+	})
+}
+
+func waitForAppAttached(t *testing.T, srv *Server, reqID string, attempt uint32) {
+	t.Helper()
+	waitUntil(t, 2*time.Second, "app attached for "+reqID, func() bool {
+		srv.hub.mu.Lock()
+		sess := srv.hub.sessions[reqID]
+		srv.hub.mu.Unlock()
+		if sess == nil {
+			return false
+		}
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.app != nil && sess.attempt == attempt
+	})
+}
+
 func TestDeleteAccountRevokesSessionsHostsAndRequests(t *testing.T) {
 	srv, store, _, _, userToken, _, macToken, _, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
 	ctx := context.Background()
@@ -1028,6 +1050,7 @@ func TestSessionHubCleanupOnCompletedOutcome(t *testing.T) {
 	}
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-complete-ws/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-complete-ws")
 
 	// Acquire ready lock and connect app WS.
 	var readyResp pb.ReadyResponse
@@ -1038,6 +1061,7 @@ func TestSessionHubCleanupOnCompletedOutcome(t *testing.T) {
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-complete-ws/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-complete-ws", 1)
 
 	// Send terminal completed frame from host -> app.
 	wfBytes, err := proto.Marshal(&pb.WireFrame{
@@ -1104,6 +1128,7 @@ func TestSessionHubCleanupOnHostDisconnect(t *testing.T) {
 	}
 
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-disc-ws/host", hostToken)
+	waitForHostAttached(t, srv, "req-disc-ws")
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-disc-ws/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
 	}, nil); code != http.StatusOK {
@@ -1111,6 +1136,7 @@ func TestSessionHubCleanupOnHostDisconnect(t *testing.T) {
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-disc-ws/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-disc-ws", 1)
 
 	appErrCh := make(chan error, 1)
 	go func() {
@@ -1156,6 +1182,7 @@ func TestExpiryAfterGetRequestStillRunsSchedulerCleanupAndWaiters(t *testing.T) 
 	// Connect an open host WebSocket for the request.
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-exp-cleanup/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-exp-cleanup")
 
 	// Start a long-polling GET waiter on the request.
 	waiterStatus := make(chan int, 1)
@@ -1302,6 +1329,7 @@ func TestMutatingEndpointsOnExpiredRequestCloseWSAndNotifyWaiters(t *testing.T) 
 
 			hostConn := dialTestWS(t, ts.URL, "/v1/sessions/"+reqID+"/host", hostToken)
 			defer hostConn.CloseNow()
+			waitForHostAttached(t, srv, reqID)
 
 			waiterDone := make(chan pb.RequestState, 1)
 			go func() {
@@ -1384,6 +1412,7 @@ func TestUnattachedReadyClaimLeaseReleasesAfter30s(t *testing.T) {
 	// Connect host WS for req-attached so app WS can attach.
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-attached/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-attached")
 
 	// Claim both requests.
 	for _, id := range []string{"req-unattached", "req-attached"} {
@@ -1397,6 +1426,7 @@ func TestUnattachedReadyClaimLeaseReleasesAfter30s(t *testing.T) {
 	// Attach app WS ONLY to req-attached.
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-attached/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-attached", 1)
 
 	// Start a waiter on req-unattached to verify it wakes on lease expiry.
 	waiterState := make(chan pb.RequestState, 1)
@@ -1479,6 +1509,7 @@ func TestSecondAppWebSocketForSameAttemptRejected409(t *testing.T) {
 
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dup-app/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-dup-app")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-dup-app/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
@@ -1489,6 +1520,7 @@ func TestSecondAppWebSocketForSameAttemptRejected409(t *testing.T) {
 	// First app WS succeeds.
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dup-app/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-dup-app", 1)
 
 	// Second app WS for the same attempt must be rejected with 409 Conflict (ERROR_CODE_ALREADY_IN_PROGRESS).
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/sessions/req-dup-app/app?attempt=1"
@@ -1531,6 +1563,7 @@ func TestRevokeHostAndDeviceImmediatelyCloseLiveWebSockets(t *testing.T) {
 		}
 		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-host/host", hostToken)
 		defer hostConn.CloseNow()
+		waitForHostAttached(t, srv, "req-rev-host")
 
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-rev-host/ready", macToken, &pb.ReadyRequest{
 			DeviceId: macID,
@@ -1539,6 +1572,7 @@ func TestRevokeHostAndDeviceImmediatelyCloseLiveWebSockets(t *testing.T) {
 		}
 		appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-host/app?attempt=1", macToken)
 		defer appConn.CloseNow()
+		waitForAppAttached(t, srv, "req-rev-host", 1)
 
 		hostClosed := make(chan error, 1)
 		appClosed := make(chan error, 1)
@@ -1596,6 +1630,7 @@ func TestRevokeHostAndDeviceImmediatelyCloseLiveWebSockets(t *testing.T) {
 		}
 		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-dev/host", hostToken)
 		defer hostConn.CloseNow()
+		waitForHostAttached(t, srv, "req-rev-dev")
 
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-rev-dev/ready", macToken, &pb.ReadyRequest{
 			DeviceId: macID,
@@ -1604,6 +1639,7 @@ func TestRevokeHostAndDeviceImmediatelyCloseLiveWebSockets(t *testing.T) {
 		}
 		appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-dev/app?attempt=1", macToken)
 		defer appConn.CloseNow()
+		waitForAppAttached(t, srv, "req-rev-dev", 1)
 
 		hostClosed := make(chan error, 1)
 		appClosed := make(chan error, 1)
@@ -1667,6 +1703,7 @@ func TestDeleteAccountImmediatelyClosesLiveWebSockets(t *testing.T) {
 	}
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-del-ws")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-del-ws/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
@@ -1675,6 +1712,7 @@ func TestDeleteAccountImmediatelyClosesLiveWebSockets(t *testing.T) {
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-del-ws", 1)
 
 	hostClosed := make(chan error, 1)
 	appClosed := make(chan error, 1)
@@ -2009,6 +2047,7 @@ func TestHostNonceHandshakeValidationAndRelay(t *testing.T) {
 		protocol.HostNonceHeader: []string{encodedHostNonce},
 	})
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-nonce-ws")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-nonce-ws/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
@@ -2017,6 +2056,7 @@ func TestHostNonceHandshakeValidationAndRelay(t *testing.T) {
 	}
 	appConn, appResp := dialTestWSWithHeader(t, ts.URL, "/v1/sessions/req-nonce-ws/app?attempt=1", macToken, nil)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-nonce-ws", 1)
 
 	if got := appResp.Header.Get(protocol.HostNonceHeader); got != encodedHostNonce {
 		t.Fatalf("expected app upgrade %s=%q, got %q", protocol.HostNonceHeader, encodedHostNonce, got)
@@ -2031,6 +2071,7 @@ func TestHostNonceHandshakeValidationAndRelay(t *testing.T) {
 	}
 	hostConn2 := dialTestWS(t, ts.URL, "/v1/sessions/req-missing-host-nonce/host", hostToken)
 	defer hostConn2.CloseNow()
+	waitForHostAttached(t, srv, "req-missing-host-nonce")
 	srv.hub.mu.Lock()
 	sess2 := srv.hub.sessions["req-missing-host-nonce"]
 	srv.hub.mu.Unlock()
@@ -2157,6 +2198,7 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	}
 	hostConnA := dialTestWS(t, ts.URL, "/v1/sessions/req-a/host", rawHostTokenA)
 	defer hostConnA.CloseNow()
+	waitForHostAttached(t, srv, "req-a")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", rawHostTokenB, &pb.CreateRequestRequest{
 		Id:      "req-b",
@@ -2166,6 +2208,7 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	}
 	hostConnB := dialTestWS(t, ts.URL, "/v1/sessions/req-b/host", rawHostTokenB)
 	defer hostConnB.CloseNow()
+	waitForHostAttached(t, srv, "req-b")
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-b/ready", devTokenB, &pb.ReadyRequest{
 		DeviceId: sharedID,
 	}, nil); code != http.StatusOK {
@@ -2173,6 +2216,7 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	}
 	appConnB := dialTestWS(t, ts.URL, "/v1/sessions/req-b/app?attempt=1", devTokenB)
 	defer appConnB.CloseNow()
+	waitForAppAttached(t, srv, "req-b", 1)
 
 	hostAClosed := make(chan error, 1)
 	go func() {
@@ -2366,6 +2410,7 @@ func TestInFlightRevocationDuringWebSocketUpgradePreventsAttachment(t *testing.T
 		}
 		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dev-race/host", hostToken)
 		defer hostConn.CloseNow()
+		waitForHostAttached(t, srv, "req-dev-race")
 
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-dev-race/ready", macToken, &pb.ReadyRequest{
 			DeviceId: macID,
@@ -2429,6 +2474,7 @@ func TestTryReleaseStaleAttemptMutualExclusionAndForwardingGuards(t *testing.T) 
 	}
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-lease-mutex/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-lease-mutex")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-lease-mutex/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
@@ -2483,6 +2529,7 @@ func TestTryReleaseStaleAttemptMutualExclusionAndForwardingGuards(t *testing.T) 
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-lease-mutex/app?attempt=2", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-lease-mutex", 2)
 
 	if srv.hub.TryReleaseStaleAttempt("req-lease-mutex", 2, func() error {
 		releaseCalled.Add(1)
@@ -3048,6 +3095,7 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 		}
 		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/host", hostToken)
 		defer hostConn.CloseNow()
+		waitForHostAttached(t, srv, "req-del-ws")
 
 		// 1. Revocation failure -> must fail loudly and preserve account + tokens + WS!
 		var errResp pb.ErrorResponse
@@ -4311,6 +4359,7 @@ func TestWebSocketKeepalivePingLoop(t *testing.T) {
 
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-ws-ping")
 
 	var readyResp pb.ReadyResponse
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-ws-ping/ready", authResp.DeviceToken, &pb.ReadyRequest{
@@ -4320,6 +4369,7 @@ func TestWebSocketKeepalivePingLoop(t *testing.T) {
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/app?attempt=1", authResp.DeviceToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-ws-ping", 1)
 
 	// Pump reads on both clients while multiple 20ms keepalive Ping cycles run,
 	// then send a real frame in each direction to prove both WebSockets stayed
@@ -4674,6 +4724,7 @@ func TestServerGracefulShutdownDrainsHealthzLongPollAndWebSockets(t *testing.T) 
 
 	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/host", hostToken)
 	defer hostConn.CloseNow()
+	waitForHostAttached(t, srv, "req-shutdown-drain")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-shutdown-drain/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
@@ -4682,6 +4733,7 @@ func TestServerGracefulShutdownDrainsHealthzLongPollAndWebSockets(t *testing.T) 
 	}
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/app?attempt=1", macToken)
 	defer appConn.CloseNow()
+	waitForAppAttached(t, srv, "req-shutdown-drain", 1)
 
 	// Start a 25s long-poll on GET /v1/requests; Shutdown must wake it immediately with 200.
 	longPollDone := make(chan int, 1)
