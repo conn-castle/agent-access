@@ -8,13 +8,14 @@ PROTO_FILES := protocol/agentaccess.proto
 GO_DIRS := cli e2e internal protocol relay
 GO_PKGS := ./cli/... ./e2e/... ./internal/... ./protocol/... ./relay/...
 
-.PHONY: help check check-apple check-infra fmt lint proto proto-check test build-cli build-relay run-relay clean
+.PHONY: help check check-apple check-infra check-web fmt lint proto proto-check test build-cli build-relay run-relay clean
 
 help:
 	@echo "Targets:"
 	@echo "  make check        Run formatting, linting, proto drift check, and tests"
 	@echo "  make check-apple  Run Apple static checks, Swift package tests, and Xcode tests"
 	@echo "  make check-infra  Run CDK TypeScript tests and synth verification"
+	@echo "  make check-web    Run static website and Cloudflare Pages Function tests"
 	@echo "  make fmt          Format Go source files"
 	@echo "  make lint         Run formatting check, go vet, and proto drift check"
 	@echo "  make proto        Regenerate Go and Swift types from protocol/"
@@ -32,6 +33,9 @@ check-apple:
 
 check-infra:
 	cd infra && npm test && CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 npx cdk synth --quiet >/dev/null
+
+check-web:
+	cd web && npm test
 
 fmt:
 	gofmt -w $(GO_DIRS)

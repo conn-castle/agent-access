@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Access — Cross-Device Authentication Relay for AI Agents</title>
+    <meta
+      name="description"
+      content="Non-disruptive Mac-first authentication prompts with 5-minute iPhone and iPad escalation, zero-trust end-to-end encryption, and generic PTY loopback replay."
+    />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/lantern.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true">AA</span>
+          <span class="brand-name">Agent Access</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="/" aria-current="page">Home</a>
+          <a href="/docs">Docs</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/terms">Terms</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <span class="hero-eyebrow">Mac-first · 5m mobile escalation · Zero-trust E2EE</span>
+          <h1>Human-in-the-loop CLI logins without expired links.</h1>
+          <p class="hero-lead">
+            Agent Access notifies you on your Mac without stealing focus, escalates to
+            iPhone and iPad after 5 minutes, and starts the login command locally only once
+            you tap Ready—forwarding loopback OAuth callbacks straight back to the host.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="/docs">Read CLI Docs &amp; Examples</a>
+            <a class="btn btn-secondary" href="#pricing">Pricing &amp; App Store</a>
+          </div>
+          <div class="install-box">
+            <p class="install-label">Install CLI on macOS (<code>darwin/arm64</code>)</p>
+            <pre><code>brew install --cask conn-castle/tap/agent-access
+agent-access init</code></pre>
+            <p class="meta">
+              <strong>Linux (<code>amd64</code> / <code>arm64</code>):</strong> Homebrew Casks are
+              macOS-only. Download the <code>.tar.gz</code> release archive and
+              <code>checksums.txt</code> from
+              <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>,
+              verify with <code>sha256sum -c checksums.txt --ignore-missing</code>, extract
+              <code>agent-access</code>, and install into <code>/usr/local/bin</code> (<a href="/docs#install">full Linux steps</a>).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>How a request completes</h2>
+            <p>
+              No provider-specific adapters and no premature countdowns. Your agent queues a
+              durable request and waits safely until you are ready to sign in.
+            </p>
+          </div>
+          <div class="flow-steps">
+            <div class="flow-step">
+              <span class="step-num">1</span>
+              <h3>Agent requests auth</h3>
+              <p class="muted">
+                <code>agent-access request</code> encrypts the command, reason, project, and
+                optional account hint, then returns a request ID immediately—before any
+                OAuth or device-code clock starts.
+              </p>
+            </div>
+            <div class="flow-step">
+              <span class="step-num">2</span>
+              <h3>Mac-first corner panel</h3>
+              <p class="muted">
+                Online Macs show a floating non-activating corner panel across Spaces and a
+                menu bar badge without stealing focus. Collapsed text stays generic for
+                screen-sharing safety.
+              </p>
+            </div>
+            <div class="flow-step">
+              <span class="step-num">3</span>
+              <h3>5m mobile escalation</h3>
+              <p class="muted">
+                If unanswered after 5 minutes—or immediately when the last paired Mac locks,
+                sleeps, or goes offline—a generic Time-Sensitive push arrives on iPhone and
+                iPad.
+              </p>
+            </div>
+            <div class="flow-step">
+              <span class="step-num">4</span>
+              <h3>Ready, PTY &amp; loopback</h3>
+              <p class="muted">
+                Tapping <strong>Ready</strong> starts the command in a host PTY, intercepts
+                browser launches into tappable links, and replays loopback
+                <code>redirect_uri</code> callbacks back to the host.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Zero-trust architecture, minimum moving parts</h2>
+            <p>
+              Built as a small set of general auth mechanics rather than a credential vault
+              or a collection of fragile provider plugins.
+            </p>
+          </div>
+          <div class="grid grid-3">
+            <article class="card">
+              <h3>End-to-end encryption</h3>
+              <p class="muted">
+                One per-account key syncs across your Apple devices via iCloud Keychain. Each
+                paired CLI host receives only a per-host HKDF-derived key during
+                <code>agent-access init</code>, with per-request, per-direction counter nonces
+                and authenticated associated data (AAD).
+              </p>
+            </article>
+            <article class="card">
+              <h3>Relay blindness</h3>
+              <p class="muted">
+                The hosted relay sees only routing, scheduling, and delivery metadata needed to
+                hold requests, run 5-minute escalation and Snooze timers, and send generic
+                push wakeups. It never sees commands, terminal output, OAuth URLs, or tokens.
+              </p>
+            </article>
+            <article class="card">
+              <h3>Generic PTY + loopback replay</h3>
+              <p class="muted">
+                Commands run in the caller's working directory and OS security session inside a
+                PTY with browser launch interception. Works natively with <code>gh</code>,
+                <code>aws</code>, <code>codex</code>, <code>claude</code>, <code>grok</code>,
+                <code>agy</code>, <code>tvly</code>, <code>muse</code>, and future CLIs.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="pricing">
+        <div class="container">
+          <div class="card pricing-card">
+            <div>
+              <span class="badge">14-day free trial included</span>
+              <h2>Free Apple app · Simple annual relay subscription</h2>
+              <p class="muted">
+                Download the unified native app free on the Apple App Store for macOS, iOS,
+                and iPadOS (US and Canada storefronts initially). Sign in with Apple—one
+                subscription covers all of your paired hosts and Apple devices and funds the
+                hosted relay service.
+              </p>
+              <ul class="checklist">
+                <li>14-day free trial before first charge; cancel anytime in Apple Settings</li>
+                <li>Auto-renews annually unless cancelled at least 24 hours before renewal</li>
+                <li>Restore Purchases &amp; Manage Subscriptions built into the app</li>
+                <li>Source-available under the PolyForm Perimeter License 1.0.1</li>
+              </ul>
+            </div>
+            <div class="card">
+              <p class="install-label">Hosted Relay Subscription</p>
+              <div class="price-row">
+                <span class="price-primary">$12/year</span>
+                <span class="price-secondary">($1/month)</span>
+              </div>
+              <p class="muted">
+                Includes a 14-day free trial via Apple In-App Purchase. No passwords, no web
+                checkout, and no per-host fees.
+              </p>
+              <p class="meta">
+                Review our <a href="/privacy">Privacy Policy</a> and
+                <a href="/terms">Terms of Use</a>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <p class="footer-copy">
+          Agent Access by Conn Castle · Source-available under the
+          <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
+          (no external pull requests accepted).
+        </p>
+        <nav class="footer-nav" aria-label="Footer">
+          <a href="/">Home</a>
+          <a href="/docs">Docs</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/terms">Terms</a>
+          <a href="https://github.com/conn-castle/agent-access">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

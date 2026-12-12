@@ -194,46 +194,57 @@ private final class TestPortAllocator: @unchecked Sendable {
     }
 }
 
-private func findFreeLoopbackPort() async throws -> UInt16 {
-    for _ in 0..<16 {
-        let listener = try NWListener(using: .tcp, on: .any)
-        listener.newConnectionHandler = { connection in
-            connection.cancel()
+private func findFreeLoopbackPort() throws -> UInt16 {
+    for _ in 0..<32 {
+        let v4Sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard v4Sock >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        let queue = DispatchQueue(label: "dev.agentaccess.mac-test-port-probe")
+        defer { close(v4Sock) }
 
-        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            final class State: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                private var port: UInt16 = 0
-                func setPort(_ p: UInt16) { lock.withLock { port = p } }
-                func getPort() -> UInt16 { lock.withLock { port } }
-                func claimResume() -> Bool { lock.withLock { defer { resumed = true }; return !resumed } }
+        var v4Addr = sockaddr_in()
+        v4Addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        v4Addr.sin_family = sa_family_t(AF_INET)
+        v4Addr.sin_port = 0
+        v4Addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let v4Bind = withUnsafePointer(to: &v4Addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(v4Sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            let state = State()
-            listener.stateUpdateHandler = { listenerState in
-                switch listenerState {
-                case .ready:
-                    state.setPort(listener.port?.rawValue ?? 0)
-                    listener.cancel()
-                case .cancelled:
-                    if state.claimResume() {
-                        continuation.resume(returning: state.getPort())
-                    }
-                case .failed(let error):
-                    if state.claimResume() {
-                        listener.cancel()
-                        continuation.resume(throwing: error)
-                    }
-                default:
-                    break
+        }
+        guard v4Bind == 0 else { continue }
+
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &v4Addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(v4Sock, sockPtr, &len)
+            }
+        }
+        guard nameRes == 0 else { continue }
+        let port = UInt16(bigEndian: v4Addr.sin_port)
+        guard port > 0 else { continue }
+
+        // Ensure IPv6 loopback (::1) is also free on this port (for localhost dual-bind).
+        let v6Sock = socket(AF_INET6, SOCK_STREAM, 0)
+        if v6Sock >= 0 {
+            defer { close(v6Sock) }
+            var v6Addr = sockaddr_in6()
+            v6Addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            v6Addr.sin6_family = sa_family_t(AF_INET6)
+            v6Addr.sin6_port = port.bigEndian
+            v6Addr.sin6_addr = in6addr_loopback
+            let v6Bind = withUnsafePointer(to: &v6Addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    bind(v6Sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
             }
-            listener.start(queue: queue)
+            if v6Bind != 0 {
+                continue
+            }
         }
 
-        if port > 0 && TestPortAllocator.shared.claim(port) {
+        if TestPortAllocator.shared.claim(port) {
             return port
         }
     }
@@ -519,7 +530,7 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
     #expect(await !handler.hasActiveForwarder(for: localSessionID))
 
     // 2. Remote host: starts shared LoopbackForwarder, filters /favicon.ico, rejects stray paths, forwards /oauth/callback.
-    let port = try await findFreeLoopbackPort()
+    let port = try findFreeLoopbackPort()
     let callbackURI = "http://127.0.0.1:\(port)/oauth/callback"
     var remoteComps = URLComponents(string: "https://auth.example.com/authorize")!
     remoteComps.queryItems = [URLQueryItem(name: "redirect_uri", value: callbackURI)]
@@ -581,7 +592,7 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
     #expect(captured[0].hostHeader == "127.0.0.1:\(port)")
 
     // 3. Starting a new forwarder cancels the previous forwarder; cancelActiveListeners() / clearBrowserSession() cleans up.
-    let port2 = try await findFreeLoopbackPort()
+    let port2 = try findFreeLoopbackPort()
     var remoteComps2 = URLComponents(string: "https://auth.example.com/authorize")!
     remoteComps2.queryItems = [URLQueryItem(name: "redirect_uri", value: "http://127.0.0.1:\(port2)/cb")]
     let remoteAuthURL2 = remoteComps2.url!
@@ -613,7 +624,7 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
 }
 
 @Test func macAppLoopbackHandlerSurfacesBindErrorBeforeOpeningURL() async throws {
-    let port = try await findFreeLoopbackPort()
+    let port = try findFreeLoopbackPort()
 
     // Occupy IPv4 127.0.0.1:port so localhost dual-bind (127.0.0.1 + ::1) collides on IPv4.
     let params = NWParameters.tcp

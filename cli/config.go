@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	DefaultRelayURL = "https://agent-access.dev"
+	DefaultRelayURL = "https://relay.agent-access.dev"
 	EnvConfigDir    = "AGENT_ACCESS_CONFIG_DIR"
 	EnvRelayURL     = "AGENT_ACCESS_RELAY_URL"
 )

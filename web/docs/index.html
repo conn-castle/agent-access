@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CLI Docs &amp; Worked Examples — Agent Access</title>
+    <meta
+      name="description"
+      content="agent-access CLI reference and worked login examples for gh, aws, codex, claude, grok, agy, tvly, and muse."
+    />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/lantern.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true">AA</span>
+          <span class="brand-name">Agent Access</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="/">Home</a>
+          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/terms">Terms</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="page-main">
+      <div class="container prose-container">
+        <article class="prose">
+          <h1>CLI Documentation &amp; Worked Examples</h1>
+          <p class="meta">
+            Generic PTY runner with browser launch interception and loopback callback replay.
+          </p>
+
+          <div class="callout">
+            <p>
+              <strong>No provider-specific adapters:</strong> Agent Access has no
+              <code>--type</code> flag and no built-in per-provider presets. Agent commands
+              wrap each CLI's <strong>native login command</strong> directly inside a local
+              PTY after you tap <strong>Ready</strong> in the Apple app.
+            </p>
+          </div>
+
+          <nav class="toc" aria-label="On this page">
+            <a href="#install">Install &amp; Pair</a>
+            <a href="#cli-reference">CLI Reference</a>
+            <a href="#states">States &amp; Errors</a>
+            <a href="#gh">gh</a>
+            <a href="#aws">aws</a>
+            <a href="#codex">codex</a>
+            <a href="#claude">claude</a>
+            <a href="#grok">grok</a>
+            <a href="#agy">agy</a>
+            <a href="#tvly">tvly</a>
+            <a href="#muse">muse</a>
+          </nav>
+
+          <h2 id="install">Install &amp; Pair</h2>
+          <p>
+            Install the CLI for your host platform, then pair the host once with the Agent
+            Access Apple app:
+          </p>
+          <h3>macOS (<code>darwin/arm64</code>)</h3>
+          <p>Install via Conn Castle's Homebrew Cask:</p>
+          <pre><code>brew install --cask conn-castle/tap/agent-access
+agent-access init</code></pre>
+          <h3>Linux (<code>amd64</code> / <code>arm64</code>)</h3>
+          <p>
+            Homebrew Casks are macOS-only. Download the matching <code>.tar.gz</code> release
+            archive (<code>agent-access_&lt;version&gt;_linux_amd64.tar.gz</code> or
+            <code>agent-access_&lt;version&gt;_linux_arm64.tar.gz</code>) and
+            <code>checksums.txt</code> from
+            <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>,
+            verify the checksum, extract <code>agent-access</code>, and install into
+            <code>/usr/local/bin</code>:
+          </p>
+          <pre><code>sha256sum -c checksums.txt --ignore-missing
+tar -xzf agent-access_&lt;version&gt;_linux_amd64.tar.gz
+sudo install -m 0755 ./agent-access /usr/local/bin/agent-access
+agent-access init</code></pre>
+          <p>
+            <code>agent-access init</code> prints an ~20-character pairing code and a
+            terminal QR code. Approve it under <strong>Add Host</strong> in the macOS, iOS,
+            or iPadOS app to bind the host and exchange its per-host HKDF-derived E2EE key.
+          </p>
+
+          <h2 id="cli-reference"><code>agent-access</code> CLI Reference</h2>
+
+          <h3><code>agent-access init</code></h3>
+          <pre><code>agent-access init [--relay &lt;url&gt;] [--name &lt;host-name&gt;] [--poll-interval &lt;duration&gt;]</code></pre>
+          <ul>
+            <li><code>--name</code> — Display name for this host (defaults to system hostname).</li>
+            <li><code>--relay</code> — Relay base URL (defaults to <code>https://relay.agent-access.dev</code> or <code>AGENT_ACCESS_RELAY_URL</code>).</li>
+            <li><code>--poll-interval</code> — Pairing approval poll interval (default <code>1s</code>).</li>
+          </ul>
+
+          <h3><code>agent-access request</code></h3>
+          <pre><code>agent-access request \
+  --reason "&lt;why auth is needed and how it will be used&gt;" \
+  [--account "&lt;profile or email&gt;"] \
+  [--harness "&lt;name&gt;" --model "&lt;model&gt;" [--reasoning "&lt;level&gt;"]] \
+  [--ttl &lt;duration&gt;] \
+  [--json] \
+  -- &lt;command...&gt;</code></pre>
+          <ul>
+            <li><code>--reason</code> (required, 1–500 chars) — Shown in the Apple app so you know why authentication is requested.</li>
+            <li><code>--account</code> (optional, 1–120 chars) — Expected account, profile, or email hint.</li>
+            <li><code>--harness</code> &amp; <code>--model</code> (optional, paired) — Requesting agent harness and model metadata.</li>
+            <li><code>--reasoning</code> (optional, requires <code>--harness</code> and <code>--model</code>) — Agent reasoning level.</li>
+            <li><code>--ttl</code> (optional) — Known provider link or device-code expiration (for example <code>15m</code> or <code>900</code>) for the live countdown.</li>
+            <li><code>--json</code> (optional) — Emit JSON output (<code>{"id":"...","state":"..."}</code>).</li>
+            <li><code>-- &lt;command...&gt;</code> (required) — Exact native login command to run only after Ready.</li>
+          </ul>
+          <p class="muted">
+            During pairing, the host display name is sent as plaintext metadata so you can
+            identify paired hosts. Encrypted payloads cover commands, reasons, project paths
+            (Git repository name or working directory path), account hints, terminal output,
+            OAuth URLs, callbacks, and stdin.
+          </p>
+
+          <h3><code>agent-access wait</code></h3>
+          <pre><code>agent-access wait [--timeout &lt;duration&gt;] [--json] &lt;request-id&gt;</code></pre>
+          <ul>
+            <li><code>--timeout</code> — Maximum wait duration (default <code>60s</code>; <code>0</code> checks the current state immediately). Timing out returns the current non-terminal state with exit code <code>0</code> without cancelling the request.</li>
+            <li><code>--json</code> — Emit JSON output including <code>resume_at</code> when snoozed.</li>
+          </ul>
+
+          <h3><code>agent-access cancel</code></h3>
+          <pre><code>agent-access cancel [--json] &lt;request-id&gt;</code></pre>
+          <p>Explicitly cancels an active request by ID.</p>
+
+          <h2 id="states">Request States &amp; CLI Errors</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Values</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Non-terminal states</td>
+                  <td><code>pending</code>, <code>snoozed</code>, <code>in-progress</code></td>
+                  <td>Re-call <code>agent-access wait</code>; requests remain durable up to 24 hours.</td>
+                </tr>
+                <tr>
+                  <td>Terminal states</td>
+                  <td><code>completed</code>, <code>denied</code>, <code>cancelled</code>, <code>expired</code></td>
+                  <td><code>completed</code> indicates command exit code <code>0</code> after Ready.</td>
+                </tr>
+                <tr>
+                  <td>CLI errors (no request created)</td>
+                  <td><code>not-paired</code>, <code>subscription-inactive</code>, <code>service-unreachable</code></td>
+                  <td>Run <code>agent-access init</code> if unpaired; on <code>service-unreachable</code>, fall back to local execution if appropriate.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2>Worked CLI Examples</h2>
+          <p>
+            Examples use each CLI's native login command.
+          </p>
+
+          <h3 id="gh">GitHub CLI (<code>gh</code>)</h3>
+          <p>
+            <code>gh auth login</code> supports <code>--hostname</code>,
+            <code>--git-protocol</code> (<code>ssh</code> or <code>https</code>),
+            <code>--scopes</code>, <code>--web</code>, <code>--clipboard</code>, and
+            <code>--skip-ssh-key</code>.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Authenticate GitHub CLI to inspect pull request checks" \
+  --harness "codex" --model "gpt-5" --reasoning "medium" \
+  --ttl 15m \
+  -- gh auth login --web --hostname github.com)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+
+          <h3 id="aws">AWS CLI v2 (<code>aws</code>)</h3>
+          <p>
+            <code>aws sso login</code> supports <code>--profile &lt;value&gt;</code>,
+            <code>--use-device-code</code>, <code>--no-browser</code>, and
+            <code>--sso-session &lt;value&gt;</code>.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Refresh AWS IAM Identity Center session for deployment verification" \
+  --account "staging-sso" \
+  --ttl 10m \
+  -- aws sso login --profile staging-sso --use-device-code)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+          <p class="muted">
+            For browser-based PKCE SSO instead of device-code flow, omit
+            <code>--use-device-code</code> (or pass <code>--no-browser</code> /
+            <code>--sso-session &lt;name&gt;</code>); Agent Access captures the URL and
+            forwards the loopback redirect.
+          </p>
+
+          <h3 id="codex">Codex CLI (<code>codex</code>)</h3>
+          <p>
+            Subscription login uses <code>codex login</code> (with optional
+            <code>--device-auth</code>). MCP OAuth uses
+            <code>codex mcp login &lt;NAME&gt;</code> with optional
+            <code>--no-browser</code>, <code>--scopes &lt;SCOPE,SCOPE&gt;</code>, and
+            <code>--oauth-client-registration &lt;AUTO|CIMD|DCR&gt;</code>.
+          </p>
+          <pre><code># Subscription authentication
+req_id=$(agent-access request \
+  --reason "Sign in to Codex subscription for coding tasks" \
+  -- codex login --device-auth)
+agent-access wait --timeout 60s "$req_id"
+
+# MCP OAuth — Atlassian
+req_id=$(agent-access request \
+  --reason "Authorize Codex Atlassian MCP server for issue lookup" \
+  -- codex mcp login atlassian)
+agent-access wait --timeout 60s "$req_id"
+
+# MCP OAuth — Figma
+req_id=$(agent-access request \
+  --reason "Authorize Codex Figma MCP server to inspect component specs" \
+  -- codex mcp login figma)
+agent-access wait --timeout 60s "$req_id"</code></pre>
+
+          <h3 id="claude">Claude Code CLI (<code>claude</code>)</h3>
+          <p>
+            <code>claude auth login</code> supports <code>--claudeai</code> (default),
+            <code>--console</code>, <code>--sso</code>, and <code>--email &lt;email&gt;</code>.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Authenticate Claude CLI using subscription login" \
+  --account "user@example.com" \
+  -- claude auth login --claudeai --email user@example.com)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+
+          <h3 id="grok">Grok CLI (<code>grok</code>)</h3>
+          <p>
+            <code>grok login</code> supports <code>--oauth</code> (via
+            <code>auth.x.ai</code>) and <code>--device-auth</code>.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Authenticate Grok CLI via OAuth" \
+  -- grok login --oauth)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+          <p class="muted">
+            Use <code>-- grok login --device-auth</code> when you prefer device-code login.
+          </p>
+
+          <h3 id="agy">Antigravity CLI (<code>agy</code>)</h3>
+          <p>
+            <code>agy login</code> opens a browser sign-in flow by default, or accepts
+            <code>--no-browser</code> to print the URL and accept a pasted authorization code.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Sign in to Antigravity CLI" \
+  -- agy login --no-browser)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+
+          <h3 id="tvly">Tavily CLI (<code>tvly</code>)</h3>
+          <p>
+            <code>tvly login</code> opens a browser for OAuth authentication when
+            <code>--api-key</code> is omitted.
+          </p>
+          <pre><code>req_id=$(agent-access request \
+  --reason "Authenticate Tavily CLI via browser OAuth" \
+  -- tvly login)
+
+agent-access wait --timeout 60s "$req_id"</code></pre>
+
+          <h3 id="muse">Muse CLI (<code>muse</code>)</h3>
+          <p>
+            <code>muse login</code> logs in with a Meta account via browser code approval.
+            <code>muse mcp login &lt;server&gt;</code> authorizes an MCP server with
+            optional <code>--headless</code>, <code>--scope &lt;SCOPE&gt;</code>,
+            <code>--callback-port &lt;PORT&gt;</code>, and
+            <code>--oauth-client-id &lt;CLIENT_ID&gt;</code>.
+          </p>
+          <pre><code># Account login
+req_id=$(agent-access request \
+  --reason "Sign in to Muse CLI" \
+  -- muse login)
+agent-access wait --timeout 60s "$req_id"
+
+# MCP server OAuth
+req_id=$(agent-access request \
+  --reason "Authorize Muse MCP server via OAuth" \
+  -- muse mcp login my-server)
+agent-access wait --timeout 60s "$req_id"</code></pre>
+        </article>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <p class="footer-copy">
+          Agent Access by Conn Castle · Source-available under the
+          <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
+          (no external pull requests accepted).
+        </p>
+        <nav class="footer-nav" aria-label="Footer">
+          <a href="/">Home</a>
+          <a href="/docs">Docs</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/terms">Terms</a>
+          <a href="https://github.com/conn-castle/agent-access">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

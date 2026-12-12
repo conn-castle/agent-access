@@ -2,7 +2,7 @@ import AgentAccessProtocol
 import Foundation
 
 public enum AgentAccessConstants {
-    public static let defaultRelayURL = URL(string: "https://agent-access.dev")!
+    public static let defaultRelayURL = URL(string: "https://relay.agent-access.dev")!
     public static let privacyPolicyURL = URL(string: "https://agent-access.dev/privacy")!
     public static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
     public static let manageSubscriptionsURL = URL(string: "https://apps.apple.com/account/subscriptions")!

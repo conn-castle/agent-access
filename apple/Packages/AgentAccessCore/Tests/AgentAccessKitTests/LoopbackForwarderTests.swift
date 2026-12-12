@@ -284,9 +284,23 @@ private actor RecordedLoopbackRequests {
     }
     #expect(!localhostForwarder.isListening)
 
-    // Verify the partial 127.0.0.1 bind was cancelled and is free again.
-    let verifyFreeV4 = try await startRawListener(host: .ipv4(.loopback), port: conflictPort)
-    verifyFreeV4.cancel()
+    // Verify the partial 127.0.0.1 bind was cancelled and is free again
+    // (cancel() on NWListener tears down asynchronously on Network's queue).
+    var verifyFreeV4: NWListener?
+    var lastError: Error?
+    for _ in 0..<10 {
+        do {
+            verifyFreeV4 = try await startRawListener(host: .ipv4(.loopback), port: conflictPort)
+            break
+        } catch {
+            lastError = error
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+    guard let verifiedListener = verifyFreeV4 else {
+        throw lastError ?? LoopbackForwarderError.bindFailed("127.0.0.1 port remained occupied")
+    }
+    verifiedListener.cancel()
 }
 
 @Test func loopbackForwarderEnforcesReadTimeout() async throws {
@@ -336,10 +350,14 @@ private func findFreeLoopbackPort() async throws -> UInt16 {
                 captured.set(listener.port?.rawValue ?? 0)
                 listener.cancel()
             case .cancelled:
+                listener.stateUpdateHandler = nil
+                listener.newConnectionHandler = nil
                 if gate.claim() {
                     continuation.resume(returning: captured.get())
                 }
             case .failed(let error):
+                listener.stateUpdateHandler = nil
+                listener.newConnectionHandler = nil
                 if gate.claim() {
                     listener.cancel()
                     continuation.resume(throwing: error)
