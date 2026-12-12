@@ -4617,3 +4617,162 @@ func TestMultiChainExpiryRequeryLeaderCancelAndStoreSaveRelease(t *testing.T) {
 		t.Fatalf("expected both tx-a and tx-b queried in order, got %v", queried)
 	}
 }
+
+func TestServerGracefulShutdownDrainsHealthzLongPollAndWebSockets(t *testing.T) {
+	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      "req-shutdown-drain",
+		Payload: dummyEnvelope(t, hostKey, "req-shutdown-drain", hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create request status %d", code)
+	}
+
+	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/host", hostToken)
+	defer hostConn.CloseNow()
+
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-shutdown-drain/ready", macToken, &pb.ReadyRequest{
+		DeviceId: macID,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("ready status %d", code)
+	}
+	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/app?attempt=1", macToken)
+	defer appConn.CloseNow()
+
+	// Start a 25s long-poll on GET /v1/requests; Shutdown must wake it immediately with 200.
+	longPollDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=25", nil)
+		req.Header.Set("Authorization", "Bearer "+macToken)
+		req.Header.Set("Accept", protocol.ContentTypeProtobuf)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			longPollDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		longPollDone <- resp.StatusCode
+	}()
+
+	hostClosed := make(chan error, 1)
+	go func() {
+		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _, err := hostConn.Read(readCtx)
+		hostClosed <- err
+	}()
+	appClosed := make(chan error, 1)
+	go func() {
+		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _, err := appConn.Read(readCtx)
+		appClosed <- err
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// /healthz returns 200 before shutdown.
+	healthBefore, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil || healthBefore.StatusCode != http.StatusOK {
+		t.Fatalf("expected /healthz 200 before shutdown, got resp=%+v err=%v", healthBefore, err)
+	}
+	_ = healthBefore.Body.Close()
+
+	// Initiate graceful drain.
+	srv.Shutdown()
+
+	// 1. /healthz immediately flips to 503 Service Unavailable.
+	healthAfter, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil || healthAfter.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected /healthz 503 after shutdown, got resp=%+v err=%v", healthAfter, err)
+	}
+	_ = healthAfter.Body.Close()
+
+	// 2. Active long-poll returns 200 promptly.
+	select {
+	case code := <-longPollDone:
+		if code != http.StatusOK {
+			t.Fatalf("expected long-poll to return 200 on drain, got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long-poll to drain on Shutdown")
+	}
+
+	// 3. Active host and app WebSockets receive 1001 Going Away.
+	for name, ch := range map[string]chan error{"host": hostClosed, "app": appClosed} {
+		select {
+		case err := <-ch:
+			if websocket.CloseStatus(err) != websocket.StatusGoingAway {
+				t.Fatalf("expected %s WS closed with StatusGoingAway (1001), got %v (%v)", name, websocket.CloseStatus(err), err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s WS close on Shutdown", name)
+		}
+	}
+
+	// 4. Ready lock was released back to PENDING so another relay instance can resume it.
+	var rec pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-shutdown-drain", hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected request returned to PENDING after Shutdown drain, got code=%d state=%v", code, rec.State)
+	}
+
+	// 5. New WebSocket upgrades are rejected with 503 during drain.
+	wsReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/req-shutdown-drain/host", nil)
+	wsReq.Header.Set("Authorization", "Bearer "+hostToken)
+	wsReq.Header.Set(protocol.HostNonceHeader, base64.RawURLEncoding.EncodeToString(randomSessionNonce(t)))
+	wsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for new host WS during drain, got %d", wsRec.Code)
+	}
+}
+
+type panicOnListDevicesStore struct {
+	*MemoryStore
+	panicVal string
+}
+
+func (s *panicOnListDevicesStore) ListDevicesAndHosts(_ context.Context, _ string) ([]*StoredDevice, []*StoredHost, error) {
+	panic(s.panicVal)
+}
+
+func TestServerPanicRecoveryMiddlewareReturnsProtobuf500WithoutLeakingSecrets(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	panicSecret := "https://secret-idp.example/oauth?code=super-secret-oauth-code"
+	store := &panicOnListDevicesStore{
+		MemoryStore: NewMemoryStore(),
+		panicVal:    panicSecret,
+	}
+	cfg := DefaultConfig()
+	cfg.EnableDevAuth = true
+	srv := NewServer(store, clk, &recordingNotifier{}, logger, cfg)
+
+	var devResp pb.DevSessionResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
+		UserId:             "user-panic",
+		ActiveSubscription: true,
+	}, &devResp); code != http.StatusOK {
+		t.Fatalf("dev session status %d", code)
+	}
+
+	var errResp pb.ErrorResponse
+	code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", devResp.SessionToken, nil, &errResp)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on panic, got %d", code)
+	}
+	if errResp.Code != pb.ErrorCode_ERROR_CODE_UNSPECIFIED || errResp.Message != "internal error" {
+		t.Fatalf("expected internal error protobuf response, got %+v", &errResp)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"event":"http_panic"`) || !strings.Contains(logs, `"/v1/devices"`) {
+		t.Fatalf("expected safe http_panic log entry, got: %s", logs)
+	}
+	if strings.Contains(logs, panicSecret) || strings.Contains(logs, devResp.SessionToken) {
+		t.Fatalf("panic log leaked sensitive value: %s", logs)
+	}
+}

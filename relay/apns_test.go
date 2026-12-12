@@ -451,3 +451,98 @@ func TestAPNsNotifier_TokenTTLClamping(t *testing.T) {
 		t.Fatalf("expected TokenTTL clamped to 60m, got %v", high.tokenTTL)
 	}
 }
+
+func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClockStepBack(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	_, esPEM := generateTestES256PEM(t)
+
+	// 1. 403 ExpiredProviderToken immediately rotates JWT and retries once to succeed.
+	var mu sync.Mutex
+	var authHeaders []string
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("authorization"))
+		attempt := len(authHeaders)
+		mu.Unlock()
+		if attempt == 1 {
+			clk.Advance(time.Second) // Ensure rotated JWT gets a distinct iat.
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"reason":"ExpiredProviderToken"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	notifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:            "dev.agent-access.AgentAccess",
+		TeamID:           "TEAM123456",
+		KeyID:            "APNSKEY123",
+		PrivateKeyPEM:    esPEM,
+		EndpointOverride: ts.URL,
+		TLSClientConfig:  testTLSConfigForServer(t, ts),
+		Clock:            clk,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier: %v", err)
+	}
+
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-retry"}}
+	notifier.NotifyMobilePush("user-1", "req-expired-jwt", devs)
+
+	mu.Lock()
+	gotHeaders := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(gotHeaders) != 2 {
+		t.Fatalf("expected single push to retry once on 403 ExpiredProviderToken, got %d requests", len(gotHeaders))
+	}
+	if gotHeaders[0] == gotHeaders[1] {
+		t.Fatal("expected rotated JWT on ExpiredProviderToken retry")
+	}
+
+	// 2. Backward NTP clock jump forces fresh JWT instead of reusing future-dated iat.
+	clk.Advance(-5 * time.Minute)
+	notifier.NotifyMobilePush("user-1", "req-clock-back", devs)
+	mu.Lock()
+	gotAfterClockBack := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(gotAfterClockBack) != 3 {
+		t.Fatalf("expected 3 total requests, got %d", len(gotAfterClockBack))
+	}
+	if gotAfterClockBack[2] == gotAfterClockBack[1] {
+		t.Fatal("expected backward clock jump to mint fresh JWT")
+	}
+
+	// 3. Transient transport error (e.g. stale HTTP/2 EOF) retries once and succeeds.
+	var rtAttempts int
+	rtClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			rtAttempts++
+			if rtAttempts == 1 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	rtNotifier, err := NewAPNsNotifier(APNsConfig{
+		Topic:         "dev.agent-access.AgentAccess",
+		TeamID:        "TEAM123456",
+		KeyID:         "APNSKEY123",
+		PrivateKeyPEM: esPEM,
+		HTTPClient:    rtClient,
+		Clock:         clk,
+	})
+	if err != nil {
+		t.Fatalf("NewAPNsNotifier rt: %v", err)
+	}
+	rtNotifier.NotifyMobilePush("user-1", "req-eof-retry", devs)
+	if rtAttempts != 2 {
+		t.Fatalf("expected 2 transport attempts (1 transient EOF + 1 successful retry), got %d", rtAttempts)
+	}
+}

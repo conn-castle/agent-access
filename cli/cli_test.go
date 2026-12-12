@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1545,5 +1546,435 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 	}
 	if !strings.Contains(string(logContent), "decrypt_start_frame_failed") {
 		t.Fatalf("expected decrypt_start_frame_failed in helper.log, got:\n%s", string(logContent))
+	}
+}
+
+func TestURLScannerOSC8WrappedURLsAndSplitEscapes(t *testing.T) {
+	sc := NewURLScanner()
+	sc.SetCols(80)
+
+	// 1. OSC-8 hyperlink with hidden URI (different visible label), split across chunks.
+	got1 := sc.Feed([]byte("Sign in: \x1b]8;;https://claude.ai/oauth/authorize?z=secret"))
+	if len(got1) != 0 {
+		t.Fatalf("expected incomplete OSC-8 sequence to be buffered, got %v", got1)
+	}
+	got2 := sc.Feed([]byte("123&scope=openid\x07Click here\x1b]8;;\x07\r\n"))
+	if len(got2) != 1 || got2[0] != "https://claude.ai/oauth/authorize?z=secret123&scope=openid" {
+		t.Fatalf("expected OSC-8 URI extracted, got %v", got2)
+	}
+
+	// 2. 80-column hard-wrapped 3-line OAuth URL with 2-space indent reassembles cleanly.
+	fullURL := "https://auth.example.com/oauth2/authorize?client_id=test-client-id-1234567890&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&state=abcdef0123456789abcdef0123456789&code_challenge=xyz123"
+	// Wrap across 80-col lines with 2-space indent (78 URL chars on lines 1 and 2, remainder on line 3).
+	line1 := "  " + fullURL[:78] + "\r\n"
+	line2 := "  " + fullURL[78:156] + "\r\n"
+	line3 := "  " + fullURL[156:] + "\r\n"
+	if got := sc.Feed([]byte(line1 + line2)); len(got) != 0 || !sc.HasPendingWrap() {
+		t.Fatalf("expected wrapped URL held across 80-col margin, got=%v pending=%v", got, sc.HasPendingWrap())
+	}
+	gotWrapped := sc.Feed([]byte(line3))
+	if len(gotWrapped) != 1 || gotWrapped[0] != fullURL {
+		t.Fatalf("expected reassembled wrapped URL %q, got %v", fullURL, gotWrapped)
+	}
+	if sc.HasPendingWrap() {
+		t.Fatal("expected pending wrap cleared after short final line")
+	}
+
+	// 3. Short URL followed immediately by prose (muse login layout) must NOT join next line.
+	museChunk := "Open this page to sign in:\r\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\r\nconfirm this code matches:\r\n  ABCD-EFGH\r\n"
+	gotMuse := sc.Feed([]byte(museChunk))
+	if len(gotMuse) != 1 || gotMuse[0] != "https://auth.meta.com/oauth/device/?code=ABCD-EFGH" {
+		t.Fatalf("expected muse short URL uncorrupted, got %v", gotMuse)
+	}
+
+	// 4. Split CSI + 2-byte ESC sequences (\x1b7 / \x1b8) stripped without leaking garbage into URL.
+	if got := sc.Feed([]byte("\x1b7\x1b[38;2;92;")); len(got) != 0 {
+		t.Fatalf("expected incomplete CSI buffered, got %v", got)
+	}
+	gotSplit := sc.Feed([]byte("217;230mhttps://example.org/ok\x1b[0m\x1b8\r\n"))
+	if len(gotSplit) != 1 || gotSplit[0] != "https://example.org/ok" {
+		t.Fatalf("expected clean URL after split CSI and 2-byte ESC, got %v", gotSplit)
+	}
+}
+
+func TestRunAttemptAnswersPTYQueriesAndCleansUpGrandchildProcessGroup(t *testing.T) {
+	t.Run("answers_termenv_and_survey_dsr_queries", func(t *testing.T) {
+		// Reproduces gh auth login (termenv + survey) sending OSC 11 + DSR \x1b[6n
+		// and bottom-right size probe \x1b7\x1b[999;999f\x1b[6n on /dev/tty.
+		script := `
+stty -echo raw 2>/dev/null || true
+printf '\033]11;?\033\\\033[6n'
+r1=""
+while IFS= read -r -n1 ch; do
+  r1="$r1$ch"
+  [ "$ch" = "R" ] && break
+done
+printf '\0337\033[999;999f\033[6n'
+r2=""
+while IFS= read -r -n1 ch; do
+  r2="$r2$ch"
+  [ "$ch" = "R" ] && break
+done
+stty sane 2>/dev/null || true
+printf 'R1=%s R2=%s\n' "${r1#*[}" "${r2#*[}"
+read -r answer
+printf 'ANS=%s https://github.com/login/device\n' "$answer"
+`
+		hostKey := bytes.Repeat([]byte{0x51}, e2ee.KeySize)
+		const reqID = "req-pty-dsr"
+		const hostID = "host-pty-dsr"
+		payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+			Command:   []string{"/bin/bash", "-c", script},
+			Reason:    "verify PTY DSR query responder",
+			Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+			Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+			HostName:  "dev",
+		})
+		if err != nil {
+			t.Fatalf("SealRequestPayload: %v", err)
+		}
+
+		var stateMu sync.Mutex
+		state := pb.RequestState_REQUEST_STATE_PENDING
+		var outputBuf bytes.Buffer
+		var capturedURLs []string
+		var exitCode atomic.Int32
+		exitCode.Store(-1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/requests/"+reqID {
+				stateMu.Lock()
+				st := state
+				stateMu.Unlock()
+				rec := validTestRecord(reqID, st)
+				rec.HostId = hostID
+				rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+				rec.Payload = payload
+				raw, _ := proto.Marshal(rec)
+				w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+				_, _ = w.Write(raw)
+				return
+			}
+			if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
+				hostNonce, err := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
+				if err != nil || len(hostNonce) != protocol.SessionNonceSize {
+					http.Error(w, "invalid host nonce", http.StatusBadRequest)
+					return
+				}
+				appNonce := make([]byte, protocol.SessionNonceSize)
+				_, _ = rand.Read(appNonce)
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+
+				appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+				if err != nil {
+					t.Errorf("NewSessionCipher: %v", err)
+					return
+				}
+				startWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				rawStart, _ := proto.Marshal(startWF)
+				_ = conn.Write(r.Context(), websocket.MessageBinary, rawStart)
+
+				sentStdin := false
+				for {
+					_, data, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					var wf pb.WireFrame
+					if err := proto.Unmarshal(data, &wf); err != nil {
+						return
+					}
+					frame, err := appCipher.Open(&wf)
+					if err != nil {
+						t.Errorf("appCipher.Open: %v", err)
+						return
+					}
+					switch p := frame.Payload.(type) {
+					case *pb.SessionFrame_TerminalOutput:
+						outputBuf.Write(p.TerminalOutput.Data)
+						if !sentStdin && strings.Contains(outputBuf.String(), "R2=24;80R") {
+							sentStdin = true
+							stdinWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("Y\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+							rawIn, _ := proto.Marshal(stdinWF)
+							_ = conn.Write(r.Context(), websocket.MessageBinary, rawIn)
+						}
+					case *pb.SessionFrame_CapturedUrl:
+						capturedURLs = append(capturedURLs, p.CapturedUrl.Url)
+					case *pb.SessionFrame_CommandExited:
+						exitCode.Store(p.CommandExited.ExitCode)
+						stateMu.Lock()
+						state = pb.RequestState_REQUEST_STATE_COMPLETED
+						stateMu.Unlock()
+						_ = conn.Close(websocket.StatusNormalClosure, "completed")
+						return
+					}
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cfgDir := t.TempDir()
+		t.Setenv(EnvConfigDir, cfgDir)
+		cfg := &HostConfig{
+			RelayURL:      srv.URL,
+			HostID:        hostID,
+			HostName:      "dev",
+			HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+			HostToken:     "host-tok",
+			UserID:        "user-test",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := RunHelper(ctx, cfg, reqID); err != nil {
+			t.Fatalf("RunHelper: %v", err)
+		}
+		out := outputBuf.String()
+		if exitCode.Load() != 0 {
+			t.Fatalf("expected exit 0, got %d (output=%q)", exitCode.Load(), out)
+		}
+		if !strings.Contains(out, "R1=1;1R R2=24;80R") || !strings.Contains(out, "ANS=Y") {
+			t.Fatalf("expected DSR responses and stdin delivery, got output=%q", out)
+		}
+		if len(capturedURLs) != 1 || capturedURLs[0] != "https://github.com/login/device" {
+			t.Fatalf("expected captured device URL, got %v", capturedURLs)
+		}
+	})
+
+	t.Run("abort_kills_sigterm_ignoring_parent_and_grandchild", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+		script := fmt.Sprintf(`
+trap '' TERM
+sleep 60 &
+echo $! > %q
+echo READY
+sleep 60
+`, pidFile)
+
+		hostKey := bytes.Repeat([]byte{0x52}, e2ee.KeySize)
+		const reqID = "req-pty-pgid"
+		const hostID = "host-pty-pgid"
+		payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+			Command:   []string{"/bin/sh", "-c", script},
+			Reason:    "verify process group cleanup on abort",
+			Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+			Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+			HostName:  "dev",
+		})
+		if err != nil {
+			t.Fatalf("SealRequestPayload: %v", err)
+		}
+
+		var stateMu sync.Mutex
+		state := pb.RequestState_REQUEST_STATE_PENDING
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/requests/"+reqID {
+				stateMu.Lock()
+				st := state
+				stateMu.Unlock()
+				rec := validTestRecord(reqID, st)
+				rec.HostId = hostID
+				rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+				rec.Payload = payload
+				raw, _ := proto.Marshal(rec)
+				w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+				_, _ = w.Write(raw)
+				return
+			}
+			if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
+				hostNonce, _ := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
+				appNonce := make([]byte, protocol.SessionNonceSize)
+				_, _ = rand.Read(appNonce)
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+
+				appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+				if err != nil {
+					t.Errorf("NewSessionCipher: %v", err)
+					return
+				}
+				startWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				rawStart, _ := proto.Marshal(startWF)
+				_ = conn.Write(r.Context(), websocket.MessageBinary, rawStart)
+
+				aborted := false
+				for {
+					_, data, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					var wf pb.WireFrame
+					if proto.Unmarshal(data, &wf) != nil {
+						return
+					}
+					frame, err := appCipher.Open(&wf)
+					if err != nil {
+						t.Errorf("appCipher.Open: %v", err)
+						return
+					}
+					switch p := frame.Payload.(type) {
+					case *pb.SessionFrame_TerminalOutput:
+						if !aborted && strings.Contains(string(p.TerminalOutput.Data), "READY") {
+							aborted = true
+							abortWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_AbortAttempt{AbortAttempt: &pb.AbortAttempt{Reason: "test abort"}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+							rawAbort, _ := proto.Marshal(abortWF)
+							_ = conn.Write(r.Context(), websocket.MessageBinary, rawAbort)
+						}
+					case *pb.SessionFrame_CommandExited:
+						stateMu.Lock()
+						state = pb.RequestState_REQUEST_STATE_CANCELLED
+						stateMu.Unlock()
+						_ = conn.Close(protocol.CloseCodeRequestTerminal, "cancelled")
+						return
+					}
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cfgDir := t.TempDir()
+		t.Setenv(EnvConfigDir, cfgDir)
+		cfg := &HostConfig{
+			RelayURL:      srv.URL,
+			HostID:        hostID,
+			HostName:      "dev",
+			HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+			HostToken:     "host-tok",
+			UserID:        "user-test",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := RunHelper(ctx, cfg, reqID); err != nil {
+			t.Fatalf("RunHelper: %v", err)
+		}
+
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("read grandchild pid: %v", err)
+		}
+		gcPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || gcPID <= 0 {
+			t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), err)
+		}
+		// Grandchild in the child process group MUST be dead after abort completes.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(gcPID, 0); errors.Is(err, syscall.ESRCH) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = syscall.Kill(gcPID, syscall.SIGKILL)
+		t.Fatalf("grandchild pid %d survived AbortAttempt process group cleanup", gcPID)
+	})
+}
+
+func TestReplayLoopbackStripsHopByHopHeaders(t *testing.T) {
+	// Use a raw TCP listener so the server emits a literal Connection header
+	// nominating X-Resp-Hop (Go's net/http server rewrites Connection on
+	// DisableKeepAlives requests before writing to the wire).
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	rawReqCh := make(chan string, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		n, _ := conn.Read(buf)
+		rawReqCh <- string(buf[:n])
+		_, _ = conn.Write([]byte(
+			"HTTP/1.1 302 Found\r\n" +
+				"Connection: Keep-Alive, X-Resp-Hop\r\n" +
+				"Keep-Alive: timeout=5\r\n" +
+				"X-Resp-Hop: drop-me\r\n" +
+				"Location: https://auth.example.com/done\r\n" +
+				"Content-Length: 8\r\n\r\nredirect",
+		))
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	resp := ReplayLoopbackHTTP(context.Background(), &pb.LoopbackHTTPRequest{
+		CorrelationId: "c-hop",
+		Port:          uint32(port),
+		Method:        "GET",
+		PathAndQuery:  "/callback?code=1",
+		HostHeader:    fmt.Sprintf("127.0.0.1:%d", port),
+		Headers: []*pb.HTTPHeader{
+			{Name: "Connection", Value: "X-Custom-Hop, Keep-Alive"},
+			{Name: "X-Custom-Hop", Value: "should-strip"},
+			{Name: "Proxy-Connection", Value: "keep-alive"},
+			{Name: "X-Keep", Value: "preserved"},
+		},
+	})
+	if resp.ErrorMessage != "" || resp.StatusCode != http.StatusFound {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	rawReq := <-rawReqCh
+	if strings.Contains(strings.ToLower(rawReq), "x-custom-hop") || strings.Contains(strings.ToLower(rawReq), "proxy-connection") {
+		t.Fatalf("expected hop-by-hop request headers stripped, got raw request:\n%s", rawReq)
+	}
+	if !strings.Contains(rawReq, "X-Keep: preserved") {
+		t.Fatalf("expected normal request header preserved, got raw request:\n%s", rawReq)
+	}
+	var gotLocation bool
+	for _, h := range resp.Headers {
+		lower := strings.ToLower(h.Name)
+		if lower == "connection" || lower == "keep-alive" || lower == "x-resp-hop" {
+			t.Fatalf("expected hop-by-hop response header %q stripped, got %+v", h.Name, resp.Headers)
+		}
+		if lower == "location" && h.Value == "https://auth.example.com/done" {
+			gotLocation = true
+		}
+	}
+	if !gotLocation {
+		t.Fatalf("expected Location response header preserved, got %+v", resp.Headers)
+	}
+}
+
+func TestWaitCommandHandlesExpiredError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		raw, _ := proto.Marshal(&pb.ErrorResponse{
+			Code:    pb.ErrorCode_ERROR_CODE_EXPIRED,
+			Message: "request expired",
+		})
+		w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv(EnvConfigDir, cfgDir)
+	if err := SaveConfig(&HostConfig{
+		RelayURL:      srv.URL,
+		HostID:        "host-1",
+		HostName:      "dev",
+		HostKeyBase64: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, e2ee.KeySize)),
+		HostToken:     "tok",
+		UserID:        "user-1",
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), []string{"wait", "req-expired"}, &out, &errBuf)
+	if code != 0 || strings.TrimSpace(out.String()) != "expired" {
+		t.Fatalf("expected exit=0 stdout=expired, got exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }

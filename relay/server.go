@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -9,12 +10,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/conn-castle/agent-access/internal/e2ee"
 	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
@@ -122,6 +125,9 @@ type Server struct {
 
 	requeryMu       sync.Mutex
 	requeryInFlight map[string]*requeryCall
+
+	shutdownOnce sync.Once
+	shuttingDown chan struct{}
 }
 
 func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger, cfg Config) *Server {
@@ -188,6 +194,7 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		mux:              http.NewServeMux(),
 		userWaiters:      make(map[string]map[chan struct{}]struct{}),
 		requeryInFlight:  make(map[string]*requeryCall),
+		shuttingDown:     make(chan struct{}),
 	}
 	s.hub = newSessionHub(func(reqID string, attempt uint32) {
 		if released, err := store.ReleaseReadyLock(context.Background(), reqID, attempt, clock.Now()); err == nil && released != nil {
@@ -209,7 +216,86 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	return s
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler {
+	return s.recoverMiddleware(s.mux)
+}
+
+// Shutdown initiates graceful drain for ECS/rolling deploys: marks /healthz
+// unhealthy, wakes all active long-poll handlers to return current state
+// cleanly, and closes live WebSocket sessions with 1001 Going Away.
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		close(s.shuttingDown)
+		s.hub.CloseAll(websocket.StatusGoingAway, "server shutting down")
+	})
+}
+
+func (s *Server) isShuttingDown() bool {
+	select {
+	case <-s.shuttingDown:
+		return true
+	default:
+		return false
+	}
+}
+
+type statusTrackingWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+	hijacked    bool
+}
+
+func (w *statusTrackingWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusTrackingWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusTrackingWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *statusTrackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hj.Hijack()
+	if err == nil {
+		w.hijacked = true
+	}
+	return conn, rw, err
+}
+
+func (w *statusTrackingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &statusTrackingWriter{ResponseWriter: w}
+		defer func() {
+			if rec := recover(); rec != nil {
+				// Log only safe routing metadata; never log auth headers, tokens, or payloads.
+				s.logger.Error("recovered http handler panic",
+					slog.String("event", "http_panic"),
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path),
+				)
+				if !tw.wroteHeader && !tw.hijacked {
+					s.writeError(tw, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_UNSPECIFIED, "internal error")
+				}
+			}
+		}()
+		next.ServeHTTP(tw, r)
+	})
+}
 
 // StepScheduler runs one deterministic scheduler tick (also invoked periodically
 // by RunScheduler).
@@ -233,6 +319,11 @@ func (s *Server) RunScheduler(ctx context.Context) {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if s.isShuttingDown() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("draining\n"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
@@ -1412,6 +1503,14 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, prin
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.shuttingDown:
+			cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
+			return
 		case <-timer.C:
 			cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
 			if err != nil {
@@ -1486,6 +1585,12 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, princi
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shuttingDown:
+			rec, ok = fetch()
+			if ok {
+				s.writeProto(w, http.StatusOK, rec)
+			}
 			return
 		case <-timer.C:
 			rec, ok = fetch()

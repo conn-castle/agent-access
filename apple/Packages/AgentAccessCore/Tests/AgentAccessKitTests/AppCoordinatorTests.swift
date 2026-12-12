@@ -1736,3 +1736,119 @@ private func makeCoordinator(
     #expect(try keychain.loadDeviceID(relayOrigin: origin2) == nil)
     #expect(try keychain.loadUserID(relayOrigin: origin2) == nil)
 }
+
+@Test func ansiURLScannerAndTerminalBufferHandleOSC8WrappedURLsAndSpinners() throws {
+    let scanner = ANSIURLScanner()
+    scanner.setCols(80)
+
+    // 1. OSC-8 hyperlink with hidden URI split across chunks.
+    #expect(scanner.feed("Open \u{1B}]8;;https://claude.ai/oauth/authorize?z=tok").isEmpty)
+    let oscURLs = scanner.feed("123\u{07}Sign In\u{1B}]8;;\u{07}\r\n")
+    #expect(oscURLs.map(\.absoluteString) == ["https://claude.ai/oauth/authorize?z=tok123"])
+
+    // 2. 80-column hard-wrapped 3-line OAuth URL with 2-space indent.
+    let fullURL = "https://auth.example.com/oauth2/authorize?client_id=test-client-id-1234567890&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&state=abcdef0123456789abcdef0123456789&code_challenge=xyz123"
+    let idx1 = fullURL.index(fullURL.startIndex, offsetBy: 78)
+    let idx2 = fullURL.index(idx1, offsetBy: 78)
+    let line1 = "  " + String(fullURL[..<idx1]) + "\r\n"
+    let line2 = "  " + String(fullURL[idx1..<idx2]) + "\r\n"
+    let line3 = "  " + String(fullURL[idx2...]) + "\r\n"
+    #expect(scanner.feed(line1 + line2).isEmpty)
+    #expect(scanner.hasPendingWrap == true)
+    let wrappedURLs = scanner.feed(line3)
+    #expect(wrappedURLs.map(\.absoluteString) == [fullURL])
+    #expect(scanner.hasPendingWrap == false)
+
+    // 3. Short URL followed immediately by prose (muse layout) must not join lines.
+    let museURLs = scanner.feed("Open this page:\r\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\r\nconfirm this code matches:\r\n")
+    #expect(museURLs.map(\.absoluteString) == ["https://auth.meta.com/oauth/device/?code=ABCD-EFGH"])
+
+    // 4. TerminalTextBuffer strips ANSI/OSC, collapses \r\x1b[2K braille spinner updates, and enforces maxBytes.
+    let buffer = TerminalTextBuffer(maxBytes: 1024)
+    buffer.append("\u{1B}[32mStarting auth...\u{1B}[0m\r\n")
+    buffer.append("\r\u{1B}[2K\u{1B}[32m⠋\u{1B}[0m \u{1B}[38;2;92;")
+    buffer.append("217;230mWaiting for browser... 1s\u{1B}[0m")
+    buffer.append("\r\u{1B}[2K\u{1B}[32m⠙\u{1B}[0m \u{1B}[38;2;92;217;230mWaiting for browser... 2s\u{1B}[0m")
+    #expect(buffer.text == "Starting auth...\n⠙ Waiting for browser... 2s")
+    #expect(!buffer.text.contains("\u{1B}"))
+    #expect(!buffer.text.contains("1s"))
+
+    // Overflowing maxBytes trims oldest lines while staying bounded.
+    for i in 0..<100 {
+        buffer.append("\nline-\(i)-" + String(repeating: "x", count: 32))
+    }
+    #expect(buffer.text.utf8.count <= 1024)
+    #expect(buffer.text.contains("line-99-"))
+}
+
+@Test @MainActor func capturedLinkPrioritizationOrdersExternalLoopbackOAuthFirst() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let hostID = "host-prio"
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-prio", hostID: hostID)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x33, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try await coordinator.startReady(requestID: "req-prio")
+
+    let sent = socket.allSentFrames()
+    let appNonce = try #require(sent.first?.appNonce)
+    let hostSendCipher = try SessionCipher(
+        hostKey: hostKey,
+        requestID: "req-prio",
+        attempt: 1,
+        sendDirection: .hostToApp,
+        hostNonce: hostNonce,
+        appNonce: appNonce
+    )
+
+    // 1. Direct localhost noise (like codex) arrives first.
+    var term = Agentaccess_V1_TerminalOutput()
+    term.data = Data("Listening on http://localhost:1455.\r\nManual: \u{1B}]8;;https://claude.ai/oauth/authorize?z=manual\u{07}click\u{1B}]8;;\u{07}\r\n".utf8)
+    var f1 = Agentaccess_V1_SessionFrame()
+    f1.payload = .terminalOutput(term)
+    socket.pushInbound(try hostSendCipher.seal(f1))
+
+    // 2. Real loopback OAuth URL arrives via shim afterwards (like claude).
+    var cap = Agentaccess_V1_CapturedURL()
+    cap.url = "https://claude.com/cai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=abc"
+    cap.source = "shim"
+    var f2 = Agentaccess_V1_SessionFrame()
+    f2.payload = .capturedURL(cap)
+    socket.pushInbound(try hostSendCipher.seal(f2))
+
+    for _ in 0..<40 where (coordinator.activeSession?.links.count ?? 0) < 3 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    let links = try #require(coordinator.activeSession?.links)
+    #expect(links.count == 3)
+    #expect(links[0].url.absoluteString == cap.url)
+    #expect(links[1].url.absoluteString == "https://claude.ai/oauth/authorize?z=manual")
+    #expect(links[2].url.absoluteString == "http://localhost:1455")
+
+    await coordinator.abortActiveSession()
+}

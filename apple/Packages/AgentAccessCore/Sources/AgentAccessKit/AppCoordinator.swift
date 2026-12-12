@@ -85,8 +85,10 @@ public final class AppCoordinator {
     private var activeCipher: SessionCipher?
     private var activeFrameSender: SessionFrameSender?
     private var activeScanner: ANSIURLScanner?
+    private var activeTerminalBuffer: TerminalTextBuffer?
     private var activeSessionInstanceID: UUID?
     private var sessionReceiveTask: Task<Void, Never>?
+    private var urlWrapFlushTask: Task<Void, Never>?
     private var testSessionTask: Task<Void, Never>?
     private var transactionListenerTask: Task<Void, Never>?
     private var pendingLoopbackResponses: [String: PendingLoopback] = [:]
@@ -637,7 +639,10 @@ public final class AppCoordinator {
             self.activeSocket = socket
             self.activeCipher = cipher
             self.activeFrameSender = sender
-            self.activeScanner = ANSIURLScanner()
+            let scanner = ANSIURLScanner()
+            scanner.setCols(Int(cols))
+            self.activeScanner = scanner
+            self.activeTerminalBuffer = TerminalTextBuffer()
             self.activeSession = ActiveLiveSession(
                 request: inProgressRequest,
                 attempt: attempt,
@@ -667,6 +672,9 @@ public final class AppCoordinator {
                 activeCipher = nil
                 activeFrameSender = nil
                 activeScanner = nil
+                activeTerminalBuffer = nil
+                urlWrapFlushTask?.cancel()
+                urlWrapFlushTask = nil
                 activeSession = nil
                 activeSessionInstanceID = nil
                 isStartingSession = false
@@ -742,10 +750,13 @@ public final class AppCoordinator {
 
         sessionReceiveTask?.cancel()
         sessionReceiveTask = nil
+        urlWrapFlushTask?.cancel()
+        urlWrapFlushTask = nil
         activeSocket = nil
         activeCipher = nil
         activeFrameSender = nil
         activeScanner = nil
+        activeTerminalBuffer = nil
         activeSessionInstanceID = nil
         isStartingSession = false
         cancelPendingLoopbackContinuations(
@@ -1010,12 +1021,19 @@ public final class AppCoordinator {
 
         switch frame.payload {
         case .terminalOutput(let output):
-            let chunk = String(decoding: output.data, as: UTF8.self)
-            activeSession?.terminalText += chunk
-            if let urls = activeScanner?.feed(output.data) {
+            if let buffer = activeTerminalBuffer {
+                buffer.append(output.data)
+                activeSession?.terminalText = buffer.text
+            } else {
+                let chunk = String(decoding: output.data, as: UTF8.self)
+                activeSession?.terminalText += chunk
+            }
+            if let scanner = activeScanner {
+                let urls = scanner.feed(output.data)
                 for url in urls {
                     appendCapturedLink(url: url, source: "terminal", sessionInstanceID: sessionInstanceID)
                 }
+                scheduleWrapFlushIfNeeded(scanner: scanner, sessionInstanceID: sessionInstanceID)
             }
         case .capturedURL(let captured):
             activeScanner?.markSeen(captured.url)
@@ -1081,6 +1099,9 @@ public final class AppCoordinator {
         activeSocket = nil
         activeCipher = nil
         activeScanner = nil
+        activeTerminalBuffer = nil
+        urlWrapFlushTask?.cancel()
+        urlWrapFlushTask = nil
         sessionReceiveTask?.cancel()
         sessionReceiveTask = nil
         if clearSessionInstanceID {
@@ -1096,6 +1117,8 @@ public final class AppCoordinator {
     ) async {
         sessionReceiveTask?.cancel()
         sessionReceiveTask = nil
+        urlWrapFlushTask?.cancel()
+        urlWrapFlushTask = nil
         testSessionTask?.cancel()
         testSessionTask = nil
         if let sender = activeFrameSender {
@@ -1106,6 +1129,7 @@ public final class AppCoordinator {
         activeSocket = nil
         activeCipher = nil
         activeScanner = nil
+        activeTerminalBuffer = nil
         activeSession = nil
         activeSessionInstanceID = nil
         isStartingSession = false
@@ -1121,13 +1145,41 @@ public final class AppCoordinator {
         }
     }
 
+    private func scheduleWrapFlushIfNeeded(scanner: ANSIURLScanner, sessionInstanceID: UUID) {
+        urlWrapFlushTask?.cancel()
+        urlWrapFlushTask = nil
+        guard scanner.hasPendingWrap else { return }
+        urlWrapFlushTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.activeSessionInstanceID == sessionInstanceID else { return }
+            self.urlWrapFlushTask = nil
+            for url in scanner.flushPendingWrap() {
+                self.appendCapturedLink(url: url, source: "terminal", sessionInstanceID: sessionInstanceID)
+            }
+        }
+    }
+
     private func appendCapturedLink(url: URL, source: String, sessionInstanceID: UUID) {
         guard activeSessionInstanceID == sessionInstanceID,
-              activeSession != nil else { return }
-        if activeSession?.links.contains(where: { $0.url == url }) == true {
+              var session = activeSession else { return }
+        if session.links.contains(where: { $0.url == url }) {
             return
         }
-        activeSession?.links.append(CapturedLink(url: url, source: source))
+        let link = CapturedLink(url: url, source: source)
+        // Insert at the end of its priority tier so external loopback OAuth URLs
+        // appear ahead of manual paste links and direct http://localhost noise.
+        if let insertIdx = session.links.firstIndex(where: { $0.priorityRank > link.priorityRank }) {
+            session.links.insert(link, at: insertIdx)
+        } else {
+            session.links.append(link)
+        }
+        activeSession = session
     }
 
     private func updateRequestInList(_ request: DecryptedRequest) {
@@ -1240,6 +1292,8 @@ public final class AppCoordinator {
         if oldOrigin != newOrigin {
             sessionReceiveTask?.cancel()
             sessionReceiveTask = nil
+            urlWrapFlushTask?.cancel()
+            urlWrapFlushTask = nil
             testSessionTask?.cancel()
             testSessionTask = nil
             if let sender = activeFrameSender {
@@ -1252,6 +1306,7 @@ public final class AppCoordinator {
             activeSocket = nil
             activeCipher = nil
             activeScanner = nil
+            activeTerminalBuffer = nil
             activeSession = nil
             activeSessionInstanceID = nil
             isStartingSession = false

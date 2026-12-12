@@ -300,7 +300,10 @@ func (c *Client) DialHostSession(ctx context.Context, reqID string, hostNonce []
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/v1/sessions/" + url.PathEscape(reqID) + "/host"
 
-	conn, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
+	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelDial()
+
+	conn, resp, err := websocket.Dial(dialCtx, u.String(), &websocket.DialOptions{
 		HTTPClient: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse

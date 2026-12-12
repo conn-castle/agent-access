@@ -108,7 +108,12 @@ func NewRealAppStoreVerifier(cfg AppStoreConfig) (*RealAppStoreVerifier, error) 
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	clock := cfg.Clock
 	if clock == nil {

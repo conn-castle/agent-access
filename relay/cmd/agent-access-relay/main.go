@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -276,19 +277,32 @@ func main() {
 
 	listenAddr := resolveListenAddr(*addr, addrExplicit, os.Getenv)
 	srv := relay.NewServer(rt.store, relay.RealClock{}, rt.notifier, logger, rt.cfg)
-	go srv.RunScheduler(ctx)
+	var schedulerWG sync.WaitGroup
+	schedulerWG.Add(1)
+	go func() {
+		defer schedulerWG.Done()
+		srv.RunScheduler(ctx)
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		logger.Info("agent-access relay draining")
+		srv.Shutdown()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer shutdownCancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("relay graceful shutdown timed out", slog.String("error", err.Error()))
+		}
 	}()
 
 	logger.Info("agent-access relay listening",
@@ -297,8 +311,13 @@ func main() {
 		slog.Bool("production", rt.isProd),
 		slog.Bool("dynamodb_enabled", rt.ddbTable != ""),
 	)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		cancel()
+		<-shutdownDone
+		schedulerWG.Wait()
 		logger.Error("relay server failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
+	<-shutdownDone
+	schedulerWG.Wait()
 }

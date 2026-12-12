@@ -147,6 +147,9 @@ func NewAPNsNotifier(cfg APNsConfig) (*APNsNotifier, error) {
 		httpClient = &http.Client{
 			Timeout:   apnsRequestTimeout,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 
@@ -199,12 +202,12 @@ func (n *APNsNotifier) NotifyMobilePush(userID, requestID string, mobileDevices 
 
 	n.recordTargets(requestID, targets)
 
-	ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
-	defer cancel()
-
 	collapseID := apnsCollapseID(requestID)
 	for _, target := range targets {
-		if err := n.sendPush(ctx, target, "alert", "10", collapseID, apnsAlertPayloadBytes); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
+		err := n.sendPush(ctx, target, "alert", "10", collapseID, apnsAlertPayloadBytes)
+		cancel()
+		if err != nil {
 			n.logger.Warn("apns push failed",
 				slog.String("event", "apns_error"),
 				slog.String("user_id", userID),
@@ -224,12 +227,12 @@ func (n *APNsNotifier) ClearNotifications(userID, requestID string) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
-	defer cancel()
-
 	collapseID := apnsCollapseID(requestID)
 	for _, target := range targets {
-		if err := n.sendPush(ctx, target, "background", "5", collapseID, apnsClearPayloadBytes); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
+		err := n.sendPush(ctx, target, "background", "5", collapseID, apnsClearPayloadBytes)
+		cancel()
+		if err != nil {
 			n.logger.Warn("apns clear notification failed",
 				slog.String("event", "apns_error"),
 				slog.String("user_id", userID),
@@ -258,65 +261,75 @@ func (n *APNsNotifier) sendPush(
 		return errors.New("invalid apns device token format")
 	}
 
-	jwtToken, err := n.providerJWT()
-	if err != nil {
-		return err
-	}
-
 	reqURL := n.endpoint + "/3/device/" + url.PathEscape(target.token)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
-	if err != nil {
-		return sanitizeAPNsRequestError(err, target.token)
-	}
-	req.Header.Set("authorization", "bearer "+jwtToken)
-	req.Header.Set("apns-topic", n.topic)
-	req.Header.Set("apns-push-type", pushType)
-	req.Header.Set("apns-priority", priority)
-	req.Header.Set("apns-collapse-id", collapseID)
-	req.Header.Set("content-type", "application/json")
-
-	resp, err := n.httpClient.Do(req)
-	if err != nil {
-		return sanitizeAPNsRequestError(err, target.token)
-	}
-	body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
-	_ = resp.Body.Close()
-	if readErr != nil {
-		return sanitizeAPNsRequestError(readErr, target.token)
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
-	}
-
-	var apnsErr struct {
-		Reason    string `json:"reason"`
-		Timestamp int64  `json:"timestamp"`
-	}
-	_ = json.Unmarshal(body, &apnsErr)
-	reason := strings.TrimSpace(apnsErr.Reason)
-
-	switch {
-	case resp.StatusCode == http.StatusGone:
-		if n.onUnregistered != nil {
-			n.onUnregistered(ctx, target.userID, target.deviceID, target.token, target.apnsGen, apnsErr.Timestamp)
+	for attempt := 0; attempt < 2; attempt++ {
+		jwtToken, err := n.providerJWT()
+		if err != nil {
+			return err
 		}
-	case resp.StatusCode == http.StatusBadRequest && reason == "BadDeviceToken":
-		n.logger.Warn("apns rejected device token",
-			slog.String("event", "apns_error"),
-			slog.String("reason", "bad_device_token"),
-			slog.Int("status", resp.StatusCode),
-			slog.String("device_id", target.deviceID),
-		)
-	case resp.StatusCode == http.StatusForbidden && reason == "ExpiredProviderToken":
-		n.invalidateJWT(jwtToken, 0)
-	case resp.StatusCode == http.StatusForbidden && reason == "InvalidProviderToken":
-		n.invalidateJWT(jwtToken, minAPNsTokenTTL)
-	}
 
-	if reason != "" {
-		return errors.New("apns status " + http.StatusText(resp.StatusCode) + ": " + reason)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
+		if err != nil {
+			return sanitizeAPNsRequestError(err, target.token)
+		}
+		req.Header.Set("authorization", "bearer "+jwtToken)
+		req.Header.Set("apns-topic", n.topic)
+		req.Header.Set("apns-push-type", pushType)
+		req.Header.Set("apns-priority", priority)
+		req.Header.Set("apns-collapse-id", collapseID)
+		req.Header.Set("content-type", "application/json")
+
+		resp, err := n.httpClient.Do(req)
+		if err != nil {
+			if attempt == 0 && ctx.Err() == nil {
+				n.httpClient.CloseIdleConnections()
+				continue
+			}
+			return sanitizeAPNsRequestError(err, target.token)
+		}
+		body, readErr := readBoundedBody(resp.Body, maxAppleHTTPBodyBytes)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return sanitizeAPNsRequestError(readErr, target.token)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+
+		var apnsErr struct {
+			Reason    string `json:"reason"`
+			Timestamp int64  `json:"timestamp"`
+		}
+		_ = json.Unmarshal(body, &apnsErr)
+		reason := strings.TrimSpace(apnsErr.Reason)
+
+		switch {
+		case resp.StatusCode == http.StatusGone:
+			if n.onUnregistered != nil {
+				n.onUnregistered(ctx, target.userID, target.deviceID, target.token, target.apnsGen, apnsErr.Timestamp)
+			}
+		case resp.StatusCode == http.StatusBadRequest && reason == "BadDeviceToken":
+			n.logger.Warn("apns rejected device token",
+				slog.String("event", "apns_error"),
+				slog.String("reason", "bad_device_token"),
+				slog.Int("status", resp.StatusCode),
+				slog.String("device_id", target.deviceID),
+			)
+		case resp.StatusCode == http.StatusForbidden && reason == "ExpiredProviderToken":
+			n.invalidateJWT(jwtToken, 0)
+			if attempt == 0 && ctx.Err() == nil {
+				continue
+			}
+		case resp.StatusCode == http.StatusForbidden && reason == "InvalidProviderToken":
+			n.invalidateJWT(jwtToken, minAPNsTokenTTL)
+		}
+
+		if reason != "" {
+			return errors.New("apns status " + http.StatusText(resp.StatusCode) + ": " + reason)
+		}
+		return errors.New("apns status " + http.StatusText(resp.StatusCode))
 	}
-	return errors.New("apns status " + http.StatusText(resp.StatusCode))
+	return errors.New("apns send failed")
 }
 
 func (n *APNsNotifier) providerJWT() (string, error) {
@@ -325,7 +338,7 @@ func (n *APNsNotifier) providerJWT() (string, error) {
 	n.jwtMu.Lock()
 	defer n.jwtMu.Unlock()
 
-	if n.cachedJWT != "" && now.Before(n.jwtIssuedAt.Add(n.tokenTTL)) {
+	if n.cachedJWT != "" && !now.Before(n.jwtIssuedAt) && now.Before(n.jwtIssuedAt.Add(n.tokenTTL)) {
 		return n.cachedJWT, nil
 	}
 
@@ -359,7 +372,7 @@ func (n *APNsNotifier) invalidateJWT(sentJWT string, minAge time.Duration) {
 	if n.cachedJWT == "" || n.cachedJWT != sentJWT {
 		return
 	}
-	if minAge > 0 && now.Before(n.jwtIssuedAt.Add(minAge)) {
+	if minAge > 0 && !now.Before(n.jwtIssuedAt) && now.Before(n.jwtIssuedAt.Add(minAge)) {
 		return
 	}
 	n.cachedJWT = ""

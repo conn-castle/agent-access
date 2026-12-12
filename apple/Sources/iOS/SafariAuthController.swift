@@ -104,13 +104,23 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     }
 
     private func presentSafariViewController(url: URL) {
+        if let existing = presentedSafariController {
+            presentedSafariController = nil
+            if existing.presentingViewController != nil {
+                existing.dismiss(animated: false) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.presentNewSafariViewController(url: url)
+                    }
+                }
+                return
+            }
+        }
+        presentNewSafariViewController(url: url)
+    }
+
+    private func presentNewSafariViewController(url: URL) {
         guard let presenter = Self.topViewController() else {
             return
-        }
-
-        if let existing = presentedSafariController {
-            existing.dismiss(animated: false)
-            presentedSafariController = nil
         }
 
         let configuration = SFSafariViewController.Configuration()

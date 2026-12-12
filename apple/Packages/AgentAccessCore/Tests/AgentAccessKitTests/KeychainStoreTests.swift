@@ -256,3 +256,31 @@ private final class SpySecItemClient: SecItemPerforming, @unchecked Sendable {
         #expect(attrs[kSecAttrAccessible as String] as? String == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
     }
 }
+
+@Test func systemKeychainStoreRetriesUpdateOnConcurrentDuplicateItemRace() throws {
+    let spy = SpySecItemClient()
+    let store = SystemKeychainStore(
+        syncService: "dev.agentaccess.test.sync",
+        localService: "dev.agentaccess.test.local",
+        secItem: spy
+    )
+
+    final class Counter: @unchecked Sendable {
+        var count = 0
+    }
+    let updateCalls = Counter()
+    spy.updateHandler = { _, _ in
+        updateCalls.count += 1
+        return updateCalls.count == 1 ? errSecItemNotFound : errSecSuccess
+    }
+    spy.addHandler = { _ in errSecDuplicateItem }
+
+    // Concurrent insert between update(NotFound) and add(Duplicate) must retry update and succeed.
+    let key = Data(repeating: 0x33, count: 32)
+    try store.saveAccountKey(key, userID: "user-race")
+    #expect(updateCalls.count == 2)
+
+    updateCalls.count = 0
+    try store.saveDeviceToken("tok-race", relayOrigin: "https://agent-access.dev:443")
+    #expect(updateCalls.count == 2)
+}

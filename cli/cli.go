@@ -432,6 +432,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if *timeout == 0 {
 		rec, err := client.GetRequest(ctx, reqID, 0)
 		if err != nil {
+			if errors.Is(err, protocol.ErrExpired) {
+				return printRequestState(stdout, &pb.AuthRequestRecord{
+					Id:    reqID,
+					State: pb.RequestState_REQUEST_STATE_EXPIRED,
+				}, *jsonOut)
+			}
 			return err
 		}
 		return printRequestState(stdout, rec, *jsonOut)
@@ -447,6 +453,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 			rec, err := client.GetRequest(ctx, reqID, 0)
 			if err != nil {
+				if errors.Is(err, protocol.ErrExpired) {
+					return printRequestState(stdout, &pb.AuthRequestRecord{
+						Id:    reqID,
+						State: pb.RequestState_REQUEST_STATE_EXPIRED,
+					}, *jsonOut)
+				}
 				return err
 			}
 			return printRequestState(stdout, rec, *jsonOut)
@@ -456,6 +468,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			if lastRec == nil {
 				rec, err := client.GetRequest(ctx, reqID, 0)
 				if err != nil {
+					if errors.Is(err, protocol.ErrExpired) {
+						return printRequestState(stdout, &pb.AuthRequestRecord{
+							Id:    reqID,
+							State: pb.RequestState_REQUEST_STATE_EXPIRED,
+						}, *jsonOut)
+					}
 					var cliErr *CLIError
 					if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
 						if rem := time.Until(deadline); rem > 0 {
@@ -485,6 +503,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 			rec, err := client.GetRequest(ctx, reqID, 0)
 			if err != nil {
+				if errors.Is(err, protocol.ErrExpired) {
+					return printRequestState(stdout, &pb.AuthRequestRecord{
+						Id:    reqID,
+						State: pb.RequestState_REQUEST_STATE_EXPIRED,
+					}, *jsonOut)
+				}
 				if ctx.Err() == nil && lastRec != nil {
 					var cliErr *CLIError
 					if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
@@ -508,6 +532,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		rec, err := client.GetRequest(callCtx, reqID, waitSec)
 		cancel()
 		if err != nil {
+			if errors.Is(err, protocol.ErrExpired) {
+				return printRequestState(stdout, &pb.AuthRequestRecord{
+					Id:    reqID,
+					State: pb.RequestState_REQUEST_STATE_EXPIRED,
+				}, *jsonOut)
+			}
 			var cliErr *CLIError
 			if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
 				// Transient network loss during wait does not cancel the request.
@@ -534,6 +564,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				}
 				rec, fallbackErr := client.GetRequest(ctx, reqID, 0)
 				if fallbackErr != nil {
+					if errors.Is(fallbackErr, protocol.ErrExpired) {
+						return printRequestState(stdout, &pb.AuthRequestRecord{
+							Id:    reqID,
+							State: pb.RequestState_REQUEST_STATE_EXPIRED,
+						}, *jsonOut)
+					}
 					return fallbackErr
 				}
 				return printRequestState(stdout, rec, *jsonOut)

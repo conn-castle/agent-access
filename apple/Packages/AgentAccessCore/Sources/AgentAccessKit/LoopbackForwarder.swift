@@ -150,27 +150,30 @@ public final class LoopbackForwarder: @unchecked Sendable {
 
         await withTaskGroup(of: Void.self) { group in
             for listener in oldListeners {
+                let listenerQueue = self.queue
                 group.addTask {
                     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                         let gate = OnceContinuationGate()
-                        if case .cancelled = listener.state {
-                            if gate.claim() {
-                                continuation.resume()
-                            }
-                            return
-                        }
-                        listener.newConnectionHandler = nil
-                        listener.stateUpdateHandler = { state in
-                            switch state {
-                            case .cancelled, .failed:
+                        listenerQueue.async {
+                            if case .cancelled = listener.state {
                                 if gate.claim() {
                                     continuation.resume()
                                 }
-                            default:
-                                break
+                                return
                             }
+                            listener.newConnectionHandler = nil
+                            listener.stateUpdateHandler = { state in
+                                switch state {
+                                case .cancelled, .failed:
+                                    if gate.claim() {
+                                        continuation.resume()
+                                    }
+                                default:
+                                    break
+                                }
+                            }
+                            listener.cancel()
                         }
-                        listener.cancel()
                     }
                 }
             }
@@ -203,7 +206,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
         }
 
         guard shouldRebind else { return }
-        try await startListeners()
+        try await startListeners(preserveRetryOnFailure: true)
     }
 
     public func handleParsedRequest(_ parsed: ParsedLoopbackHTTPRequest) async -> Data {
@@ -253,7 +256,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
         }
     }
 
-    private func startListeners() async throws {
+    private func startListeners(preserveRetryOnFailure: Bool = false) async throws {
         await stopAndWaitForCancellation()
 
         guard let nwPort = NWEndpoint.Port(rawValue: target.port) else {
@@ -270,6 +273,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
 
         do {
             for host in endpoints {
+                try Task.checkCancellation()
                 let listener = try await createAndStartListener(
                     host: host,
                     port: nwPort,
@@ -283,6 +287,17 @@ public final class LoopbackForwarder: @unchecked Sendable {
                 listener.stateUpdateHandler = nil
                 listener.newConnectionHandler = nil
                 listener.cancel()
+            }
+            if preserveRetryOnFailure {
+                lock.withLock {
+                    if generation == activeGeneration {
+                        isStarted = true
+                        needsRebindOnForeground = true
+                    }
+                }
+            }
+            if error is CancellationError {
+                throw error
             }
             if let forwarderError = error as? LoopbackForwarderError {
                 throw forwarderError
@@ -324,30 +339,34 @@ public final class LoopbackForwarder: @unchecked Sendable {
             self?.acceptConnection(connection, expectedGeneration: expectedGeneration)
         }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let gate = OnceContinuationGate()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let gate = OnceContinuationGate()
 
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if gate.claim() {
-                        continuation.resume()
+                listener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if gate.claim() {
+                            continuation.resume()
+                        }
+                    case .failed(let error):
+                        if gate.claim() {
+                            listener.cancel()
+                            continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): \(error.localizedDescription)"))
+                        }
+                    case .cancelled:
+                        if gate.claim() {
+                            continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): listener cancelled"))
+                        }
+                    default:
+                        break
                     }
-                case .failed(let error):
-                    if gate.claim() {
-                        listener.cancel()
-                        continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): \(error.localizedDescription)"))
-                    }
-                case .cancelled:
-                    if gate.claim() {
-                        continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): listener cancelled"))
-                    }
-                default:
-                    break
                 }
-            }
 
-            listener.start(queue: queue)
+                listener.start(queue: queue)
+            }
+        } onCancel: {
+            listener.cancel()
         }
 
         return listener
@@ -410,25 +429,15 @@ public final class LoopbackForwarder: @unchecked Sendable {
     }
 
     private func finishConnectionRead(id: ObjectIdentifier) -> Bool {
-        let timeoutTask: Task<Void, Never>? = lock.withLock {
+        let (didFinish, timeoutTask): (Bool, Task<Void, Never>?) = lock.withLock {
             guard activeConnections[id] != nil, !completedConnections.contains(id) else {
-                return nil
+                return (false, nil)
             }
             completedConnections.insert(id)
-            return connectionTimeouts.removeValue(forKey: id)
+            return (true, connectionTimeouts.removeValue(forKey: id))
         }
-        if let timeoutTask {
-            timeoutTask.cancel()
-            return true
-        }
-        // Check if activeConnections didn't have a timeoutTask yet (race-free fallback)
-        return lock.withLock {
-            guard activeConnections[id] != nil, !completedConnections.contains(id) else {
-                return false
-            }
-            completedConnections.insert(id)
-            return true
-        }
+        timeoutTask?.cancel()
+        return didFinish
     }
 
     private func removeConnection(_ id: ObjectIdentifier) {

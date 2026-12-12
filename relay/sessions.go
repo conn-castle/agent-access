@@ -23,7 +23,8 @@ const (
 	CloseCodeRequestTerminal = protocol.CloseCodeRequestTerminal
 	CloseCodeReplaced        = protocol.CloseCodeReplaced
 
-	maxWireFrameBytes = 4 * 1024 * 1024 // 4 MiB safety cap per frame.
+	maxWireFrameBytes     = 4 * 1024 * 1024 // 4 MiB safety cap per frame.
+	wsForwardWriteTimeout = 10 * time.Second
 )
 
 type activeSession struct {
@@ -48,6 +49,7 @@ type wsReservation struct {
 
 type sessionHub struct {
 	mu           sync.Mutex
+	closed       bool
 	sessions     map[string]*activeSession
 	reservations map[*wsReservation]struct{}
 	waiters      map[string]map[chan struct{}]struct{}
@@ -70,7 +72,11 @@ func (h *sessionHub) reserveHost(userID, hostID string) *wsReservation {
 		targetID: hostID,
 	}
 	h.mu.Lock()
-	h.reservations[res] = struct{}{}
+	if h.closed {
+		res.invalidated = true
+	} else {
+		h.reservations[res] = struct{}{}
+	}
 	h.mu.Unlock()
 	return res
 }
@@ -150,6 +156,9 @@ func (h *sessionHub) TryReleaseStaleAttempt(reqID string, attempt uint32, releas
 func (h *sessionHub) reserveAppAttempt(requestID, userID, deviceID string, attempt uint32) (sess *activeSession, res *wsReservation, hostNonce []byte, hostOnline bool, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, nil, nil, false, false
+	}
 	sess, exists := h.sessions[requestID]
 	if !exists {
 		return nil, nil, nil, false, false
@@ -443,7 +452,55 @@ func (h *sessionHub) CloseByUser(userID string) {
 	}
 }
 
+// CloseAll closes all active WebSocket sessions during graceful server
+// shutdown, invalidates in-flight handshakes, and releases active ready locks
+// so clients can cleanly reconnect to another relay instance.
+func (h *sessionHub) CloseAll(code websocket.StatusCode, reason string) {
+	var toClose []closedSessionItem
+	h.mu.Lock()
+	h.closed = true
+	for res := range h.reservations {
+		res.invalidated = true
+	}
+	for reqID, sess := range h.sessions {
+		sess.mu.Lock()
+		toClose = append(toClose, closedSessionItem{
+			reqID:   reqID,
+			host:    sess.host,
+			app:     sess.app,
+			attempt: sess.attempt,
+		})
+		sess.host = nil
+		sess.hostNonce = nil
+		sess.app = nil
+		sess.appReservingAttempt = 0
+		sess.userID = ""
+		sess.hostID = ""
+		sess.deviceID = ""
+		sess.mu.Unlock()
+		delete(h.sessions, reqID)
+	}
+	h.mu.Unlock()
+
+	for _, item := range toClose {
+		if item.host != nil {
+			_ = item.host.Close(code, reason)
+		}
+		if item.app != nil {
+			_ = item.app.Close(code, reason)
+			if item.attempt > 0 && h.onAbort != nil {
+				h.onAbort(item.reqID, item.attempt)
+			}
+		}
+		h.notifyWaiters(item.reqID)
+	}
+}
+
 func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if s.isShuttingDown() {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "server shutting down")
+		return
+	}
 	if principal.Kind != PrincipalHost {
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host token required")
 		return
@@ -532,6 +589,7 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 			_ = appToClose.Close(CloseCodeAttemptAborted, "host disconnected")
 			if released, err := s.store.ReleaseReadyLock(context.Background(), reqID, activeAttempt, s.clock.Now()); err == nil && released != nil {
 				s.hub.notifyWaiters(reqID)
+				s.notifyUserWaiters(released.UserId)
 				s.scheduler.Step(context.Background())
 			}
 		}
@@ -572,11 +630,15 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 		sess.mu.Unlock()
 
 		if appConn != nil && wf.Attempt == curAttempt {
-			if err := appConn.Write(r.Context(), websocket.MessageBinary, data); err != nil {
+			writeCtx, writeCancel := context.WithTimeout(r.Context(), wsForwardWriteTimeout)
+			writeErr := appConn.Write(writeCtx, websocket.MessageBinary, data)
+			writeCancel()
+			if writeErr != nil {
 				s.logger.Warn("failed forwarding host frame to app",
 					slog.String("request_id", reqID),
 					slog.Uint64("attempt", uint64(wf.Attempt)),
 				)
+				_ = appConn.Close(CloseCodeAttemptAborted, "app write failed")
 			}
 		}
 
@@ -610,6 +672,7 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 			s.hub.closeTerminal(reqID, websocket.StatusNormalClosure, "completed")
 			s.scheduler.ClearDelivery(updated.UserId, reqID)
 			s.hub.notifyWaiters(reqID)
+			s.notifyUserWaiters(updated.UserId)
 			if appConn != nil {
 				_ = appConn.Close(websocket.StatusNormalClosure, "completed")
 			}
@@ -634,6 +697,7 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 					_ = appToClose.Close(websocket.StatusNormalClosure, "attempt failed")
 				}
 				s.hub.notifyWaiters(reqID)
+				s.notifyUserWaiters(updated.UserId)
 				s.scheduler.Step(r.Context())
 			}
 		}
@@ -641,6 +705,10 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 }
 
 func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if s.isShuttingDown() {
+		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "server shutting down")
+		return
+	}
 	if principal.Kind != PrincipalDevice {
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device token required")
 		return
@@ -684,6 +752,7 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		// Host offline is a recoverable failure: release lock back to pending.
 		_, _ = s.store.ReleaseReadyLock(r.Context(), reqID, attempt, s.clock.Now())
 		s.hub.notifyWaiters(reqID)
+		s.notifyUserWaiters(principal.UserID)
 		s.scheduler.Step(r.Context())
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "requesting host is offline")
 		return
@@ -716,6 +785,7 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 			curRec.Attempt == attempt {
 			_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
 			s.hub.notifyWaiters(reqID)
+			s.notifyUserWaiters(principal.UserID)
 			s.scheduler.Step(context.Background())
 		}
 		_ = conn.Close(CloseCodeAttemptAborted, "device revoked or ready lock no longer active")
@@ -725,6 +795,7 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 	if !s.hub.completeAppAttach(reqID, sess, conn, attempt, res) {
 		_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
 		s.hub.notifyWaiters(reqID)
+		s.notifyUserWaiters(principal.UserID)
 		s.scheduler.Step(context.Background())
 		_ = conn.Close(CloseCodeAttemptAborted, "host disconnected or device revoked")
 		s.hub.cleanupIfEmpty(reqID, sess)
@@ -762,6 +833,7 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 					_ = hostToAbort.Close(CloseCodeAttemptAborted, "app disconnected")
 				}
 				s.hub.notifyWaiters(reqID)
+				s.notifyUserWaiters(principal.UserID)
 				s.scheduler.Step(context.Background())
 			}
 		}
@@ -811,7 +883,10 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 			_ = conn.Close(CloseCodeAttemptAborted, "host disconnected")
 			return
 		}
-		if err := hostConn.Write(r.Context(), websocket.MessageBinary, data); err != nil {
+		writeCtx, writeCancel := context.WithTimeout(r.Context(), wsForwardWriteTimeout)
+		writeErr := hostConn.Write(writeCtx, websocket.MessageBinary, data)
+		writeCancel()
+		if writeErr != nil {
 			_ = conn.Close(CloseCodeAttemptAborted, "host write failed")
 			return
 		}

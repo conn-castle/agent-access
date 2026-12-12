@@ -53,7 +53,7 @@ public final class FloatingPanelController {
 
     public init(
         coordinator: AppCoordinator,
-        visibleFrameProvider: @escaping @MainActor () -> NSRect? = { NSScreen.main?.visibleFrame },
+        visibleFrameProvider: @escaping @MainActor () -> NSRect? = { NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame },
         onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil
     ) {
         self.coordinator = coordinator
@@ -180,14 +180,17 @@ public final class FloatingPanelController {
     }
 
     private func applyExplicitFrame(size: NSSize) {
-        panel.setContentSize(size)
+        let target: NSRect
         if let visibleFrame = visibleFrameProvider() {
-            let target = Self.topRightFrame(for: size, in: visibleFrame)
-            panel.setFrame(target, display: true)
+            target = Self.topRightFrame(for: size, in: visibleFrame)
         } else {
-            let currentOrigin = panel.frame.origin
-            panel.setFrame(NSRect(origin: currentOrigin, size: size), display: true)
+            target = NSRect(origin: panel.frame.origin, size: size)
         }
+        if panel.frame == target {
+            return
+        }
+        panel.setContentSize(size)
+        panel.setFrame(target, display: true)
     }
 }
 

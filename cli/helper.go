@@ -25,6 +25,9 @@ import (
 
 var (
 	completedConfirmTimeout = 3 * time.Second
+	hostWSKeepaliveInterval = 30 * time.Second
+	hostWSPingTimeout       = 10 * time.Second
+	urlWrapIdleFlushDelay   = 150 * time.Millisecond
 	helperLogMu             sync.Mutex
 )
 
@@ -230,13 +233,17 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 				continue
 			}
 		}
-		backoff = 250 * time.Millisecond
-
+		connStart := time.Now()
+		attemptBefore := highestAttempt
 		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt)
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 		if done {
 			return nil
 		}
+		if time.Since(connStart) >= 5*time.Second || highestAttempt > attemptBefore {
+			backoff = 250 * time.Millisecond
+		}
+		fastReconnect := false
 		if err != nil {
 			var closeErr websocket.CloseError
 			if errors.As(err, &closeErr) {
@@ -248,11 +255,30 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 					return nil
 				case protocol.CloseCodeAttemptAborted:
 					logHelperEvent(requestID, "attempt_aborted", err)
+					fastReconnect = true
 				default:
 					logHelperEvent(requestID, "host_session_closed", err)
 				}
 			} else {
 				logHelperEvent(requestID, "host_session_error", err)
+			}
+		}
+		if !fastReconnect {
+			sleep := backoff
+			if untilExpiry := time.Until(time.Unix(cur.ExpiresAt, 0)); untilExpiry <= 0 {
+				return nil
+			} else if untilExpiry < sleep {
+				sleep = untilExpiry
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-helperCtx.Done():
+				return nil
+			case <-time.After(sleep):
+				if backoff < 5*time.Second {
+					backoff *= 2
+				}
 			}
 		}
 	}
@@ -410,6 +436,161 @@ func confirmCompletedWithRelay(ctx context.Context, client *Client, requestID st
 	}
 }
 
+func startHostWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval, pingTimeout time.Duration) func() {
+	if interval <= 0 {
+		return func() {}
+	}
+	if pingTimeout <= 0 {
+		pingTimeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(ctx, pingTimeout)
+				err := conn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					if ctx.Err() == nil {
+						_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
+					}
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// ptyQueryResponder inspects streaming PTY output for standard terminal status
+// queries (such as DSR cursor position ESC[6n used by interactive TUI CLIs like
+// `gh auth login`) and returns the synthetic terminal responses to write back
+// to the PTY master so CLIs never deadlock waiting for a terminal emulator.
+type ptyQueryResponder struct {
+	mu                 sync.Mutex
+	rows               uint16
+	cols               uint16
+	pending            []byte
+	probingBottomRight bool
+}
+
+func newPTYQueryResponder(rows, cols uint16) *ptyQueryResponder {
+	if rows == 0 {
+		rows = 24
+	}
+	if cols == 0 {
+		cols = 80
+	}
+	return &ptyQueryResponder{rows: rows, cols: cols}
+}
+
+func (r *ptyQueryResponder) SetSize(rows, cols uint16) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rows > 0 {
+		r.rows = rows
+	}
+	if cols > 0 {
+		r.cols = cols
+	}
+}
+
+func (r *ptyQueryResponder) Feed(chunk []byte) [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	data := chunk
+	if len(r.pending) > 0 {
+		data = append(append([]byte(nil), r.pending...), chunk...)
+		r.pending = nil
+	}
+
+	var replies [][]byte
+	for i := 0; i < len(data); i++ {
+		if data[i] != 0x1b {
+			continue
+		}
+		if i+1 >= len(data) {
+			r.pending = append([]byte(nil), data[i:]...)
+			break
+		}
+		if data[i+1] != '[' {
+			continue
+		}
+		// Find CSI final byte (0x40..0x7E).
+		end := -1
+		for j := i + 2; j < len(data); j++ {
+			b := data[j]
+			if b >= 0x40 && b <= 0x7e {
+				end = j
+				break
+			}
+			// Guard against malformed/non-CSI bytes.
+			if b < 0x20 || b > 0x3f {
+				end = -2
+				break
+			}
+		}
+		if end == -1 {
+			if len(data)-i <= 64 {
+				r.pending = append([]byte(nil), data[i:]...)
+			}
+			break
+		}
+		if end == -2 {
+			continue
+		}
+
+		params := string(data[i+2 : end])
+		final := data[end]
+		switch final {
+		case 'f', 'H':
+			if isBottomRightProbe(params) {
+				r.probingBottomRight = true
+			} else {
+				r.probingBottomRight = false
+			}
+		case 'n':
+			switch params {
+			case "6", "?6":
+				if r.probingBottomRight {
+					r.probingBottomRight = false
+					replies = append(replies, []byte(fmt.Sprintf("\x1b[%d;%dR", r.rows, r.cols)))
+				} else {
+					replies = append(replies, []byte("\x1b[1;1R"))
+				}
+			case "5":
+				replies = append(replies, []byte("\x1b[0n"))
+			}
+		case 'c':
+			if params == "" || params == "0" {
+				replies = append(replies, []byte("\x1b[?1;2c"))
+			}
+		}
+		i = end
+	}
+	return replies
+}
+
+func isBottomRightProbe(params string) bool {
+	parts := strings.Split(params, ";")
+	if len(parts) != 2 {
+		return false
+	}
+	return len(parts[0]) >= 3 && len(parts[1]) >= 3 &&
+		strings.Trim(parts[0], "9") == "" && strings.Trim(parts[1], "9") == ""
+}
+
 func serveHostConnection(
 	ctx context.Context,
 	conn *websocket.Conn,
@@ -425,6 +606,9 @@ func serveHostConnection(
 	}
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
+
+	stopKeepalive := startHostWSKeepalive(connCtx, conn, hostWSKeepaliveInterval, hostWSPingTimeout)
+	defer stopKeepalive()
 
 	// Single reader goroutine owns conn.Read so per-attempt cancellation never
 	// tears down a healthy WebSocket connection.
@@ -574,12 +758,14 @@ func runPTYAttempt(
 	var killTimerMu sync.Mutex
 	var killTimer *time.Timer
 	var childExited bool
+	var abortRequested bool
 	killChildGroup := func() {
 		if cmd.Process == nil {
 			return
 		}
 		killTimerMu.Lock()
 		defer killTimerMu.Unlock()
+		abortRequested = true
 		if childExited {
 			return
 		}
@@ -596,20 +782,61 @@ func runPTYAttempt(
 			})
 		}
 	}
+	stopParentCancelWatch := context.AfterFunc(connCtx, killChildGroup)
+	defer stopParentCancelWatch()
+
+	var ptyWriteMu sync.Mutex
+	writePTY := func(b []byte) {
+		if len(b) == 0 {
+			return
+		}
+		ptyWriteMu.Lock()
+		_, _ = ptmx.Write(b)
+		ptyWriteMu.Unlock()
+	}
 
 	scanner := NewURLScanner()
+	scanner.SetCols(int(cols))
+	queryResponder := newPTYQueryResponder(rows, cols)
 	lbPolicy := newAttemptLoopbackPolicy()
 
+	emitCapturedURL := func(u, source string) {
+		lbPolicy.RecordCapturedURL(u)
+		_ = sendFrame(&pb.SessionFrame{
+			Payload: &pb.SessionFrame_CapturedUrl{
+				CapturedUrl: &pb.CapturedURL{Url: u, Source: source},
+			},
+		}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+	}
+
 	var ioWG sync.WaitGroup
-	// 1. Stream PTY output and extract terminal URLs.
+	// 1. Stream PTY output, respond to terminal status queries, and extract terminal URLs.
 	ioWG.Add(1)
 	go func() {
 		defer ioWG.Done()
+		var wrapTimerMu sync.Mutex
+		var wrapTimer *time.Timer
+		stopWrapTimer := func() {
+			wrapTimerMu.Lock()
+			if wrapTimer != nil {
+				wrapTimer.Stop()
+				wrapTimer = nil
+			}
+			wrapTimerMu.Unlock()
+		}
+		defer stopWrapTimer()
+
 		buf := make([]byte, 4096)
 		for {
 			n, readErr := ptmx.Read(buf)
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
+				stopWrapTimer()
+
+				for _, reply := range queryResponder.Feed(chunk) {
+					writePTY(reply)
+				}
+
 				_ = sendFrame(&pb.SessionFrame{
 					Payload: &pb.SessionFrame_TerminalOutput{
 						TerminalOutput: &pb.TerminalOutput{Data: chunk},
@@ -617,25 +844,25 @@ func runPTYAttempt(
 				}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
 
 				for _, u := range scanner.Feed(chunk) {
-					lbPolicy.RecordCapturedURL(u)
-					_ = sendFrame(&pb.SessionFrame{
-						Payload: &pb.SessionFrame_CapturedUrl{
-							CapturedUrl: &pb.CapturedURL{Url: u, Source: "terminal"},
-						},
-					}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+					emitCapturedURL(u, "terminal")
+				}
+				if scanner.HasPendingWrap() {
+					wrapTimerMu.Lock()
+					wrapTimer = time.AfterFunc(urlWrapIdleFlushDelay, func() {
+						for _, u := range scanner.FlushPendingWrap() {
+							emitCapturedURL(u, "terminal")
+						}
+					})
+					wrapTimerMu.Unlock()
 				}
 			}
 			if readErr != nil {
 				break
 			}
 		}
+		stopWrapTimer()
 		for _, u := range scanner.Flush() {
-			lbPolicy.RecordCapturedURL(u)
-			_ = sendFrame(&pb.SessionFrame{
-				Payload: &pb.SessionFrame_CapturedUrl{
-					CapturedUrl: &pb.CapturedURL{Url: u, Source: "terminal"},
-				},
-			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			emitCapturedURL(u, "terminal")
 		}
 	}()
 
@@ -645,12 +872,7 @@ func runPTYAttempt(
 		defer ioWG.Done()
 		for u := range shim.URLs() {
 			if scanner.MarkSeen(u) {
-				lbPolicy.RecordCapturedURL(u)
-				_ = sendFrame(&pb.SessionFrame{
-					Payload: &pb.SessionFrame_CapturedUrl{
-						CapturedUrl: &pb.CapturedURL{Url: u, Source: "shim"},
-					},
-				}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				emitCapturedURL(u, "shim")
 			}
 		}
 	}()
@@ -689,14 +911,16 @@ func runPTYAttempt(
 				}
 				switch p := frame.Payload.(type) {
 				case *pb.SessionFrame_StdinInput:
-					if len(p.StdinInput.Data) > 0 {
-						_, _ = ptmx.Write(p.StdinInput.Data)
-					}
+					writePTY(p.StdinInput.Data)
 				case *pb.SessionFrame_TerminalResize:
+					newCols := uint16(p.TerminalResize.Cols)
+					newRows := uint16(p.TerminalResize.Rows)
 					_ = pty.Setsize(ptmx, &pty.Winsize{
-						Cols: uint16(p.TerminalResize.Cols),
-						Rows: uint16(p.TerminalResize.Rows),
+						Cols: newCols,
+						Rows: newRows,
 					})
+					scanner.SetCols(int(newCols))
+					queryResponder.SetSize(newRows, newCols)
 				case *pb.SessionFrame_LoopbackHttpRequest:
 					reqCopy := proto.Clone(p.LoopbackHttpRequest).(*pb.LoopbackHTTPRequest)
 					loopbackWG.Add(1)
@@ -730,10 +954,32 @@ func runPTYAttempt(
 	waitErr := cmd.Wait()
 	killTimerMu.Lock()
 	childExited = true
+	wasAborted := abortRequested
 	if killTimer != nil {
 		killTimer.Stop()
 	}
 	killTimerMu.Unlock()
+	stopParentCancelWatch()
+
+	// Ensure no orphaned grandchildren (e.g. callback HTTP servers spawned by a
+	// shell/Python wrapper) survive an abort or disconnect.
+	if (wasAborted || connCtx.Err() != nil) && cmd.Process != nil {
+		pgid := -cmd.Process.Pid
+		if syscall.Kill(pgid, 0) == nil {
+			_ = syscall.Kill(pgid, syscall.SIGTERM)
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if syscall.Kill(pgid, 0) != nil {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if syscall.Kill(pgid, 0) == nil {
+				_ = syscall.Kill(pgid, syscall.SIGKILL)
+			}
+		}
+	}
+
 	shim.Close()
 	if shim.Dropped() > 0 {
 		logHelperEvent(requestID, "shim_urls_dropped", nil)

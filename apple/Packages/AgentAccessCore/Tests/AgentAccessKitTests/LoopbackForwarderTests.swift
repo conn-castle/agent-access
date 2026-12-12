@@ -334,6 +334,77 @@ private actor RecordedLoopbackRequests {
     #expect(String(decoding: response, as: UTF8.self).hasPrefix("HTTP/1.1 408 Request Timeout\r\n"))
 }
 
+@Test func loopbackForwarderHandlesFastBurstRequestsAndRecoversAfterFailedRebind() async throws {
+    let port = try await findFreeLoopbackPort()
+    let recorded = RecordedLoopbackRequests()
+    let context = LoopbackForwardContext(
+        requestID: "req-burst",
+        attempt: 1,
+        hostID: "host-1",
+        isLocalMacHost: false
+    ) { req in
+        await recorded.append(req)
+        var resp = Agentaccess_V1_LoopbackHTTPResponse()
+        resp.correlationID = req.correlationID
+        resp.statusCode = 200
+        resp.body = Data("OK".utf8)
+        return resp
+    }
+
+    let forwarder = LoopbackForwarder(
+        target: LoopbackTarget(port: port, expectedPath: "/cb", host: "127.0.0.1"),
+        context: context
+    )
+    try await forwarder.start()
+    defer { forwarder.stop() }
+
+    // 1. Burst 8 concurrent fast HTTP requests to verify finishConnectionRead never drops reads.
+    try await withThrowingTaskGroup(of: String.self) { group in
+        for i in 0..<8 {
+            group.addTask {
+                let raw = try await sendRawTCPHTTPRequest(
+                    host: .ipv4(.loopback),
+                    port: port,
+                    request: "GET /cb?n=\(i) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                )
+                return String(decoding: raw, as: UTF8.self)
+            }
+        }
+        for try await reply in group {
+            #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        }
+    }
+    #expect(await recorded.requests.count == 8)
+
+    // 2. If a foreground rebind attempt is cancelled/fails transiently, a subsequent rebindIfNeeded()
+    //    must still retry and restore listening instead of getting stuck with isStarted == false.
+    let rebindPort = try await findFreeLoopbackPort()
+    let dualForwarder = LoopbackForwarder(
+        target: LoopbackTarget(port: rebindPort, expectedPath: "/cb", host: "localhost"),
+        context: context
+    )
+    try await dualForwarder.start()
+    defer { dualForwarder.stop() }
+    #expect(dualForwarder.isListening)
+
+    dualForwarder.markBackgrounded()
+    let cancelledRebindTask = Task {
+        try await dualForwarder.rebindIfNeeded()
+    }
+    cancelledRebindTask.cancel()
+    _ = try? await cancelledRebindTask.value
+
+    // Follow-up foreground rebind must recover cleanly even if the cancelled attempt tore down old listeners.
+    try await dualForwarder.rebindIfNeeded()
+    #expect(dualForwarder.isListening)
+    let afterRebind = try await sendRawTCPHTTPRequest(
+        host: .ipv4(.loopback),
+        port: rebindPort,
+        request: "GET /cb?rebound=1 HTTP/1.1\r\nHost: localhost:\(rebindPort)\r\n\r\n"
+    )
+    #expect(String(decoding: afterRebind, as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+}
+
 // MARK: - Helpers
 
 private func findFreeLoopbackPort() async throws -> UInt16 {

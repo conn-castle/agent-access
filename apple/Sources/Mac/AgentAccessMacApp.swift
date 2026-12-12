@@ -348,6 +348,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private var observationTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var activeObserverToken: NSObjectProtocol?
+    private var wakeObserverToken: NSObjectProtocol?
     private var hasCompletedInitialRestore = false
     private var lastObservedSessionInstanceID: UUID?
     private var wasSignedIn = false
@@ -423,6 +424,15 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
                 self?.handleApplicationDidBecomeActive()
             }
         }
+        wakeObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemDidWake()
+            }
+        }
 
         Task { [weak self] in
             await coordinator.restoreExistingSession()
@@ -464,6 +474,10 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(activeObserverToken)
             self.activeObserverToken = nil
         }
+        if let wakeObserverToken {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserverToken)
+            self.wakeObserverToken = nil
+        }
         pollingTask?.cancel()
         pollingTask = nil
         observationTask?.cancel()
@@ -479,11 +493,16 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleApplicationDidBecomeActive() {
         guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
-        if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
-            pollingTask?.cancel()
-            pollingTask = nil
-            updateRequestPollingLoop(shouldPoll: true)
-        }
+        pollingTask?.cancel()
+        pollingTask = nil
+        updateRequestPollingLoop(shouldPoll: true)
+    }
+
+    private func handleSystemDidWake() {
+        guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
+        pollingTask?.cancel()
+        pollingTask = nil
+        updateRequestPollingLoop(shouldPoll: true)
     }
 
     private func startObservingCoordinator(_ coordinator: AppCoordinator) {
@@ -524,12 +543,19 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             && currentSession != nil
             && currentSession?.isCompleted == false
         let currentSessionID = isSessionActive ? currentSession?.sessionInstanceID : nil
+        let signedInTransition = !wasSignedIn && coordinator.isSignedIn
         let signedOutTransition = wasSignedIn && !coordinator.isSignedIn
         let sessionEndedOrChanged = lastObservedSessionInstanceID != nil && lastObservedSessionInstanceID != currentSessionID
         if signedOutTransition || sessionEndedOrChanged {
             let handler = loopbackHandler
             Task {
                 await handler?.cancelActiveListeners()
+            }
+        }
+        if signedInTransition {
+            let monitor = presenceMonitor
+            Task { @MainActor in
+                await monitor?.reportCurrentStatusIfSignedIn()
             }
         }
         lastObservedSessionInstanceID = currentSessionID
@@ -549,6 +575,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         guard pollingTask == nil else { return }
 
         pollingTask = Task { [weak self] in
+            var errorBackoffSeconds: Double = 2
             while !Task.isCancelled {
                 guard let coordinator = self?.coordinator, coordinator.isSignedIn else { return }
                 if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
@@ -561,10 +588,12 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 do {
                     try await coordinator.refreshRequests(waitSeconds: 25)
+                    errorBackoffSeconds = 2
                 } catch is CancellationError {
                     return
                 } catch {
-                    try? await Task.sleep(for: .seconds(5))
+                    try? await Task.sleep(for: .seconds(errorBackoffSeconds))
+                    errorBackoffSeconds = min(errorBackoffSeconds * 2, 30)
                 }
             }
         }

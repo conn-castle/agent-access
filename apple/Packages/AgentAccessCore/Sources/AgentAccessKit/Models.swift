@@ -175,6 +175,20 @@ public struct CapturedLink: Identifiable, Equatable, Sendable {
         self.hasLoopbackRedirect = URLUtilities.extractLoopbackRedirectURI(from: url) != nil
             || URLUtilities.isDirectLoopbackURL(url)
     }
+
+    /// Lower rank appears first in the LiveSessionView link bar:
+    /// 0 = external OAuth URL carrying a loopback redirect_uri (one-tap flow),
+    /// 1 = other external https/http URL (e.g. device-code login),
+    /// 2 = direct loopback URL (e.g. noisy http://localhost:<port> status line).
+    public var priorityRank: Int {
+        if URLUtilities.isDirectLoopbackURL(url) {
+            return 2
+        }
+        if URLUtilities.extractLoopbackRedirectURI(from: url) != nil {
+            return 0
+        }
+        return 1
+    }
 }
 
 public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
@@ -337,11 +351,21 @@ public enum URLUtilities {
 
 public final class ANSIURLScanner: @unchecked Sendable {
     private let lock = NSLock()
+    private var escapeTail = ""
     private var partial = ""
+    private var pendingURL = ""
+    private var pendingIndent = 0
+    private var pendingLastWidth = 0
+    private var pendingCols = 0
+    private var cols = 0
     private var seen: Set<String> = []
 
     private static let ansiRegex = try! NSRegularExpression(
-        pattern: #"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"#,
+        pattern: #"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[ -/]*[0-~])"#,
+        options: []
+    )
+    private static let osc8Regex = try! NSRegularExpression(
+        pattern: #"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)"#,
         options: []
     )
     private static let urlRegex = try! NSRegularExpression(
@@ -350,6 +374,20 @@ public final class ANSIURLScanner: @unchecked Sendable {
     )
 
     public init() {}
+
+    public func setCols(_ cols: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if cols > 0 {
+            self.cols = cols
+        }
+    }
+
+    public var hasPendingWrap: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !pendingURL.isEmpty
+    }
 
     public func feed(_ chunk: Data) -> [URL] {
         let str = String(decoding: chunk, as: UTF8.self)
@@ -360,8 +398,14 @@ public final class ANSIURLScanner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let combined = partial + text
-        let clean = stripANSI(combined)
+        let combinedRaw = escapeTail + text
+        let (completeRaw, trailingEscape) = Self.splitIncompleteEscape(combinedRaw)
+        escapeTail = trailingEscape
+
+        var found: [URL] = []
+        found.append(contentsOf: extractOSC8Locked(from: completeRaw))
+
+        let clean = partial + stripANSI(completeRaw)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
@@ -372,23 +416,50 @@ public final class ANSIURLScanner: @unchecked Sendable {
         }
         partial = tail
 
-        var found: [URL] = []
         for line in lines.dropLast() {
-            found.append(contentsOf: extractLocked(from: line))
+            found.append(contentsOf: processCompletedLineLocked(line))
         }
         if tail.hasSuffix(" ") || tail.hasSuffix("\t") {
-            found.append(contentsOf: extractLocked(from: tail))
+            if !pendingURL.isEmpty {
+                let candidate = tail.trimmingCharacters(in: .whitespaces)
+                if candidate.isEmpty {
+                    found.append(contentsOf: flushPendingWrapLocked())
+                }
+            }
+            if pendingURL.isEmpty {
+                found.append(contentsOf: extractLocked(from: tail))
+            }
         }
         return found
+    }
+
+    public func flushPendingWrap() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return flushPendingWrapLocked()
     }
 
     public func flush() -> [URL] {
         lock.lock()
         defer { lock.unlock() }
-        guard !partial.isEmpty else { return [] }
-        let clean = stripANSI(partial)
-        partial = ""
-        return extractLocked(from: clean)
+        var out: [URL] = []
+        if !escapeTail.isEmpty {
+            let remainingRaw = escapeTail
+            escapeTail = ""
+            out.append(contentsOf: extractOSC8Locked(from: remainingRaw))
+            partial += stripANSI(remainingRaw)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
+        if !partial.isEmpty {
+            let remaining = partial
+            partial = ""
+            for line in remaining.components(separatedBy: "\n") {
+                out.append(contentsOf: processCompletedLineLocked(line))
+            }
+        }
+        out.append(contentsOf: flushPendingWrapLocked())
+        return out
     }
 
     @discardableResult
@@ -396,6 +467,63 @@ public final class ANSIURLScanner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return seen.insert(rawURL).inserted
+    }
+
+    private func flushPendingWrapLocked() -> [URL] {
+        guard !pendingURL.isEmpty else { return [] }
+        let pending = pendingURL
+        pendingURL = ""
+        pendingIndent = 0
+        pendingLastWidth = 0
+        pendingCols = 0
+        return extractLocked(from: pending)
+    }
+
+    private func processCompletedLineLocked(_ line: String) -> [URL] {
+        var found: [URL] = []
+        if !pendingURL.isEmpty {
+            if let cont = Self.wrapContinuationToken(line, expectedIndent: pendingIndent) {
+                let effectiveCols = pendingCols > 0 ? pendingCols : 80
+                if pendingLastWidth >= effectiveCols - 2 {
+                    pendingURL += cont
+                    pendingLastWidth = line.count
+                    if !Self.lineReachesWrapMargin(line, cols: effectiveCols) {
+                        found.append(contentsOf: flushPendingWrapLocked())
+                    }
+                    return found
+                }
+            }
+            found.append(contentsOf: flushPendingWrapLocked())
+        }
+
+        if let (prefix, trailingURL, indent, lineWidth, effectiveCols) = Self.trailingWrappedURL(line, cols: cols) {
+            if !prefix.isEmpty {
+                found.append(contentsOf: extractLocked(from: prefix))
+            }
+            pendingURL = trailingURL
+            pendingIndent = indent
+            pendingLastWidth = lineWidth
+            pendingCols = effectiveCols
+            return found
+        }
+
+        found.append(contentsOf: extractLocked(from: line))
+        return found
+    }
+
+    private func extractOSC8Locked(from raw: String) -> [URL] {
+        let range = NSRange(raw.startIndex..., in: raw)
+        let matches = Self.osc8Regex.matches(in: raw, options: [], range: range)
+        var out: [URL] = []
+        for match in matches {
+            guard match.numberOfRanges >= 2,
+                  let swiftRange = Range(match.range(at: 1), in: raw) else { continue }
+            let uri = raw[swiftRange].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !uri.isEmpty {
+                out.append(contentsOf: extractLocked(from: uri))
+            }
+        }
+        return out
     }
 
     private func stripANSI(_ input: String) -> String {
@@ -451,5 +579,290 @@ public final class ANSIURLScanner: @unchecked Sendable {
             }
         }
         return s
+    }
+
+    static func splitIncompleteEscape(_ input: String) -> (complete: String, trailing: String) {
+        let bytes = Array(input.utf8)
+        let maxInspect = 4096
+        let startIdx = max(0, bytes.count - maxInspect)
+        var lastEsc = -1
+        for i in stride(from: bytes.count - 1, through: startIdx, by: -1) {
+            if bytes[i] == 0x1B {
+                lastEsc = i
+                break
+            }
+        }
+        guard lastEsc >= 0 else {
+            return (input, "")
+        }
+
+        let rem = bytes[lastEsc...]
+        let incomplete: Bool
+        if rem.count == 1 {
+            incomplete = true
+        } else {
+            let next = bytes[lastEsc + 1]
+            switch next {
+            case 0x5B: // '[' CSI
+                var terminated = false
+                for j in (lastEsc + 2)..<bytes.count {
+                    if bytes[j] >= 0x40 && bytes[j] <= 0x7E {
+                        terminated = true
+                        break
+                    }
+                }
+                incomplete = !terminated
+            case 0x5D, 0x50, 0x5E, 0x5F: // ']', 'P', '^', '_' OSC/DCS/PM/APC
+                var terminated = false
+                var j = lastEsc + 2
+                while j < bytes.count {
+                    if bytes[j] == 0x07 {
+                        terminated = true
+                        break
+                    }
+                    if bytes[j] == 0x1B && j + 1 < bytes.count && bytes[j + 1] == 0x5C {
+                        terminated = true
+                        break
+                    }
+                    j += 1
+                }
+                incomplete = !terminated
+            case 0x28, 0x29: // '(', ')' charset designation
+                incomplete = rem.count < 3
+            default:
+                incomplete = false
+            }
+        }
+
+        guard incomplete else {
+            return (input, "")
+        }
+        let splitIndex = input.utf8.index(input.utf8.startIndex, offsetBy: lastEsc)
+        return (String(input[..<splitIndex]), String(input[splitIndex...]))
+    }
+
+    private static func trailingWrappedURL(
+        _ line: String,
+        cols: Int
+    ) -> (prefix: String, trailingURL: String, indent: Int, lineWidth: Int, effectiveCols: Int)? {
+        guard !line.isEmpty else { return nil }
+        if line.hasSuffix(" ") || line.hasSuffix("\t") {
+            return nil
+        }
+        let effectiveCols = cols > 0 ? cols : 80
+        guard lineReachesWrapMargin(line, cols: effectiveCols) else {
+            return nil
+        }
+
+        let range = NSRange(line.startIndex..., in: line)
+        let matches = urlRegex.matches(in: line, options: [], range: range)
+        guard let last = matches.last,
+              let swiftRange = Range(last.range, in: line),
+              swiftRange.upperBound == line.endIndex else {
+            return nil
+        }
+
+        let indent = leadingSpaces(line)
+        let prefix = String(line[..<swiftRange.lowerBound])
+        let trailingURL = String(line[swiftRange])
+        return (prefix, trailingURL, indent, line.count, effectiveCols)
+    }
+
+    private static func lineReachesWrapMargin(_ line: String, cols: Int) -> Bool {
+        let trimmedRight = line.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+        return !trimmedRight.isEmpty && trimmedRight.count == line.count && line.count >= cols - 2
+    }
+
+    private static func wrapContinuationToken(_ line: String, expectedIndent: Int) -> String? {
+        guard !line.isEmpty else { return nil }
+        let indent = leadingSpaces(line)
+        if indent != 0 && indent != expectedIndent {
+            return nil
+        }
+        let rest = String(line.dropFirst(indent))
+        guard !rest.isEmpty else { return nil }
+        if rest.lowercased().hasPrefix("http://") || rest.lowercased().hasPrefix("https://") {
+            return nil
+        }
+        for scalar in rest.unicodeScalars {
+            let v = scalar.value
+            if v <= 0x20 || v == 0x7F || scalar == "<" || scalar == ">" || scalar == "'" || scalar == "\"" || scalar == "`" {
+                return nil
+            }
+        }
+        return rest
+    }
+
+    private static func leadingSpaces(_ line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " {
+                count += 1
+            } else {
+                break
+            }
+        }
+        return count
+    }
+}
+
+/// Bounded terminal transcript accumulator that strips ANSI/OSC escape codes
+/// and collapses `\r` / erase-line (`\x1b[2K`, `\x1b[K`) spinner overwrites so
+/// LiveSessionView renders clean, readable output with bounded memory usage.
+public final class TerminalTextBuffer: @unchecked Sendable {
+    public static let defaultMaxBytes = 64 * 1024
+
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private var escapeTail = ""
+    private var committedLines: [String] = []
+    private var currentLine = ""
+    private var cursorAtLineStart = false
+    private var committedBytes = 0
+
+    public init(maxBytes: Int = defaultMaxBytes) {
+        self.maxBytes = max(1024, maxBytes)
+    }
+
+    public var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        if committedLines.isEmpty {
+            return currentLine
+        }
+        if currentLine.isEmpty {
+            return committedLines.joined(separator: "\n") + "\n"
+        }
+        return committedLines.joined(separator: "\n") + "\n" + currentLine
+    }
+
+    public func append(_ data: Data) {
+        append(String(decoding: data, as: UTF8.self))
+    }
+
+    public func append(_ chunk: String) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let combined = escapeTail + chunk
+        let (complete, trailing) = ANSIURLScanner.splitIncompleteEscape(combined)
+        escapeTail = trailing
+
+        let scalars = Array(complete.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s.value == 0x1B {
+                // Parse escape sequence and react to erase-line / carriage-home CSI codes.
+                if i + 1 >= scalars.count {
+                    break
+                }
+                let next = scalars[i + 1]
+                if next == "[" {
+                    var j = i + 2
+                    var params = ""
+                    while j < scalars.count {
+                        let v = scalars[j].value
+                        if v >= 0x40 && v <= 0x7E {
+                            let finalChar = scalars[j]
+                            if finalChar == "K" {
+                                if params.isEmpty || params == "0" || params == "2" {
+                                    if params == "2" || cursorAtLineStart {
+                                        currentLine = ""
+                                    }
+                                } else if params == "1" {
+                                    currentLine = ""
+                                }
+                            } else if finalChar == "G" && (params.isEmpty || params == "0" || params == "1") {
+                                cursorAtLineStart = true
+                            }
+                            j += 1
+                            break
+                        }
+                        params.unicodeScalars.append(scalars[j])
+                        j += 1
+                    }
+                    i = j
+                    continue
+                } else if next == "]" || next == "P" || next == "^" || next == "_" {
+                    var j = i + 2
+                    while j < scalars.count {
+                        if scalars[j].value == 0x07 {
+                            j += 1
+                            break
+                        }
+                        if scalars[j].value == 0x1B && j + 1 < scalars.count && scalars[j + 1] == "\\" {
+                            j += 2
+                            break
+                        }
+                        j += 1
+                    }
+                    i = j
+                    continue
+                } else if next == "(" || next == ")" {
+                    i = min(scalars.count, i + 3)
+                    continue
+                } else {
+                    i = min(scalars.count, i + 2)
+                    continue
+                }
+            }
+
+            switch s.value {
+            case 0x0D: // '\r'
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x0A {
+                    commitCurrentLineLocked()
+                    i += 2
+                } else {
+                    cursorAtLineStart = true
+                    i += 1
+                }
+            case 0x0A: // '\n'
+                commitCurrentLineLocked()
+                i += 1
+            case 0x08: // backspace
+                if cursorAtLineStart {
+                    cursorAtLineStart = false
+                } else if !currentLine.isEmpty {
+                    currentLine.removeLast()
+                }
+                i += 1
+            case 0x09: // tab
+                if cursorAtLineStart {
+                    currentLine = ""
+                    cursorAtLineStart = false
+                }
+                currentLine.append("\t")
+                i += 1
+            default:
+                if s.value >= 0x20 && s.value != 0x7F {
+                    if cursorAtLineStart {
+                        currentLine = ""
+                        cursorAtLineStart = false
+                    }
+                    currentLine.unicodeScalars.append(s)
+                }
+                i += 1
+            }
+        }
+
+        trimToMaxBytesLocked()
+    }
+
+    private func commitCurrentLineLocked() {
+        committedLines.append(currentLine)
+        committedBytes += currentLine.utf8.count + 1
+        currentLine = ""
+        cursorAtLineStart = false
+    }
+
+    private func trimToMaxBytesLocked() {
+        while committedBytes + currentLine.utf8.count > maxBytes && !committedLines.isEmpty {
+            let removed = committedLines.removeFirst()
+            committedBytes -= (removed.utf8.count + 1)
+        }
+        if currentLine.utf8.count > maxBytes {
+            currentLine = String(currentLine.suffix(maxBytes))
+        }
     }
 }

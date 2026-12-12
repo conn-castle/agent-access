@@ -323,11 +323,43 @@ public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, U
     }
 }
 
-public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Sendable {
-    private let task: URLSessionWebSocketTask
+private final class KeepalivePingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
 
-    public init(task: URLSessionWebSocketTask) {
+    func claim() -> Bool {
+        lock.withLock {
+            guard !claimed else { return false }
+            claimed = true
+            return true
+        }
+    }
+}
+
+public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Sendable {
+    public static let defaultKeepaliveInterval: Duration = .seconds(25)
+    public static let defaultPingTimeout: Duration = .seconds(10)
+
+    private let task: URLSessionWebSocketTask
+    private let keepaliveLock = NSLock()
+    private var keepaliveTask: Task<Void, Never>?
+
+    public init(
+        task: URLSessionWebSocketTask,
+        keepaliveInterval: Duration? = defaultKeepaliveInterval,
+        pingTimeout: Duration = defaultPingTimeout
+    ) {
         self.task = task
+        if let keepaliveInterval, keepaliveInterval > .zero {
+            let timeout = pingTimeout > .zero ? pingTimeout : Self.defaultPingTimeout
+            self.keepaliveTask = Task { [weak self] in
+                await self?.runKeepaliveLoop(interval: keepaliveInterval, timeout: timeout)
+            }
+        }
+    }
+
+    deinit {
+        stopKeepalive()
     }
 
     public func send(_ frame: Agentaccess_V1_WireFrame) async throws {
@@ -341,6 +373,7 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
         do {
             message = try await task.receive()
         } catch {
+            stopKeepalive()
             let code = task.closeCode
             if code != .invalid {
                 let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
@@ -367,9 +400,57 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
     }
 
     public func close(code: Int, reason: String?) {
+        stopKeepalive()
         let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
         let reasonData = reason.map { Data($0.utf8) }
         task.cancel(with: closeCode, reason: reasonData)
+    }
+
+    private func stopKeepalive() {
+        let existing: Task<Void, Never>? = keepaliveLock.withLock {
+            let current = keepaliveTask
+            keepaliveTask = nil
+            return current
+        }
+        existing?.cancel()
+    }
+
+    private func runKeepaliveLoop(interval: Duration, timeout: Duration) async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: interval)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            let wsTask = self.task
+            let pongReceived = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let gate = KeepalivePingGate()
+                let timeoutTask = Task {
+                    try? await Task.sleep(for: timeout)
+                    if gate.claim() {
+                        continuation.resume(returning: false)
+                    }
+                }
+                wsTask.sendPing { error in
+                    timeoutTask.cancel()
+                    if gate.claim() {
+                        continuation.resume(returning: error == nil)
+                    }
+                }
+            }
+
+            if !pongReceived {
+                if !Task.isCancelled {
+                    wsTask.cancel(
+                        with: .goingAway,
+                        reason: Data("keepalive ping failed".utf8)
+                    )
+                }
+                return
+            }
+        }
     }
 }
 
@@ -733,15 +814,20 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         )
 
         var request = URLRequest(url: wsURL)
+        request.timeoutInterval = 15
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
 
         let wsTask = session.webSocketTask(with: request)
         wsTask.maximumMessageSize = 4 * 1024 * 1024
 
-        let hostNonce: Data = try await withCheckedThrowingContinuation { continuation in
-            delegate.registerWebSocketHandshake(taskID: wsTask.taskIdentifier, continuation: continuation)
-            wsTask.resume()
+        let hostNonce: Data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.registerWebSocketHandshake(taskID: wsTask.taskIdentifier, continuation: continuation)
+                wsTask.resume()
+            }
+        } onCancel: {
+            wsTask.cancel(with: .goingAway, reason: nil)
         }
         return (URLSessionAppSessionSocket(task: wsTask), hostNonce)
     }

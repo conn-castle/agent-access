@@ -169,6 +169,13 @@ public final class SystemKeychainStore: KeychainStoring, @unchecked Sendable {
 
         let addQuery = accountKeyAddQuery(key, userID: userID)
         let addStatus = secItem.add(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = secItem.update(query as CFDictionary, updateAttributes as CFDictionary)
+            guard retryStatus == errSecSuccess else {
+                throw KeychainStoreError.unhandledStatus(retryStatus)
+            }
+            return
+        }
         guard addStatus == errSecSuccess else {
             throw KeychainStoreError.unhandledStatus(addStatus)
         }
@@ -464,6 +471,13 @@ public final class SystemKeychainStore: KeychainStoring, @unchecked Sendable {
 
         let addQuery = localAddQuery(data, account: account)
         let addStatus = secItem.add(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = secItem.update(query as CFDictionary, updateAttributes as CFDictionary)
+            guard retryStatus == errSecSuccess else {
+                throw KeychainStoreError.unhandledStatus(retryStatus)
+            }
+            return
+        }
         guard addStatus == errSecSuccess else {
             throw KeychainStoreError.unhandledStatus(addStatus)
         }

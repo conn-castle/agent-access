@@ -141,6 +141,42 @@ func ReplayLoopbackHTTP(ctx context.Context, req *pb.LoopbackHTTPRequest) *pb.Lo
 	return resp
 }
 
+var loopbackHopByHopHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+func isLoopbackHopByHop(name string) bool {
+	_, ok := loopbackHopByHopHeaders[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
+func collectConnectionTokens(headers []*pb.HTTPHeader) map[string]struct{} {
+	var extra map[string]struct{}
+	for _, h := range headers {
+		if h == nil || !strings.EqualFold(h.Name, "Connection") {
+			continue
+		}
+		for _, tok := range strings.Split(h.Value, ",") {
+			t := strings.ToLower(strings.TrimSpace(tok))
+			if t != "" {
+				if extra == nil {
+					extra = make(map[string]struct{})
+				}
+				extra[t] = struct{}{}
+			}
+		}
+	}
+	return extra
+}
+
 func doLoopbackOnce(ctx context.Context, targetAddr string, req *pb.LoopbackHTTPRequest) (*pb.LoopbackHTTPResponse, error) {
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	transport := &http.Transport{
@@ -169,8 +205,16 @@ func doLoopbackOnce(ctx context.Context, targetAddr string, req *pb.LoopbackHTTP
 	}
 	// Preserve original Host header faithfully (e.g. localhost:1455 or 127.0.0.1:1455).
 	httpReq.Host = req.HostHeader
+	connTokens := collectConnectionTokens(req.Headers)
 	for _, h := range req.Headers {
-		if strings.EqualFold(h.Name, "Host") {
+		if h == nil {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(h.Name))
+		if lower == "" || lower == "host" || lower == "content-length" || isLoopbackHopByHop(lower) {
+			continue
+		}
+		if _, skip := connTokens[lower]; skip {
 			continue
 		}
 		httpReq.Header.Add(h.Name, h.Value)
@@ -194,7 +238,25 @@ func doLoopbackOnce(ctx context.Context, targetAddr string, req *pb.LoopbackHTTP
 		StatusCode:    uint32(httpResp.StatusCode),
 		Body:          body,
 	}
+	var respConnTokens map[string]struct{}
+	for _, v := range httpResp.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				if respConnTokens == nil {
+					respConnTokens = make(map[string]struct{})
+				}
+				respConnTokens[t] = struct{}{}
+			}
+		}
+	}
 	for k, vals := range httpResp.Header {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if isLoopbackHopByHop(lower) {
+			continue
+		}
+		if _, skip := respConnTokens[lower]; skip {
+			continue
+		}
 		for _, v := range vals {
 			out.Headers = append(out.Headers, &pb.HTTPHeader{Name: k, Value: v})
 		}

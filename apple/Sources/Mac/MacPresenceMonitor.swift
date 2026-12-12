@@ -199,10 +199,20 @@ public final class MacPresenceMonitor {
         hasReportedOfflineForTermination = completed
     }
 
+    public func reportCurrentStatusIfSignedIn() async {
+        guard isSignedIn() else { return }
+        let status = currentStatus
+        let toAck = status == .onlineUnlocked ? unacknowledgedDisplayedIDs() : []
+        await dispatchPresence(status: status, shownRequestIDs: toAck)
+    }
+
     public func renewLeaseNow() async {
-        guard isSignedIn(), !pendingRequestIDs().isEmpty else { return }
-        let toAck = currentStatus == .onlineUnlocked ? unacknowledgedDisplayedIDs() : []
-        await dispatchPresence(status: currentStatus, shownRequestIDs: toAck)
+        // Keep the relay's 45s Mac presence lease warm whenever the Mac is
+        // signed in and unlocked—even with zero pending requests—so the next
+        // incoming request routes Mac-first instead of escalating immediately.
+        guard isSignedIn(), currentStatus == .onlineUnlocked else { return }
+        let toAck = unacknowledgedDisplayedIDs()
+        await dispatchPresence(status: .onlineUnlocked, shownRequestIDs: toAck)
     }
 
     // MARK: - Notification Observers

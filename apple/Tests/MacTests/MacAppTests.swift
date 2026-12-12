@@ -784,3 +784,51 @@ private final class LoopbackTestRecorder: @unchecked Sendable {
     #expect(!manager.isEnabled)
     #expect(manager.requiresApproval)
 }
+
+@MainActor
+@Test func macPresenceMonitorRenewsIdleUnlockedLeaseAndStopsWhenLocked() async throws {
+    let distributedCenter = NotificationCenter()
+    let recorder = PresenceRecorder()
+    var signedIn = false
+
+    let monitor = MacPresenceMonitor(
+        isSignedIn: { signedIn },
+        pendingRequestIDs: { [] }, // Zero pending requests!
+        sendPresence: { status, shownIDs in
+            recorder.record(status: status, shownRequestIDs: shownIDs)
+        },
+        workspaceCenter: NotificationCenter(),
+        distributedCenter: distributedCenter,
+        appCenter: NotificationCenter(),
+        leaseRenewalInterval: .milliseconds(35),
+        ackCoalesceDelay: .zero
+    )
+
+    // Starts monitoring BEFORE sign-in restore completes (mirrors app launch).
+    monitor.startMonitoring()
+    defer { monitor.stopMonitoring() }
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(recorder.calls.isEmpty)
+
+    // Sign-in completes -> reportCurrentStatusIfSignedIn sends initial unlocked lease immediately.
+    signedIn = true
+    await monitor.reportCurrentStatusIfSignedIn()
+    #expect(recorder.calls.count == 1)
+    #expect(recorder.calls[0] == PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: []))
+
+    // Periodic lease renewal MUST keep firing even with 0 pending requests while unlocked.
+    try await Task.sleep(for: .milliseconds(100))
+    let countWhileUnlocked = recorder.calls.count
+    #expect(countWhileUnlocked >= 3)
+    #expect(recorder.calls.allSatisfy { $0.status == .onlineUnlocked })
+
+    // Locking the screen reports .locked once and stops periodic lease renewal.
+    distributedCenter.post(name: MacPresenceMonitor.screenIsLockedNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(monitor.currentStatus == .locked)
+    let countAfterLock = recorder.calls.count
+    #expect(recorder.calls.last == PresenceRecorder.Call(status: .locked, shownRequestIDs: []))
+
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(recorder.calls.count == countAfterLock)
+}

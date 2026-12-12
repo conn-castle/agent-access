@@ -95,7 +95,12 @@ func NewRealAppleAuthVerifier(cfg AppleAuthConfig) (*RealAppleAuthVerifier, erro
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	clock := cfg.Clock
 	if clock == nil {

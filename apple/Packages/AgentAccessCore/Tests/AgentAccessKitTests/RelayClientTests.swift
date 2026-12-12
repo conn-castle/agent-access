@@ -624,3 +624,82 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
     #expect(snap2.baseURL.absoluteString == "https://\(host2)")
     #expect(snap2.deviceToken == nil)
 }
+
+@Test func urlSessionAppSessionSocketKeepaliveClosesUnresponsivePeer() async throws {
+    let listener = try NWListener(using: .tcp, on: .any)
+    let portQueue = DispatchQueue(label: "ws-keepalive-test-listener")
+    final class HeldConnBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var conn: NWConnection?
+        func hold(_ c: NWConnection) { lock.withLock { conn = c } }
+        func close() { lock.withLock { conn?.cancel(); conn = nil } }
+    }
+    let heldConn = HeldConnBox()
+
+    let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+        nonisolated(unsafe) var resumed = false
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if !resumed, let port = listener.port?.rawValue {
+                    resumed = true
+                    continuation.resume(returning: port)
+                }
+            case .failed(let error):
+                if !resumed {
+                    resumed = true
+                    continuation.resume(throwing: error)
+                }
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            heldConn.hold(conn)
+            conn.start(queue: portQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                guard let data, let requestText = String(data: data, encoding: .utf8) else { return }
+                let lines = requestText.components(separatedBy: "\r\n")
+                var secKey = ""
+                for line in lines where line.lowercased().hasPrefix("sec-websocket-key:") {
+                    secKey = line.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                }
+                let magic = secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                let accept = Data(Insecure.SHA1.hash(data: Data(magic.utf8))).base64EncodedString()
+                let handshake = [
+                    "HTTP/1.1 101 Switching Protocols",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    "Sec-WebSocket-Accept: \(accept)",
+                    "",
+                    "",
+                ].joined(separator: "\r\n")
+                // Complete upgrade and deliberately ignore all subsequent ping frames (blackhole peer).
+                conn.send(content: Data(handshake.utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        listener.start(queue: portQueue)
+    }
+    defer {
+        heldConn.close()
+        listener.cancel()
+    }
+
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let wsTask = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(boundPort)/v1/sessions/req/app")!)
+    wsTask.resume()
+
+    let socket = URLSessionAppSessionSocket(
+        task: wsTask,
+        keepaliveInterval: .milliseconds(40),
+        pingTimeout: .milliseconds(60)
+    )
+
+    let start = ContinuousClock.now
+    await #expect(throws: RelayClientError.self) {
+        _ = try await socket.receive()
+    }
+    let elapsed = start.duration(to: .now)
+    #expect(elapsed < .seconds(2))
+}
