@@ -4321,23 +4321,65 @@ func TestWebSocketKeepalivePingLoop(t *testing.T) {
 	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/app?attempt=1", authResp.DeviceToken)
 	defer appConn.CloseNow()
 
-	// Pump reads on both clients while multiple 20ms keepalive Ping cycles run;
-	// neither connection should drop during quiet periods.
-	readCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	// Pump reads on both clients while multiple 20ms keepalive Ping cycles run,
+	// then send a real frame in each direction to prove both WebSockets stayed
+	// alive and usable without racing Read context cancellation against Pong writes.
+	sessionCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	errCh := make(chan error, 2)
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	hostGot := make(chan readResult, 1)
+	appGot := make(chan readResult, 1)
 	go func() {
-		_, _, err := hostConn.Read(readCtx)
-		errCh <- err
+		_, data, err := hostConn.Read(sessionCtx)
+		hostGot <- readResult{data: data, err: err}
 	}()
 	go func() {
-		_, _, err := appConn.Read(readCtx)
-		errCh <- err
+		_, data, err := appConn.Read(sessionCtx)
+		appGot <- readResult{data: data, err: err}
 	}()
-	for i := 0; i < 2; i++ {
-		if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected quiet WS session kept alive through keepalive pings, got %v", err)
-		}
+
+	time.Sleep(120 * time.Millisecond)
+
+	hostNonce := randomSessionNonce(t)
+	appNonce := randomSessionNonce(t)
+	appToHost, err := proto.Marshal(&pb.WireFrame{
+		RequestId: "req-ws-ping",
+		Attempt:   1,
+		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
+		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
+		HostNonce: hostNonce,
+		AppNonce:  appNonce,
+	})
+	if err != nil {
+		t.Fatalf("marshal appToHost: %v", err)
+	}
+	hostToApp, err := proto.Marshal(&pb.WireFrame{
+		RequestId: "req-ws-ping",
+		Attempt:   1,
+		Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
+		HostNonce: hostNonce,
+		AppNonce:  appNonce,
+	})
+	if err != nil {
+		t.Fatalf("marshal hostToApp: %v", err)
+	}
+	if err := appConn.Write(sessionCtx, websocket.MessageBinary, appToHost); err != nil {
+		t.Fatalf("app write after keepalive pings failed: %v", err)
+	}
+	if err := hostConn.Write(sessionCtx, websocket.MessageBinary, hostToApp); err != nil {
+		t.Fatalf("host write after keepalive pings failed: %v", err)
+	}
+
+	if res := <-hostGot; res.err != nil || !bytes.Equal(res.data, appToHost) {
+		t.Fatalf("expected host to receive frame after keepalive pings, got len=%d err=%v", len(res.data), res.err)
+	}
+	if res := <-appGot; res.err != nil || !bytes.Equal(res.data, hostToApp) {
+		t.Fatalf("expected app to receive frame after keepalive pings, got len=%d err=%v", len(res.data), res.err)
 	}
 }
 
