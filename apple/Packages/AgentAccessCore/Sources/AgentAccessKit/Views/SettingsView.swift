@@ -161,8 +161,10 @@ public struct SettingsView<LeadingSections: View>: View {
                 }
             }
 
-            Section("Legal") {
+            Section("Support & Legal") {
+                Link("Support & Help", destination: AgentAccessConstants.supportURL)
                 Link("Privacy Policy", destination: AgentAccessConstants.privacyPolicyURL)
+                Link("Service Terms", destination: AgentAccessConstants.serviceTermsURL)
                 Link("Terms of Use (Apple Standard EULA)", destination: AgentAccessConstants.termsOfUseURL)
             }
 

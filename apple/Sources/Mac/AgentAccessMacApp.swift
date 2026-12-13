@@ -145,9 +145,10 @@ public struct MacSignInView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Link("Privacy Policy", destination: AgentAccessConstants.privacyPolicyURL)
-                Link("Terms of Use (EULA)", destination: AgentAccessConstants.termsOfUseURL)
+                Link("Service Terms", destination: AgentAccessConstants.serviceTermsURL)
+                Link("Apple EULA", destination: AgentAccessConstants.termsOfUseURL)
             }
             .font(.caption)
             .foregroundStyle(.secondary)

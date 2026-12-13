@@ -6,6 +6,7 @@ export interface PagesContext {
   params?: {
     path?: string | string[];
   };
+  waitUntil?: (promise: Promise<unknown>) => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -34,7 +35,10 @@ function extractRawPathname(requestUrl: string): string | null {
   return null;
 }
 
-function resolveTargetUrl(request: Request, paramsPath?: string | string[]): URL | null {
+function resolveTarget(
+  request: Request,
+  paramsPath?: string | string[],
+): { url: URL; isAssetPath: boolean } | null {
   const rawPathname = extractRawPathname(request.url);
   if (!rawPathname) {
     return null;
@@ -89,42 +93,10 @@ function resolveTargetUrl(request: Request, paramsPath?: string | string[]): URL
   if (targetUrl.origin !== targetOrigin) {
     return null;
   }
-  return targetUrl;
+  return { url: targetUrl, isAssetPath };
 }
 
-export async function onRequest(context: PagesContext): Promise<Response> {
-  const { request, params, fetchImpl } = context;
-
-  const targetUrl = resolveTargetUrl(request, params?.path);
-  if (!targetUrl) {
-    return new Response("Bad Request", { status: 400 });
-  }
-
-  const method = request.method.toUpperCase();
-
-  const upstreamHeaders = new Headers(request.headers);
-  upstreamHeaders.delete("cookie");
-  upstreamHeaders.delete("authorization");
-  upstreamHeaders.delete("proxy-authorization");
-  upstreamHeaders.delete("cf-connecting-ip");
-  upstreamHeaders.delete("x-forwarded-for");
-  upstreamHeaders.delete("x-real-ip");
-  upstreamHeaders.set("host", targetUrl.host);
-
-  const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
-  const init: RequestInit & { duplex?: "half" } = {
-    method,
-    headers: upstreamHeaders,
-    redirect: "manual",
-  };
-  if (hasBody) {
-    init.body = request.body;
-    init.duplex = "half";
-  }
-
-  const fetcher = fetchImpl ?? globalThis.fetch;
-  const upstreamResponse = await fetcher(targetUrl.toString(), init);
-
+function sanitizeResponse(upstreamResponse: Response): Response {
   const responseHeaders = new Headers(upstreamResponse.headers);
   responseHeaders.delete("set-cookie");
   for (const key of Array.from(responseHeaders.keys())) {
@@ -138,4 +110,65 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     statusText: upstreamResponse.statusText,
     headers: responseHeaders,
   });
+}
+
+export async function onRequest(context: PagesContext): Promise<Response> {
+  const { request, params, waitUntil, fetchImpl } = context;
+
+  const target = resolveTarget(request, params?.path);
+  if (!target) {
+    return new Response("Bad Request", { status: 400 });
+  }
+
+  const method = request.method.toUpperCase();
+  const fetcher = fetchImpl ?? globalThis.fetch;
+
+  const defaultCache =
+    target.isAssetPath &&
+    method === "GET" &&
+    typeof caches !== "undefined" &&
+    "default" in caches
+      ? (caches as unknown as { default: Cache }).default
+      : undefined;
+
+  if (defaultCache) {
+    const cached = await defaultCache.match(request);
+    if (cached) {
+      return cached;
+    }
+  }
+
+  const upstreamHeaders = new Headers(request.headers);
+  upstreamHeaders.delete("cookie");
+  upstreamHeaders.delete("authorization");
+  upstreamHeaders.delete("proxy-authorization");
+  upstreamHeaders.delete("referer");
+  upstreamHeaders.delete("x-real-ip");
+  upstreamHeaders.delete("x-forwarded-for");
+
+  const cfConnectingIp = request.headers.get("cf-connecting-ip")?.trim();
+  upstreamHeaders.delete("cf-connecting-ip");
+  if (!target.isAssetPath && cfConnectingIp) {
+    upstreamHeaders.set("x-forwarded-for", cfConnectingIp);
+  }
+  upstreamHeaders.set("host", target.url.host);
+
+  const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
+  const init: RequestInit = {
+    method,
+    headers: upstreamHeaders,
+    redirect: "manual",
+  };
+  if (hasBody) {
+    init.body = await request.arrayBuffer();
+  }
+
+  const upstreamResponse = await fetcher(target.url.toString(), init);
+  const response = sanitizeResponse(upstreamResponse);
+
+  if (defaultCache && response.ok && typeof waitUntil === "function") {
+    waitUntil(defaultCache.put(request, response.clone()));
+  }
+
+  return response;
 }

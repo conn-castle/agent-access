@@ -42,7 +42,16 @@ function resolveRouteToFile(urlPath) {
   return path.join(WEB_ROOT, clean.slice(1), "index.html");
 }
 
-test("lantern proxy routes ingestion requests to us.i.posthog.com and strips sensitive request/response headers", async () => {
+test("_routes.json limits Pages Function invocations to /lantern/*", () => {
+  const routes = JSON.parse(readWebFile("_routes.json"));
+  assert.deepEqual(routes, {
+    version: 1,
+    include: ["/lantern/*"],
+    exclude: [],
+  });
+});
+
+test("lantern proxy routes ingestion requests to us.i.posthog.com, forwards CF-Connecting-IP, and strips sensitive headers", async () => {
   let capturedUrl = null;
   let capturedInit = null;
 
@@ -64,13 +73,14 @@ test("lantern proxy routes ingestion requests to us.i.posthog.com and strips sen
     method: "POST",
     headers: {
       origin: "https://agent-access.dev",
+      referer: "https://agent-access.dev/?secret_query=1",
       "content-type": "application/json",
       cookie: "session=secret-cookie",
       authorization: "Bearer secret-token",
       "proxy-authorization": "Basic secret",
       "cf-connecting-ip": "203.0.113.10",
-      "x-forwarded-for": "203.0.113.10",
-      "x-real-ip": "203.0.113.10",
+      "x-forwarded-for": "198.51.100.99",
+      "x-real-ip": "198.51.100.99",
       "x-custom": "keep-me",
     },
     body: JSON.stringify({ event: "pageview" }),
@@ -86,9 +96,10 @@ test("lantern proxy routes ingestion requests to us.i.posthog.com and strips sen
   assert.equal(capturedInit.headers.get("cookie"), null);
   assert.equal(capturedInit.headers.get("authorization"), null);
   assert.equal(capturedInit.headers.get("proxy-authorization"), null);
+  assert.equal(capturedInit.headers.get("referer"), null);
   assert.equal(capturedInit.headers.get("cf-connecting-ip"), null);
-  assert.equal(capturedInit.headers.get("x-forwarded-for"), null);
   assert.equal(capturedInit.headers.get("x-real-ip"), null);
+  assert.equal(capturedInit.headers.get("x-forwarded-for"), "203.0.113.10");
   assert.equal(capturedInit.headers.get("x-custom"), "keep-me");
   assert.equal(resp.headers.get("set-cookie"), null);
   assert.equal(resp.headers.get("access-control-allow-origin"), null);
@@ -99,7 +110,7 @@ test("lantern proxy routes ingestion requests to us.i.posthog.com and strips sen
   assert.equal(forwardedBody, JSON.stringify({ event: "pageview" }));
 });
 
-test("lantern proxy routes /lantern/static/* and /lantern/array/* to us-assets.i.posthog.com", async () => {
+test("lantern proxy routes /lantern/static/* and /lantern/array/* to us-assets.i.posthog.com without forwarding client IP", async () => {
   for (const [pathname, paramsPath, expectedPath] of [
     ["/lantern/static/array.js?v=1", ["static", "array.js"], "/static/array.js?v=1"],
     ["/lantern/static", ["static"], "/static"],
@@ -127,6 +138,7 @@ test("lantern proxy routes /lantern/static/* and /lantern/array/* to us-assets.i
       headers: {
         cookie: "leaked=1",
         authorization: "Basic abc",
+        referer: "https://agent-access.dev/docs",
         "cf-connecting-ip": "198.51.100.2",
         "x-forwarded-for": "198.51.100.2",
         "x-real-ip": "198.51.100.2",
@@ -145,6 +157,7 @@ test("lantern proxy routes /lantern/static/* and /lantern/array/* to us-assets.i
     assert.equal(capturedInit.headers.get("host"), "us-assets.i.posthog.com");
     assert.equal(capturedInit.headers.get("cookie"), null);
     assert.equal(capturedInit.headers.get("authorization"), null);
+    assert.equal(capturedInit.headers.get("referer"), null);
     assert.equal(capturedInit.headers.get("cf-connecting-ip"), null);
     assert.equal(capturedInit.headers.get("x-forwarded-for"), null);
     assert.equal(capturedInit.headers.get("x-real-ip"), null);
@@ -258,43 +271,62 @@ test("lantern proxy rejects path traversal, dot segments, and scheme bypasses wi
   assert.equal(called, false);
 });
 
-test("robots.txt and sitemap.xml are valid and reference expected URLs", () => {
+test("robots.txt and sitemap.xml are valid and reference all published URLs", () => {
   const robots = readWebFile("robots.txt");
   assert.match(robots, /User-agent:\s*\*/);
   assert.match(robots, /Allow:\s*\//);
   assert.match(robots, /Sitemap:\s*https:\/\/agent-access\.dev\/sitemap\.xml/);
 
   const sitemap = readWebFile("sitemap.xml");
-  for (const route of ["/", "/docs", "/privacy", "/terms"]) {
-    assert.equal(
-      sitemap.includes(`<loc>https://agent-access.dev${route}</loc>`),
+  for (const route of ["/", "/docs", "/support", "/privacy", "/terms"]) {
+    assert.ok(
       fs.existsSync(resolveRouteToFile(route)),
-      `sitemap.xml should list ${route} only when the page is published`,
+      `Expected published route ${route} to exist on disk`,
+    );
+    assert.ok(
+      sitemap.includes(`<loc>https://agent-access.dev${route}</loc>`),
+      `sitemap.xml missing ${route}`,
     );
   }
 });
 
-test("lantern.js has valid syntax, memory-only PostHog config, and no-ops when key is empty", () => {
+test("lantern.js uses standard Conn Castle Sites PostHog config and supports ?owner=1 tagging", () => {
   const code = readWebFile("lantern.js");
   assert.doesNotThrow(() => new vm.Script(code, { filename: "lantern.js" }));
-  assert.match(code, /\bconst POSTHOG_KEY = "(?:|phc_[A-Za-z0-9]{10,})";/);
+  assert.match(code, /\bconst POSTHOG_KEY = "phc_[A-Za-z0-9]{10,}";/);
   assert.ok(!code.includes('meta[name="posthog-key"]'));
   assert.ok(code.includes('"/lantern/static/array.js"'));
   assert.ok(code.includes('api_host: "/lantern"'));
   assert.ok(code.includes('ui_host: "https://us.posthog.com"'));
-  assert.ok(code.includes('persistence: "memory"'));
-  assert.ok(code.includes("autocapture: false"));
-  assert.ok(code.includes("capture_pageview: true"));
+  assert.ok(code.includes('defaults: "2026-08-30"'));
+  assert.ok(code.includes('person_profiles: "identified_only"'));
+  assert.ok(code.includes("autocapture: true"));
+  assert.ok(code.includes("capture_pageleave: true"));
+  assert.ok(code.includes("capture_heatmaps: true"));
+  assert.ok(code.includes("web_vitals: true"));
   assert.ok(code.includes("disable_session_recording: true"));
+  assert.ok(code.includes("disable_surveys: true"));
+  assert.ok(code.includes("capture_dead_clicks: false"));
+  assert.ok(code.includes("capture_exceptions: false"));
+  assert.ok(code.includes("advanced_disable_flags: true"));
 
-  const runWithOverride = (overrideKey) => {
+  const runWith = ({ overrideKey, href = "https://agent-access.dev/" }) => {
     const appended = [];
     const initCalls = [];
-    const windowObj = {};
+    const ownerCalls = [];
+    const registered = [];
+    const replacedUrls = [];
+    const windowObj = {
+      location: { href },
+      history: {
+        replaceState: (_state, _title, nextUrl) => replacedUrls.push(nextUrl),
+      },
+    };
     if (overrideKey !== undefined) {
       windowObj.__AGENT_ACCESS_POSTHOG_KEY__ = overrideKey;
     }
     const context = {
+      URL,
       window: windowObj,
       document: {
         createElement: (tag) => ({ tagName: tag.toUpperCase() }),
@@ -303,7 +335,15 @@ test("lantern.js has valid syntax, memory-only PostHog config, and no-ops when k
             appended.push(el);
             if (typeof el.onload === "function") {
               windowObj.posthog = {
-                init: (key, opts) => initCalls.push({ key, opts }),
+                init: (key, opts) => {
+                  initCalls.push({ key, opts });
+                  if (typeof opts.loaded === "function") {
+                    opts.loaded({
+                      setInternalOrTestUser: () => ownerCalls.push(true),
+                      register: (props) => registered.push(props),
+                    });
+                  }
+                },
               };
               el.onload();
             }
@@ -312,36 +352,45 @@ test("lantern.js has valid syntax, memory-only PostHog config, and no-ops when k
       },
     };
     vm.runInNewContext(code, context);
-    return { appended, initCalls };
+    return { appended, initCalls, ownerCalls, registered, replacedUrls };
   };
 
-  const emptyResult = runWithOverride("");
+  const emptyResult = runWith({ overrideKey: "" });
   assert.equal(emptyResult.appended.length, 0);
   assert.equal(emptyResult.initCalls.length, 0);
 
-  const keyMatch = code.match(/\bconst POSTHOG_KEY = "([^"]*)";/);
-  if (keyMatch && keyMatch[1] === "") {
-    const defaultResult = runWithOverride(undefined);
-    assert.equal(defaultResult.appended.length, 0);
-    assert.equal(defaultResult.initCalls.length, 0);
-  }
+  const normalResult = runWith({ overrideKey: "test_key_placeholder", href: "https://agent-access.dev/docs" });
+  assert.equal(normalResult.appended.length, 1);
+  assert.equal(normalResult.appended[0].src, "/lantern/static/array.js");
+  assert.equal(normalResult.appended[0].async, true);
+  assert.equal(normalResult.initCalls.length, 1);
+  assert.equal(normalResult.initCalls[0].key, "test_key_placeholder");
+  assert.equal(normalResult.initCalls[0].opts.api_host, "/lantern");
+  assert.equal(normalResult.initCalls[0].opts.ui_host, "https://us.posthog.com");
+  assert.equal(normalResult.initCalls[0].opts.defaults, "2026-08-30");
+  assert.equal(normalResult.initCalls[0].opts.person_profiles, "identified_only");
+  assert.equal(normalResult.initCalls[0].opts.autocapture, true);
+  assert.equal(normalResult.initCalls[0].opts.capture_pageleave, true);
+  assert.equal(normalResult.initCalls[0].opts.capture_heatmaps, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(normalResult.initCalls[0].opts.capture_performance)),
+    { web_vitals: true },
+  );
+  assert.equal(normalResult.initCalls[0].opts.disable_session_recording, true);
+  assert.equal(normalResult.initCalls[0].opts.disable_surveys, true);
+  assert.equal(normalResult.initCalls[0].opts.capture_dead_clicks, false);
+  assert.equal(normalResult.initCalls[0].opts.capture_exceptions, false);
+  assert.equal(normalResult.initCalls[0].opts.advanced_disable_flags, true);
+  assert.equal(normalResult.ownerCalls.length, 0);
+  assert.equal(normalResult.replacedUrls.length, 0);
 
-  const activeResult = runWithOverride("test_key_placeholder");
-  assert.equal(activeResult.appended.length, 1);
-  assert.equal(activeResult.appended[0].src, "/lantern/static/array.js");
-  assert.equal(activeResult.appended[0].async, true);
-  assert.equal(activeResult.initCalls.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(activeResult.initCalls[0])), {
-    key: "test_key_placeholder",
-    opts: {
-      api_host: "/lantern",
-      ui_host: "https://us.posthog.com",
-      persistence: "memory",
-      autocapture: false,
-      capture_pageview: true,
-      disable_session_recording: true,
-    },
+  const ownerResult = runWith({
+    overrideKey: "test_key_placeholder",
+    href: "https://agent-access.dev/?owner=1&ref=test#pricing",
   });
+  assert.equal(ownerResult.ownerCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(ownerResult.registered)), [{ is_owner: true }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(ownerResult.replacedUrls)), ["/?ref=test#pricing"]);
 });
 
 test("static HTML pages have valid structure, zero external CDNs, lantern wiring, and resolvable internal links", () => {
@@ -352,23 +401,21 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
     assert.ok(fs.existsSync(resolveRouteToFile(asset)), `Missing stylesheet asset ${asset}`);
   }
 
-  const requiredHtml = ["index.html", "docs/index.html", "404.html"];
-  const optionalLegalHtml = ["privacy/index.html", "terms/index.html"];
-  const pagesToCheck = [...requiredHtml];
+  const requiredHtml = [
+    "index.html",
+    "docs/index.html",
+    "support/index.html",
+    "privacy/index.html",
+    "terms/index.html",
+    "404.html",
+  ];
 
-  for (const rel of optionalLegalHtml) {
-    if (fs.existsSync(path.join(WEB_ROOT, rel))) {
-      pagesToCheck.push(rel);
-      const route = "/" + path.dirname(rel);
-      assert.ok(readWebFile("index.html").includes(`href="${route}"`), `Homepage missing ${route}`);
-    } else if (process.env.REQUIRE_LEGAL_PAGES === "1") {
-      assert.fail(`REQUIRE_LEGAL_PAGES=1 is set, but web/${rel} is missing`);
-    } else {
-      console.log(`Note: ${rel} is not present on disk yet (authored separately); skipping file check.`);
-    }
+  const homepage = readWebFile("index.html");
+  for (const route of ["/docs", "/support", "/privacy", "/terms"]) {
+    assert.ok(homepage.includes(`href="${route}"`), `Homepage missing footer/nav link to ${route}`);
   }
 
-  for (const rel of pagesToCheck) {
+  for (const rel of requiredHtml) {
     const html = readWebFile(rel);
     assert.match(html, /<title>[^<]+<\/title>/i, `${rel} missing <title>`);
     assert.match(html, /<main\b/i, `${rel} missing <main>`);
@@ -438,7 +485,7 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
   }
 });
 
-test("landing page, 404 page, and docs include required product and CLI content", () => {
+test("landing page, 404, docs, support, privacy, and terms include required content", () => {
   const indexHtml = readWebFile("index.html");
   const normalizedIndex = indexHtml.replace(/\s+/g, " ");
   for (const snippet of [
@@ -453,6 +500,9 @@ test("landing page, 404 page, and docs include required product and CLI content"
     "iCloud Keychain",
     "HKDF",
     'href="/docs"',
+    'href="/support"',
+    'href="/privacy"',
+    'href="/terms"',
     "end-to-end encrypted",
   ]) {
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
@@ -483,6 +533,7 @@ test("landing page, 404 page, and docs include required product and CLI content"
     "agent-access request",
     "agent-access wait",
     "agent-access cancel",
+    "agent-access version",
     "gh auth login --web --hostname github.com",
     "aws sso login",
     "codex login",
@@ -511,6 +562,55 @@ test("landing page, 404 page, and docs include required product and CLI content"
     !docsHtml.includes("verified directly against its installed"),
     "docs/index.html must not include stale --help verification claim",
   );
+
+  const privacyHtml = readWebFile("privacy/index.html").replace(/\s+/g, " ");
+  for (const snippet of [
+    "Hardware Breakout LLC under the Conn Castle Studios brand",
+    "intended for users in the United States",
+    "iCloud Keychain",
+    "Settings → Delete Account",
+    "does not automatically cancel an active Apple subscription",
+    "Do Not Track",
+    "as long as it is useful for understanding website traffic",
+    "We do not sell your personal information for money",
+    "mailto:support@agent-access.dev",
+  ]) {
+    assert.ok(privacyHtml.includes(snippet), `privacy/index.html missing required content: ${snippet}`);
+  }
+  for (const vendor of ["PostHog", "Cloudflare", "Amazon Web Services", "DynamoDB", "CloudWatch", "Formspree"]) {
+    assert.ok(
+      !privacyHtml.includes(vendor),
+      `privacy/index.html should stay category-based without naming vendor ${vendor}`,
+    );
+  }
+
+  const termsHtml = readWebFile("terms/index.html").replace(/\s+/g, " ");
+  for (const snippet of [
+    "Hardware Breakout LLC under the Conn Castle Studios brand",
+    "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/",
+    "https://polyformproject.org/licenses/perimeter/1.0.1",
+    "$12.00/year USD",
+    "14-day free trial",
+    "Settings → Delete Account",
+    "does not automatically cancel an active Apple subscription",
+    "State of New York",
+    "mailto:support@agent-access.dev",
+  ]) {
+    assert.ok(termsHtml.includes(snippet), `terms/index.html missing required content: ${snippet}`);
+  }
+
+  const supportHtml = readWebFile("support/index.html").replace(/\s+/g, " ");
+  for (const snippet of [
+    "mailto:support@agent-access.dev",
+    "https://github.com/conn-castle/agent-access/issues",
+    "https://apps.apple.com/account/subscriptions",
+    "Settings → Delete Account",
+    "Restore Purchases",
+    'href="/privacy"',
+    'href="/terms"',
+  ]) {
+    assert.ok(supportHtml.includes(snippet), `support/index.html missing required content: ${snippet}`);
+  }
 });
 
 test("web/ satisfies public-repo hygiene rules", () => {
