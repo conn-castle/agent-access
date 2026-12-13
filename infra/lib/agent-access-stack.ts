@@ -210,6 +210,7 @@ export class AgentAccessStack extends cdk.Stack {
       desiredCount: 1,
       minHealthyPercent: 0,
       maxHealthyPercent: 100,
+      circuitBreaker: { enable: true, rollback: true },
       assignPublicIp: true,
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
       securityGroups: [serviceSecurityGroup],

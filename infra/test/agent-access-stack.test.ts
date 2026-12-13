@@ -92,6 +92,10 @@ test('ECS cluster enables enhanced Container Insights and service deploys single
     DeploymentConfiguration: {
       MinimumHealthyPercent: 0,
       MaximumPercent: 100,
+      DeploymentCircuitBreaker: {
+        Enable: true,
+        Rollback: true,
+      },
     },
   });
 });

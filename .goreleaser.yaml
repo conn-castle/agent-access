@@ -20,7 +20,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w
+      - -s -w -X github.com/conn-castle/agent-access/cli.Version={{.Version}}
 
 archives:
   - id: default

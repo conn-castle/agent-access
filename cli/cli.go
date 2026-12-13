@@ -25,10 +25,17 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
+// Version is set at release build time via ldflags (-X github.com/conn-castle/agent-access/cli.Version=...).
+var Version = "dev"
+
 // Run executes the agent-access CLI and returns a process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printRootHelp(stdout)
+		return 0
+	}
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
+		fmt.Fprintln(stdout, Version)
 		return 0
 	}
 
@@ -73,6 +80,7 @@ Commands:
   request   Submit a durable auth request and immediately return its request ID
   wait      Wait (bounded) for a request to complete (use --timeout 0 to check status)
   cancel    Cancel an active auth request
+  version   Print the CLI version
 
 Run "agent-access <command> --help" for command-specific flags.
 `)

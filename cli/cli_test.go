@@ -1978,3 +1978,13 @@ func TestWaitCommandHandlesExpiredError(t *testing.T) {
 		t.Fatalf("expected exit=0 stdout=expired, got exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLIVersionFlag(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{arg}, &out, &errBuf)
+		if code != 0 || strings.TrimSpace(out.String()) != Version || errBuf.Len() != 0 {
+			t.Fatalf("arg %q: expected exit=0 stdout=%q stderr='', got exit=%d stdout=%q stderr=%q", arg, Version, code, out.String(), errBuf.String())
+		}
+	}
+}
