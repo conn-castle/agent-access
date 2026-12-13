@@ -538,6 +538,16 @@ public nonisolated struct Agentaccess_V1_RequestPayload: Sendable {
   /// Required, non-empty display name of requesting host.
   public var hostName: String = String()
 
+  /// Optional, 64 lowercase hex SHA-256 of local host hardware UUID (E2EE only).
+  public var machineID: String {
+    get {_machineID ?? String()}
+    set {_machineID = newValue}
+  }
+  /// Returns true if `machineID` has been explicitly set.
+  public var hasMachineID: Bool {self._machineID != nil}
+  /// Clears the value of `machineID`. Subsequent reads from it will return its default value.
+  public mutating func clearMachineID() {self._machineID = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -546,6 +556,7 @@ public nonisolated struct Agentaccess_V1_RequestPayload: Sendable {
   fileprivate var _account: String? = nil
   fileprivate var _requester: Agentaccess_V1_Requester? = nil
   fileprivate var _ttlSeconds: UInt32? = nil
+  fileprivate var _machineID: String? = nil
 }
 
 /// HPKE-sealed credentials delivered from the Apple app to a newly paired host.
@@ -1759,7 +1770,7 @@ nonisolated extension Agentaccess_V1_Requester: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Agentaccess_V1_RequestPayload: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RequestPayload"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}command\0\u{1}reason\0\u{1}project\0\u{1}account\0\u{1}requester\0\u{3}ttl_seconds\0\u{3}host_name\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}command\0\u{1}reason\0\u{1}project\0\u{1}account\0\u{1}requester\0\u{3}ttl_seconds\0\u{3}host_name\0\u{3}machine_id\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1774,6 +1785,7 @@ nonisolated extension Agentaccess_V1_RequestPayload: SwiftProtobuf.Message, Swif
       case 5: try { try decoder.decodeSingularMessageField(value: &self._requester) }()
       case 6: try { try decoder.decodeSingularUInt32Field(value: &self._ttlSeconds) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.hostName) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self._machineID) }()
       default: break
       }
     }
@@ -1805,6 +1817,9 @@ nonisolated extension Agentaccess_V1_RequestPayload: SwiftProtobuf.Message, Swif
     if !self.hostName.isEmpty {
       try visitor.visitSingularStringField(value: self.hostName, fieldNumber: 7)
     }
+    try { if let v = self._machineID {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 8)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1816,6 +1831,7 @@ nonisolated extension Agentaccess_V1_RequestPayload: SwiftProtobuf.Message, Swif
     if lhs._requester != rhs._requester {return false}
     if lhs._ttlSeconds != rhs._ttlSeconds {return false}
     if lhs.hostName != rhs.hostName {return false}
+    if lhs._machineID != rhs._machineID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

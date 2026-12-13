@@ -911,6 +911,112 @@ private func waitUntil(
     #expect(coordinator.activeSession == nil)
 }
 
+@Test @MainActor func macCoordinatorAutoDetectsLocalMacHostViaMachineIDWithoutManualCheckbox() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let loopback = MockLoopbackHandler()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let thisMacUUID = "11223344-5566-7788-99aa-bbccddeeff00"
+    let thisMacFP = try #require(LocalMachineIdentity.fingerprint(forPlatformUUID: thisMacUUID))
+    let remoteMacFP = try #require(LocalMachineIdentity.fingerprint(forPlatformUUID: "AABBCCDD-1122-3344-5566-778899001122"))
+    #expect(thisMacFP == "92e8b3c575fe1cff859e21129e6759df102493bf46b9aab1a30badfaa0a71194")
+    #expect(thisMacFP != remoteMacFP)
+
+    // Helper builds an encrypted record with a specific machineID.
+    func makeRecord(requestID: String, hostID: String, machineID: String) throws -> Agentaccess_V1_AuthRequestRecord {
+        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+        var repo = Agentaccess_V1_GitRepo()
+        repo.name = "agent-access"
+        var project = Agentaccess_V1_Project()
+        project.kind = .gitRepo(repo)
+        var requester = Agentaccess_V1_Requester()
+        requester.kind = .unidentified(Agentaccess_V1_UnidentifiedCaller())
+        var payload = Agentaccess_V1_RequestPayload()
+        payload.command = ["codex", "login"]
+        payload.reason = "Auth test"
+        payload.project = project
+        payload.requester = requester
+        payload.hostName = hostID
+        payload.machineID = machineID
+
+        var rec = Agentaccess_V1_AuthRequestRecord()
+        rec.id = requestID
+        rec.userID = userID
+        rec.hostID = hostID
+        rec.state = .pending
+        rec.createdAt = 1_700_000_000
+        rec.triggerAt = 1_700_000_000
+        rec.escalateAt = 1_700_000_300
+        rec.expiresAt = 1_700_086_400
+        rec.payload = try E2EE.sealRequestPayload(hostKey: hostKey, requestID: requestID, hostID: hostID, payload: payload)
+        return rec
+    }
+
+    let localRec = try makeRecord(requestID: "req-auto-local", hostID: "host-paired-via-iphone", machineID: thisMacFP)
+    let remoteRec = try makeRecord(requestID: "req-remote-mac", hostID: "host-other-mac", machineID: remoteMacFP)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [localRec, remoteRec]
+        return resp
+    }
+
+    let socket1 = MockAppSessionSocket()
+    let socket2 = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x33, count: 32)
+    relay.readyRequestHandler = { reqID, devID in
+        var updated = (reqID == "req-auto-local") ? localRec : remoteRec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { reqID, _ in
+        (reqID == "req-auto-local" ? socket1 : socket2, hostNonce)
+    }
+
+    let coordinator = AppCoordinator(
+        keychain: keychain,
+        relayClient: relay,
+        subscriptionController: MockSubscriptionController(),
+        loopbackHandler: loopback,
+        platform: .macos,
+        deviceName: "Test MacBook",
+        accountKeyRetryDelays: [],
+        loopbackTimeout: .seconds(5),
+        testTranscriptStepDelay: .milliseconds(5),
+        localMachineFingerprint: thisMacFP,
+        clock: { Date(timeIntervalSince1970: 1_700_000_100) }
+    )
+
+    // Keychain starts with ZERO localPairedHostIDs (simulates pairing via iPhone QR code).
+    #expect(coordinator.localPairedHostIDs.isEmpty)
+    try await coordinator.signInWithApple(identityToken: "tok")
+
+    // Auto-detected local Mac host from matching E2EE machine_id; remote Mac stays non-local.
+    #expect(coordinator.localPairedHostIDs.contains("host-paired-via-iphone"))
+    #expect(!coordinator.localPairedHostIDs.contains("host-other-mac"))
+
+    // Opening a link from the local Mac host passes isLocalMacHost == true.
+    try await coordinator.startReady(requestID: "req-auto-local")
+    let authLink = CapturedLink(url: URL(string: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb")!, source: "terminal")
+    coordinator.activeSession?.links = [authLink]
+    await coordinator.openCapturedLink(authLink)
+    #expect(loopback.openedContexts.last?.context.isLocalMacHost == true)
+    await coordinator.abortActiveSession()
+
+    // Opening a link from the remote Mac host passes isLocalMacHost == false.
+    try await coordinator.startReady(requestID: "req-remote-mac")
+    coordinator.activeSession?.links = [authLink]
+    await coordinator.openCapturedLink(authLink)
+    #expect(loopback.openedContexts.last?.context.isLocalMacHost == false)
+    await coordinator.abortActiveSession()
+}
+
 @Test @MainActor func sendTestRequestSnoozeDenyAndDeleteAccountWipe() async throws {
     let keychain = InMemoryKeychainStore()
     let relay = MockRelayClient()

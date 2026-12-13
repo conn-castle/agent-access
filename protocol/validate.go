@@ -261,6 +261,9 @@ func ValidateRequestPayload(p *pb.RequestPayload) error {
 	if err := requireNonEmpty("host_name", p.HostName); err != nil {
 		return err
 	}
+	if p.MachineId != nil && !isLowerHex64(*p.MachineId) {
+		return errors.New("machine_id must be 64 lowercase hex characters when present")
+	}
 	return nil
 }
 

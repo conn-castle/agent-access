@@ -119,6 +119,7 @@ message RequestPayload {
   Requester requester = 5;         // Required.
   optional uint32 ttl_seconds = 6; // Optional, >= 1 when present.
   string host_name = 7;            // Required, non-empty display name of requesting host.
+  optional string machine_id = 8;  // Optional, 64 lowercase hex SHA-256 of local host hardware UUID (E2EE only).
 }
 
 // HPKE-sealed credentials delivered from the Apple app to a newly paired host.

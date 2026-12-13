@@ -840,6 +840,7 @@ type RequestPayload struct {
 	Requester     *Requester             `protobuf:"bytes,5,opt,name=requester,proto3" json:"requester,omitempty"`                            // Required.
 	TtlSeconds    *uint32                `protobuf:"varint,6,opt,name=ttl_seconds,json=ttlSeconds,proto3,oneof" json:"ttl_seconds,omitempty"` // Optional, >= 1 when present.
 	HostName      string                 `protobuf:"bytes,7,opt,name=host_name,json=hostName,proto3" json:"host_name,omitempty"`              // Required, non-empty display name of requesting host.
+	MachineId     *string                `protobuf:"bytes,8,opt,name=machine_id,json=machineId,proto3,oneof" json:"machine_id,omitempty"`     // Optional, 64 lowercase hex SHA-256 of local host hardware UUID (E2EE only).
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -919,6 +920,13 @@ func (x *RequestPayload) GetTtlSeconds() uint32 {
 func (x *RequestPayload) GetHostName() string {
 	if x != nil {
 		return x.HostName
+	}
+	return ""
+}
+
+func (x *RequestPayload) GetMachineId() string {
+	if x != nil && x.MachineId != nil {
+		return *x.MachineId
 	}
 	return ""
 }
@@ -3509,7 +3517,7 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\tRequester\x123\n" +
 	"\x05agent\x18\x01 \x01(\v2\x1b.agentaccess.v1.AgentCallerH\x00R\x05agent\x12H\n" +
 	"\funidentified\x18\x02 \x01(\v2\".agentaccess.v1.UnidentifiedCallerH\x00R\funidentifiedB\x06\n" +
-	"\x04kind\"\xac\x02\n" +
+	"\x04kind\"\xdf\x02\n" +
 	"\x0eRequestPayload\x12\x18\n" +
 	"\acommand\x18\x01 \x03(\tR\acommand\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x121\n" +
@@ -3518,10 +3526,13 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\trequester\x18\x05 \x01(\v2\x19.agentaccess.v1.RequesterR\trequester\x12$\n" +
 	"\vttl_seconds\x18\x06 \x01(\rH\x01R\n" +
 	"ttlSeconds\x88\x01\x01\x12\x1b\n" +
-	"\thost_name\x18\a \x01(\tR\bhostNameB\n" +
+	"\thost_name\x18\a \x01(\tR\bhostName\x12\"\n" +
+	"\n" +
+	"machine_id\x18\b \x01(\tH\x02R\tmachineId\x88\x01\x01B\n" +
 	"\n" +
 	"\b_accountB\x0e\n" +
-	"\f_ttl_seconds\"\x82\x01\n" +
+	"\f_ttl_secondsB\r\n" +
+	"\v_machine_id\"\x82\x01\n" +
 	"\x14PairingSecretPayload\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x19\n" +
 	"\bhost_key\x18\x02 \x01(\fR\ahostKey\x12\x1d\n" +

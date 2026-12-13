@@ -391,6 +391,9 @@ func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		acc := *account
 		payload.Account = &acc
 	}
+	if fp := localMachineFingerprint(); fp != "" {
+		payload.MachineId = &fp
+	}
 
 	reqID, err := newRequestID()
 	if err != nil {

@@ -71,6 +71,11 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
             return
         }
 
+        if let directRequest = LoopbackForwarder.buildDirectLoopbackRequest(from: url) {
+            _ = try await context.forwardRequest(directRequest)
+            return
+        }
+
         if let target = LoopbackForwarder.extractTarget(from: url) {
             cancelActiveListeners()
             let currentGeneration = generation
@@ -90,11 +95,6 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
                 cancelActiveListeners(forSessionInstanceID: context.sessionInstanceID)
                 throw MacLoopbackError.failedToOpenURL(url)
             }
-            return
-        }
-
-        if let directRequest = LoopbackForwarder.buildDirectLoopbackRequest(from: url) {
-            _ = try await context.forwardRequest(directRequest)
             return
         }
 

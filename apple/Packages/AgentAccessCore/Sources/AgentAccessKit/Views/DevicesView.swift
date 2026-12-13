@@ -62,7 +62,7 @@ public struct DevicesView: View {
                                     .font(.body.weight(.medium))
                                     .lineLimit(1)
 
-                                Text(coordinator.localPairedHostIDs.contains(host.id) ? "Local Mac" : "Paired host")
+                                Text(coordinator.localPairedHostIDs.contains(host.id) ? "This Mac" : "Paired host")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -79,6 +79,21 @@ public struct DevicesView: View {
                             .foregroundStyle(.red)
                         }
                         .contextMenu {
+                            if coordinator.platform == .macos {
+                                let isLocal = coordinator.localPairedHostIDs.contains(host.id)
+                                Button {
+                                    do {
+                                        try coordinator.setLocalMacHost(host.id, isLocal: !isLocal)
+                                    } catch {
+                                        coordinator.lastError = error.localizedDescription
+                                    }
+                                } label: {
+                                    Label(
+                                        isLocal ? "Unmark as This Mac" : "Mark as This Mac",
+                                        systemImage: isLocal ? "laptopcomputer.slash" : "laptopcomputer"
+                                    )
+                                }
+                            }
                             Button {
                                 copyID(host.id)
                             } label: {

@@ -336,6 +336,9 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
         throw ProtocolValidationError("ttl_seconds must be >= 1 when present")
     }
     try requireNonEmpty("host_name", p.hostName)
+    if p.hasMachineID && !isLowerHex64(p.machineID) {
+        throw ProtocolValidationError("machine_id must be 64 lowercase hex characters when present")
+    }
 }
 
 public func validatePairingSecretPayload(_ p: Agentaccess_V1_PairingSecretPayload) throws {

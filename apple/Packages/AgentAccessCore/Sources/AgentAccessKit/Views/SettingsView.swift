@@ -156,6 +156,13 @@ public struct SettingsView<LeadingSections: View>: View {
                     )
                 }
 
+                LabeledContent("Version") {
+                    Text(Self.appVersionDisplay)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
                 if let userID = coordinator.userID {
                     LabeledContent("Account ID") {
                         Text(userID)
@@ -213,6 +220,18 @@ public struct SettingsView<LeadingSections: View>: View {
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
+        }
+    }
+
+    private static var appVersionDisplay: String {
+        let info = Bundle.main.infoDictionary
+        let short = (info?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (info?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (short.isEmpty, build.isEmpty) {
+        case (false, false): return "\(short) (\(build))"
+        case (false, true): return short
+        case (true, false): return "(\(build))"
+        case (true, true): return "Unknown"
         }
     }
 

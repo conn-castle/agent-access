@@ -113,6 +113,7 @@ public final class AppCoordinator {
     private let accountKeyRetryDelays: [Duration]
     private let loopbackTimeout: Duration
     private let testTranscriptStepDelay: Duration
+    private let localMachineFingerprint: String?
     private let clock: @Sendable () -> Date
 
     private var activeSocket: AppSessionSocket?
@@ -149,6 +150,7 @@ public final class AppCoordinator {
         ],
         loopbackTimeout: Duration = .seconds(15),
         testTranscriptStepDelay: Duration = .seconds(2),
+        localMachineFingerprint: String? = nil,
         clock: @escaping @Sendable () -> Date = Date.init
     ) {
         self.keychain = keychain
@@ -161,6 +163,11 @@ public final class AppCoordinator {
         self.accountKeyRetryDelays = accountKeyRetryDelays
         self.loopbackTimeout = loopbackTimeout
         self.testTranscriptStepDelay = testTranscriptStepDelay
+        if let localMachineFingerprint {
+            self.localMachineFingerprint = localMachineFingerprint
+        } else {
+            self.localMachineFingerprint = (platform == .macos) ? LocalMachineIdentity.currentFingerprint() : nil
+        }
         self.clock = clock
         self.relayURLString = relayClient.baseURL.absoluteString
     }
@@ -527,6 +534,7 @@ public final class AppCoordinator {
                     hostID: rec.hostID,
                     envelope: rec.payload
                 )
+                recordLocalMacHostIfMatched(hostID: rec.hostID, payload: payload)
                 decrypted.append(DecryptedRequest(record: rec, payload: payload))
             } catch {
                 decryptFailures += 1
@@ -617,6 +625,7 @@ public final class AppCoordinator {
                 hostID: record.hostID,
                 envelope: record.payload
             )
+            recordLocalMacHostIfMatched(hostID: record.hostID, payload: payload)
             targetRequest = DecryptedRequest(record: record, payload: payload)
         }
 
@@ -940,7 +949,7 @@ public final class AppCoordinator {
             return true
         }
 
-        let isLocalMacHost = (platform == .macos && localPairedHostIDs.contains(session.request.hostID))
+        let isLocalMacHost = isRequestFromLocalMac(session.request)
         let requestID = session.request.id
         let attempt = session.attempt
         let sessionInstanceID = session.sessionInstanceID
@@ -1448,6 +1457,45 @@ public final class AppCoordinator {
         let current = requests[idx]
         requests[idx] = current.withState(.pending, activeDeviceID: nil, snoozeUntil: nil)
         requests = Self.sortRequests(requests)
+    }
+
+    public func setLocalMacHost(_ hostID: String, isLocal: Bool) throws {
+        guard platform == .macos else { return }
+        if isLocal {
+            try keychain.addLocalHostID(hostID)
+            localPairedHostIDs.insert(hostID)
+        } else {
+            try keychain.removeLocalHostID(hostID)
+            localPairedHostIDs.remove(hostID)
+        }
+    }
+
+    private func isRequestFromLocalMac(_ request: DecryptedRequest) -> Bool {
+        guard platform == .macos else { return false }
+        if localPairedHostIDs.contains(request.hostID) {
+            return true
+        }
+        if request.payload.hasMachineID,
+           let localFP = localMachineFingerprint,
+           !localFP.isEmpty,
+           request.payload.machineID == localFP {
+            return true
+        }
+        return false
+    }
+
+    private func recordLocalMacHostIfMatched(hostID: String, payload: Agentaccess_V1_RequestPayload) {
+        guard platform == .macos,
+              payload.hasMachineID,
+              let localFP = localMachineFingerprint,
+              !localFP.isEmpty,
+              payload.machineID == localFP,
+              !localPairedHostIDs.contains(hostID) else {
+            return
+        }
+        try? keychain.addLocalHostID(hostID)
+        localPairedHostIDs.insert(hostID)
+        DiagnosticLog.info("coordinator", "auto_detected_local_mac_host")
     }
 
     // MARK: - Pairing & Devices

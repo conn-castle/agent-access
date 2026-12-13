@@ -2049,3 +2049,24 @@ func TestLogHelperEventFieldsRotatesAndPreservesPermissions(t *testing.T) {
 		t.Fatalf("expected structured fields in helper.log, got:\n%s", string(raw))
 	}
 }
+
+func TestMachineFingerprintParityAndIOPlatformUUIDParsing(t *testing.T) {
+	sample := `    |   "IOPlatformUUID" = "11223344-5566-7788-99aa-bbccddeeff00"`
+	parsed := parseIOPlatformUUID(sample)
+	if parsed != "11223344-5566-7788-99aa-bbccddeeff00" {
+		t.Fatalf("parseIOPlatformUUID=%q", parsed)
+	}
+	fpLower := machineFingerprintForPlatformUUID(parsed)
+	fpUpper := machineFingerprintForPlatformUUID("11223344-5566-7788-99AA-BBCCDDEEFF00")
+	if fpLower != fpUpper || len(fpLower) != 64 {
+		t.Fatalf("expected deterministic 64-hex fingerprint, got lower=%q upper=%q", fpLower, fpUpper)
+	}
+	// Cross-language SHA-256 vector of "agent-access/v1/machine-id|11223344-5566-7788-99AA-BBCCDDEEFF00"
+	const want = "92e8b3c575fe1cff859e21129e6759df102493bf46b9aab1a30badfaa0a71194"
+	if fpLower != want {
+		t.Fatalf("machineFingerprintForPlatformUUID=%q, want %q", fpLower, want)
+	}
+	if got := machineFingerprintForPlatformUUID("   "); got != "" {
+		t.Fatalf("expected empty fingerprint for blank UUID, got %q", got)
+	}
+}
