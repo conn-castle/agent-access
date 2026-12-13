@@ -98,6 +98,18 @@
       "tree_hash": "sha256:245b096f5ecd5e9e124a4e085e2562f848e5dc7d5227cd0e849eae070cd82abd"
     },
     {
+      "name": "request-human-auth",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/request-human-auth",
+      "selected_path": "skills/tools/request-human-auth",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "b16dd2b992dcca51094c588cebd81b16d0e452f5",
+      "tree_hash": "sha256:f74c69dd548e765f4884863608b1f2fc728bb85a04f067cfc64dc2f5c9531d6d"
+    },
+    {
       "name": "request-human-code-review",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/development/request-human-code-review",

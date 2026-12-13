@@ -148,6 +148,7 @@ selectors = [
   'skills/development/audit-memory',
   'skills/development/audit-tests',
   'skills/development/interface-audit',
+  'skills/tools/request-human-auth',
 ]
 
 [[skills.imports]]
