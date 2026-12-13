@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public struct SettingsView<LeadingSections: View>: View {
     @Bindable private var coordinator: AppCoordinator
@@ -8,6 +13,8 @@ public struct SettingsView<LeadingSections: View>: View {
     private let leadingSections: LeadingSections
 
     @State private var showDeleteConfirmation = false
+    @State private var copiedDiagnostics = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     public init(
         coordinator: AppCoordinator,
@@ -140,6 +147,15 @@ public struct SettingsView<LeadingSections: View>: View {
                 }
                 .disabled(coordinator.activeSession != nil || coordinator.isStartingSession)
 
+                Button {
+                    copyDiagnosticLogs()
+                } label: {
+                    Label(
+                        copiedDiagnostics ? "Diagnostic Log Copied" : "Copy Diagnostic Log",
+                        systemImage: copiedDiagnostics ? "checkmark" : "doc.on.doc"
+                    )
+                }
+
                 if let userID = coordinator.userID {
                     LabeledContent("Account ID") {
                         Text(userID)
@@ -193,6 +209,30 @@ public struct SettingsView<LeadingSections: View>: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Deleting your account revokes your Sign in with Apple authorization and permanently deletes your relay account and paired devices. Apple subscription billing continues until you cancel it in Apple Settings.")
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    private func copyDiagnosticLogs() {
+        let logs = DiagnosticLog.readRecentLogs()
+        let text = logs.isEmpty ? "No diagnostic logs recorded yet." : logs
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        _ = pb.setString(text, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = text
+        #endif
+        copiedDiagnostics = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled {
+                copiedDiagnostics = false
+            }
         }
     }
 }

@@ -80,6 +80,8 @@ type Config struct {
 	ReadyLeaseTTL        time.Duration
 	TickInterval         time.Duration
 	WSKeepaliveInterval  time.Duration
+	WSKeepaliveTimeout   time.Duration
+	WSKeepaliveMaxMissed int
 	EnableDevAuth        bool
 	ExpectedProductID    string
 	MinCLIVersion        string
@@ -92,16 +94,18 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		MacLeaseTTL:         45 * time.Second,
-		MacAckTimeout:       10 * time.Second,
-		EscalateDelay:       5 * time.Minute,
-		RequestLifetime:     24 * time.Hour,
-		PairingLifetime:     10 * time.Minute,
-		ReadyLeaseTTL:       30 * time.Second,
-		TickInterval:        250 * time.Millisecond,
-		WSKeepaliveInterval: 30 * time.Second,
-		EnableDevAuth:       false,
-		ExpectedProductID:   "com.conncastle.agentaccess.pro.yearly",
+		MacLeaseTTL:          45 * time.Second,
+		MacAckTimeout:        10 * time.Second,
+		EscalateDelay:        5 * time.Minute,
+		RequestLifetime:      24 * time.Hour,
+		PairingLifetime:      10 * time.Minute,
+		ReadyLeaseTTL:        30 * time.Second,
+		TickInterval:         250 * time.Millisecond,
+		WSKeepaliveInterval:  30 * time.Second,
+		WSKeepaliveTimeout:   defaultWSPingTimeout,
+		WSKeepaliveMaxMissed: defaultWSMaxMissedPings,
+		EnableDevAuth:        false,
+		ExpectedProductID:    "com.conncastle.agentaccess.pro.yearly",
 	}
 }
 
@@ -172,6 +176,12 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	}
 	if cfg.WSKeepaliveInterval <= 0 {
 		cfg.WSKeepaliveInterval = defaults.WSKeepaliveInterval
+	}
+	if cfg.WSKeepaliveTimeout <= 0 {
+		cfg.WSKeepaliveTimeout = defaults.WSKeepaliveTimeout
+	}
+	if cfg.WSKeepaliveMaxMissed <= 0 {
+		cfg.WSKeepaliveMaxMissed = defaults.WSKeepaliveMaxMissed
 	}
 	if strings.TrimSpace(cfg.ExpectedProductID) == "" {
 		cfg.ExpectedProductID = defaults.ExpectedProductID
@@ -352,6 +362,9 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 			}
 			if status >= http.StatusInternalServerError || clientCanceled {
 				s.logger.Warn("http request", attrs...)
+			} else if route == "unmatched" && status == http.StatusNotFound && !panicked {
+				// Avoid drowning production CloudWatch logs with random internet 404 scanner probes.
+				s.logger.Debug("http request", attrs...)
 			} else {
 				s.logger.Info("http request", attrs...)
 			}

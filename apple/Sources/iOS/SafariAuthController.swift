@@ -15,9 +15,49 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     private weak var presentedSafariController: SFSafariViewController?
     private weak var startingForwarder: LoopbackForwarder?
     private var forwarderGeneration: UInt64 = 0
+    nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
 
     public override init() {
         super.init()
+        let center = NotificationCenter.default
+        backgroundObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                DiagnosticLog.info("ios.safari", "app_did_enter_background", fields: [
+                    "has_forwarder": self.activeForwarder != nil ? "true" : "false",
+                    "safari_presented": self.presentedSafariController != nil ? "true" : "false",
+                ])
+                self.activeForwarder?.markBackgrounded()
+            }
+        }
+        activeObserver = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                DiagnosticLog.info("ios.safari", "app_did_become_active", fields: [
+                    "has_forwarder": self.activeForwarder != nil ? "true" : "false",
+                    "safari_presented": self.presentedSafariController != nil ? "true" : "false",
+                ])
+                await self.rebindActiveForwarderIfNeeded()
+            }
+        }
+    }
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
     }
 
     public func clearForwarderError() {
@@ -59,24 +99,26 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     }
 
     public func clearBrowserSession() async throws {
+        DiagnosticLog.info("ios.safari", "clear_browser_session")
         stopForwarding()
         lastForwarderError = nil
-        if let existing = presentedSafariController {
-            existing.dismiss(animated: false)
-            presentedSafariController = nil
-        }
+        dismissPresentedSafari(reason: "clear_browser_session", animated: false)
         await SFSafariViewController.DataStore.default.clearWebsiteData()
     }
 
-    public func syncActiveSession(sessionInstanceID: UUID?, isCompleted: Bool) {
-        guard let sessionInstanceID, !isCompleted else {
+    public func syncActiveSession(sessionInstanceID: UUID?, isCompleted: Bool, isFailed: Bool = false) {
+        guard let sessionInstanceID, !isCompleted, !isFailed else {
             stopForwarding()
+            let reason = isCompleted ? "completed" : (isFailed ? "failed" : "ended")
+            dismissPresentedSafari(reason: reason, animated: true)
             return
         }
         if let activeID = activeForwarder?.sessionInstanceID, activeID != sessionInstanceID {
             stopForwarding()
+            dismissPresentedSafari(reason: "session_changed", animated: false)
         } else if let startingID = startingForwarder?.sessionInstanceID, startingID != sessionInstanceID {
             stopForwarding()
+            dismissPresentedSafari(reason: "session_changed", animated: false)
         }
     }
 
@@ -85,17 +127,35 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         case .background:
             activeForwarder?.markBackgrounded()
         case .active:
-            guard let forwarder = activeForwarder else { return }
-            do {
-                try await forwarder.rebindIfNeeded()
-                lastForwarderError = nil
-            } catch is CancellationError {
-                return
-            } catch {
-                lastForwarderError = error.localizedDescription
-            }
+            await rebindActiveForwarderIfNeeded()
         default:
             break
+        }
+    }
+
+    private func rebindActiveForwarderIfNeeded() async {
+        guard let forwarder = activeForwarder else { return }
+        do {
+            try await forwarder.rebindIfNeeded()
+            lastForwarderError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            DiagnosticLog.warning("ios.safari", "rebind_error", fields: [
+                "error": error.localizedDescription,
+            ])
+            lastForwarderError = error.localizedDescription
+        }
+    }
+
+    private func dismissPresentedSafari(reason: String, animated: Bool) {
+        guard let existing = presentedSafariController else { return }
+        presentedSafariController = nil
+        DiagnosticLog.info("ios.safari", "safari_auto_dismiss", fields: [
+            "reason": reason,
+        ])
+        if existing.presentingViewController != nil {
+            existing.dismiss(animated: animated)
         }
     }
 
@@ -139,7 +199,11 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         let safariVC = SFSafariViewController(url: url, configuration: configuration)
         safariVC.delegate = self
         safariVC.dismissButtonStyle = .done
+        safariVC.modalPresentationStyle = .pageSheet
         presentedSafariController = safariVC
+        DiagnosticLog.info("ios.safari", "safari_present", fields: [
+            "has_forwarder": activeForwarder != nil ? "true" : "false",
+        ])
         presenter.present(safariVC, animated: true)
     }
 
@@ -166,6 +230,7 @@ extension SafariAuthController: SFSafariViewControllerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if self.presentedSafariController === controller {
+                DiagnosticLog.info("ios.safari", "safari_dismiss_user")
                 self.presentedSafariController = nil
                 self.stopForwarding()
             }

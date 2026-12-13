@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -4911,4 +4912,114 @@ func TestServerHTTPRequestAccessLogsSanitizeMetadata(t *testing.T) {
 			t.Fatalf("access log leaked sensitive value %q:\n%s", forbidden, logs)
 		}
 	}
+}
+
+func TestServerUnmatched404SuppressedAtInfoLevel(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	clk := newFakeClock(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	cfg := DefaultConfig()
+	srv := NewServer(NewMemoryStore(), clk, &recordingNotifier{}, logger, cfg)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/wp-login.php", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+	if strings.Contains(logBuf.String(), `"event":"http_request"`) {
+		t.Fatalf("expected unmatched 404 scanner probe suppressed at INFO level, got:\n%s", logBuf.String())
+	}
+}
+
+func TestWSKeepaliveToleratesMissedPingsBeforeClosing(t *testing.T) {
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewJSONHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// Raw WebSocket peer that completes handshake, ignores Ping frames (0x9),
+	// and closes TCP as soon as it sees a Close frame (0x8) so closeHandshake returns immediately.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		rawConn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer rawConn.Close()
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = rw.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\n" +
+				"Upgrade: websocket\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
+		)
+		_ = rw.Flush()
+
+		buf := make([]byte, 512)
+		for {
+			_ = rawConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := rawConn.Read(buf)
+			if err != nil || n == 0 {
+				return
+			}
+			// WebSocket Close frame has opcode 0x8.
+			if buf[0]&0x0f == 0x8 {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, _, rErr := clientConn.Read(ctx)
+		readDone <- rErr
+	}()
+
+	stop := startWSKeepalive(ctx, clientConn, 25*time.Millisecond, 30*time.Millisecond, 2, logger, "app", "req-keepalive", 1)
+	defer stop()
+
+	select {
+	case rErr := <-readDone:
+		if rErr == nil {
+			t.Fatal("expected read error after missed keepalive pings")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for keepalive close")
+	}
+
+	stop()
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, `"event":"ws_keepalive_timeout"`) || !strings.Contains(logs, `"missed_pings":1`) {
+		t.Fatalf("expected first missed ping logged as ws_keepalive_timeout, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, `"event":"ws_keepalive_failed"`) || !strings.Contains(logs, `"missed_pings":2`) {
+		t.Fatalf("expected second missed ping logged as ws_keepalive_failed, got:\n%s", logs)
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

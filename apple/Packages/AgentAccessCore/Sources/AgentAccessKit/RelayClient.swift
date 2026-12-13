@@ -383,21 +383,35 @@ private final class KeepalivePingGate: @unchecked Sendable {
 public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Sendable {
     public static let defaultKeepaliveInterval: Duration = .seconds(25)
     public static let defaultPingTimeout: Duration = .seconds(10)
+    public static let defaultMaxConsecutivePingFailures = 3
+
+    private enum PingOutcome: Sendable {
+        case pong
+        case timeout
+        case error(domain: String, code: Int)
+    }
 
     private let task: URLSessionWebSocketTask
     private let keepaliveLock = NSLock()
     private var keepaliveTask: Task<Void, Never>?
+    private var consecutivePingFailures = 0
 
     public init(
         task: URLSessionWebSocketTask,
         keepaliveInterval: Duration? = defaultKeepaliveInterval,
-        pingTimeout: Duration = defaultPingTimeout
+        pingTimeout: Duration = defaultPingTimeout,
+        maxConsecutivePingFailures: Int = defaultMaxConsecutivePingFailures
     ) {
         self.task = task
         if let keepaliveInterval, keepaliveInterval > .zero {
             let timeout = pingTimeout > .zero ? pingTimeout : Self.defaultPingTimeout
+            let maxFailures = max(1, maxConsecutivePingFailures)
             self.keepaliveTask = Task { [weak self] in
-                await self?.runKeepaliveLoop(interval: keepaliveInterval, timeout: timeout)
+                await self?.runKeepaliveLoop(
+                    interval: keepaliveInterval,
+                    timeout: timeout,
+                    maxConsecutiveFailures: maxFailures
+                )
             }
         }
     }
@@ -409,7 +423,16 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
     public func send(_ frame: Agentaccess_V1_WireFrame) async throws {
         try validateWireFrame(frame)
         let data = try frame.serializedData()
-        try await task.send(.data(data))
+        do {
+            try await task.send(.data(data))
+        } catch {
+            let nsErr = error as NSError
+            DiagnosticLog.warning("relay.ws", "ws_send_error", fields: [
+                "domain": nsErr.domain,
+                "code": "\(nsErr.code)",
+            ])
+            throw error
+        }
     }
 
     public func receive() async throws -> Agentaccess_V1_WireFrame {
@@ -421,10 +444,20 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
             let code = task.closeCode
             if code != .invalid {
                 let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                DiagnosticLog.info("relay.ws", "ws_receive_closed", fields: [
+                    "close_code": "\(code.rawValue)",
+                ])
                 throw RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
             }
+            let nsErr = error as NSError
+            DiagnosticLog.warning("relay.ws", "ws_receive_error", fields: [
+                "domain": nsErr.domain,
+                "code": "\(nsErr.code)",
+                "desc": error.localizedDescription,
+            ])
             throw RelayClientError.networkError(error.localizedDescription)
         }
+        resetPingFailures()
         switch message {
         case .data(let data):
             do {
@@ -444,10 +477,26 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
     }
 
     public func close(code: Int, reason: String?) {
+        DiagnosticLog.info("relay.ws", "ws_client_close", fields: [
+            "close_code": "\(code)",
+        ])
         stopKeepalive()
         let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
         let reasonData = reason.map { Data($0.utf8) }
         task.cancel(with: closeCode, reason: reasonData)
+    }
+
+    private func resetPingFailures() {
+        keepaliveLock.withLock {
+            consecutivePingFailures = 0
+        }
+    }
+
+    private func recordPingFailure() -> Int {
+        keepaliveLock.withLock {
+            consecutivePingFailures += 1
+            return consecutivePingFailures
+        }
     }
 
     private func stopKeepalive() {
@@ -459,40 +508,86 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
         existing?.cancel()
     }
 
-    private func runKeepaliveLoop(interval: Duration, timeout: Duration) async {
+    private func runKeepaliveLoop(interval: Duration, timeout: Duration, maxConsecutiveFailures: Int) async {
+        var sleepDuration = interval
         while !Task.isCancelled {
             do {
-                try await Task.sleep(for: interval)
+                try await Task.sleep(for: sleepDuration)
             } catch {
                 return
             }
             guard !Task.isCancelled else { return }
 
             let wsTask = self.task
-            let pongReceived = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<PingOutcome, Never>) in
                 let gate = KeepalivePingGate()
                 let timeoutTask = Task {
                     try? await Task.sleep(for: timeout)
                     if gate.claim() {
-                        continuation.resume(returning: false)
+                        continuation.resume(returning: .timeout)
                     }
                 }
                 wsTask.sendPing { error in
                     timeoutTask.cancel()
                     if gate.claim() {
-                        continuation.resume(returning: error == nil)
+                        if let error {
+                            let nsErr = error as NSError
+                            continuation.resume(returning: .error(domain: nsErr.domain, code: nsErr.code))
+                        } else {
+                            continuation.resume(returning: .pong)
+                        }
                     }
                 }
             }
 
-            if !pongReceived {
-                if !Task.isCancelled {
-                    wsTask.cancel(
-                        with: .goingAway,
-                        reason: Data("keepalive ping failed".utf8)
-                    )
+            switch outcome {
+            case .pong:
+                resetPingFailures()
+                sleepDuration = interval
+            case .timeout:
+                let failures = recordPingFailure()
+                DiagnosticLog.warning("relay.ws", "ws_ping_timeout", fields: [
+                    "missed": "\(failures)",
+                    "max": "\(maxConsecutiveFailures)",
+                ])
+                if failures >= maxConsecutiveFailures {
+                    if !Task.isCancelled {
+                        DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
+                            "reason": "timeout",
+                            "missed": "\(failures)",
+                        ])
+                        wsTask.cancel(
+                            with: .goingAway,
+                            reason: Data("keepalive ping failed".utf8)
+                        )
+                    }
+                    return
                 }
-                return
+                sleepDuration = min(interval, .seconds(2))
+            case .error(let domain, let code):
+                let failures = recordPingFailure()
+                DiagnosticLog.warning("relay.ws", "ws_ping_error", fields: [
+                    "domain": domain,
+                    "code": "\(code)",
+                    "missed": "\(failures)",
+                    "max": "\(maxConsecutiveFailures)",
+                ])
+                if failures >= maxConsecutiveFailures || wsTask.closeCode != .invalid {
+                    if !Task.isCancelled {
+                        DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
+                            "reason": "error",
+                            "domain": domain,
+                            "code": "\(code)",
+                            "missed": "\(failures)",
+                        ])
+                        wsTask.cancel(
+                            with: .goingAway,
+                            reason: Data("keepalive ping failed".utf8)
+                        )
+                    }
+                    return
+                }
+                sleepDuration = min(interval, .seconds(2))
             }
         }
     }
@@ -865,6 +960,10 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         let wsTask = session.webSocketTask(with: request)
         wsTask.maximumMessageSize = 4 * 1024 * 1024
 
+        let startedAt = Date()
+        DiagnosticLog.info("relay.ws", "ws_connect_start", fields: [
+            "attempt": "\(attempt)",
+        ])
         let hostNonce: Data = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.registerWebSocketHandshake(taskID: wsTask.taskIdentifier, continuation: continuation)
@@ -873,6 +972,11 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         } onCancel: {
             wsTask.cancel(with: .goingAway, reason: nil)
         }
+        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        DiagnosticLog.info("relay.ws", "ws_connect_ok", fields: [
+            "attempt": "\(attempt)",
+            "duration_ms": "\(durationMs)",
+        ])
         return (URLSessionAppSessionSocket(task: wsTask), hostNonce)
     }
 
@@ -1011,6 +1115,14 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         } catch {
             let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
             let nsErr = error as NSError
+            if Task.isCancelled || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                DiagnosticLog.info("relay.http", "request_cancelled", fields: [
+                    "method": method,
+                    "path": sanitizedPath,
+                    "duration_ms": "\(durationMs)",
+                ])
+                throw CancellationError()
+            }
             DiagnosticLog.error("relay.http", "request_network_error", fields: [
                 "method": method,
                 "path": sanitizedPath,

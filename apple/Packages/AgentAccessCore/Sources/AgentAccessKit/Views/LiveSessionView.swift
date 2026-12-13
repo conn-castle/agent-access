@@ -12,6 +12,8 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let onClearBrowserSession: (() -> Void)?
     public let onAbort: () -> Void
     public let onDismissCompleted: () -> Void
+    public let onDismissFailed: () -> Void
+    public let onRetryFailed: (() -> Void)?
     public let onDismissError: (() -> Void)?
     private let troubleshootingContent: TroubleshootingContent
 
@@ -32,6 +34,8 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         onClearBrowserSession: (() -> Void)? = nil,
         onAbort: @escaping () -> Void,
         onDismissCompleted: @escaping () -> Void,
+        onDismissFailed: @escaping () -> Void = {},
+        onRetryFailed: (() -> Void)? = nil,
         onDismissError: (() -> Void)? = nil,
         @ViewBuilder troubleshootingContent: () -> TroubleshootingContent = { EmptyView() }
     ) {
@@ -41,6 +45,8 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         self.onClearBrowserSession = onClearBrowserSession
         self.onAbort = onAbort
         self.onDismissCompleted = onDismissCompleted
+        self.onDismissFailed = onDismissFailed
+        self.onRetryFailed = onRetryFailed
         self.onDismissError = onDismissError
         self.troubleshootingContent = troubleshootingContent()
     }
@@ -63,6 +69,8 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
 
             if session.isCompleted {
                 completedBody
+            } else if session.isFailed {
+                failedBody
             } else {
                 activeBody
             }
@@ -121,6 +129,11 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
             Label("Signed in", systemImage: "checkmark.circle.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.green)
+        } else if session.isFailed {
+            let label = session.failedExitCode.map { "Exited (\($0))" } ?? "Disconnected"
+            Label(label, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
         } else if let expiresAt = session.expiresAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = Int(expiresAt.timeIntervalSince(context.date).rounded(.down))
@@ -183,6 +196,30 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Failed Body
+
+    @ViewBuilder
+    private var failedBody: some View {
+        StatusBanner(
+            tone: .error,
+            message: session.failureMessage ?? "The login session ended unexpectedly."
+        )
+
+        terminalBox
+
+        HStack {
+            Button("Back", action: onDismissFailed)
+                .buttonStyle(.bordered)
+
+            Spacer()
+
+            if let onRetryFailed {
+                Button("Try Again", action: onRetryFailed)
+                    .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            }
+        }
     }
 
     // MARK: - Active Body

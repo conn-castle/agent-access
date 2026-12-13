@@ -197,6 +197,12 @@ func (n *APNsNotifier) NotifyMobilePush(userID, requestID string, mobileDevices 
 		})
 	}
 	if len(targets) == 0 {
+		n.logger.Info("apns push skipped; no mobile tokens",
+			slog.String("event", "apns_skipped"),
+			slog.String("user_id", userID),
+			slog.String("collapse_id", apnsCollapseID(requestID)),
+			slog.Int("mobile_count", len(mobileDevices)),
+		)
 		return
 	}
 
@@ -204,16 +210,27 @@ func (n *APNsNotifier) NotifyMobilePush(userID, requestID string, mobileDevices 
 
 	collapseID := apnsCollapseID(requestID)
 	for _, target := range targets {
+		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
 		err := n.sendPush(ctx, target, "alert", "10", collapseID, apnsAlertPayloadBytes)
 		cancel()
+		durationMs := time.Since(start).Milliseconds()
 		if err != nil {
 			n.logger.Warn("apns push failed",
 				slog.String("event", "apns_error"),
 				slog.String("user_id", userID),
 				slog.String("collapse_id", collapseID),
 				slog.String("device_id", target.deviceID),
+				slog.Int64("duration_ms", durationMs),
 				slog.String("error", err.Error()),
+			)
+		} else {
+			n.logger.Info("apns push sent",
+				slog.String("event", "apns_sent"),
+				slog.String("user_id", userID),
+				slog.String("collapse_id", collapseID),
+				slog.String("device_id", target.deviceID),
+				slog.Int64("duration_ms", durationMs),
 			)
 		}
 	}
@@ -229,16 +246,27 @@ func (n *APNsNotifier) ClearNotifications(userID, requestID string) {
 
 	collapseID := apnsCollapseID(requestID)
 	for _, target := range targets {
+		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), apnsRequestTimeout)
 		err := n.sendPush(ctx, target, "background", "5", collapseID, apnsClearPayloadBytes)
 		cancel()
+		durationMs := time.Since(start).Milliseconds()
 		if err != nil {
 			n.logger.Warn("apns clear notification failed",
 				slog.String("event", "apns_error"),
 				slog.String("user_id", userID),
 				slog.String("collapse_id", collapseID),
 				slog.String("device_id", target.deviceID),
+				slog.Int64("duration_ms", durationMs),
 				slog.String("error", err.Error()),
+			)
+		} else {
+			n.logger.Info("apns clear notification sent",
+				slog.String("event", "apns_clear_sent"),
+				slog.String("user_id", userID),
+				slog.String("collapse_id", collapseID),
+				slog.String("device_id", target.deviceID),
+				slog.Int64("duration_ms", durationMs),
 			)
 		}
 	}

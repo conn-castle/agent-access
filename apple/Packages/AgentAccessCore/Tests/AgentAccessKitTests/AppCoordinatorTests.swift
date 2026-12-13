@@ -793,14 +793,103 @@ private func makeCoordinator(
     socket1.pushInboundError(RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: "host disconnected"))
     try await Task.sleep(for: .milliseconds(30))
 
-    #expect(coordinator.activeSession == nil)
+    #expect(coordinator.activeSession?.isFailed == true)
+    #expect(coordinator.activeSession?.failureMessage != nil)
     #expect(coordinator.lastError != nil)
     #expect(coordinator.requests.first?.state == .pending)
 
-    // Attempt 2 can be retried cleanly
+    // Attempt 2 can be retried cleanly directly from the failed session state
     try await coordinator.startReady(requestID: "req-retry")
     #expect(coordinator.activeSession?.attempt == 2)
+    #expect(coordinator.activeSession?.isFailed == false)
     await coordinator.abortActiveSession()
+}
+
+@Test @MainActor func nonZeroCommandExitPreservesTerminalOutputAndAllowsRetry() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-exit-255", hostID: "host-1")
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+
+    actor AttemptCounter {
+        var count: UInt32 = 0
+        func next() -> UInt32 {
+            count += 1
+            return count
+        }
+    }
+    let attempts = AttemptCounter()
+    let socket1 = MockAppSessionSocket()
+    let socket2 = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x66, count: 32)
+
+    relay.readyRequestHandler = { _, devID in
+        let attempt = await attempts.next()
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = attempt
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, attempt in
+        (attempt == 1 ? socket1 : socket2, hostNonce)
+    }
+
+    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+
+    try await coordinator.startReady(requestID: "req-exit-255")
+    let startWire = try #require(socket1.allSentFrames().first)
+    let hostCipher = try SessionCipher(
+        hostKey: hostKey,
+        requestID: "req-exit-255",
+        attempt: 1,
+        sendDirection: .hostToApp,
+        hostNonce: hostNonce,
+        appNonce: startWire.appNonce
+    )
+
+    var termFrame = Agentaccess_V1_SessionFrame()
+    var out = Agentaccess_V1_TerminalOutput()
+    out.data = Data("SSO error: code expired\n".utf8)
+    termFrame.payload = .terminalOutput(out)
+    socket1.pushInbound(try hostCipher.seal(termFrame, outcome: .unspecified))
+
+    var exitFrame = Agentaccess_V1_SessionFrame()
+    var exited = Agentaccess_V1_CommandExited()
+    exited.exitCode = 255
+    exited.errorMessage = "command exited with code 255"
+    exitFrame.payload = .commandExited(exited)
+    socket1.pushInbound(try hostCipher.seal(exitFrame, outcome: .failed))
+
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(coordinator.activeSession?.isFailed == true)
+    #expect(coordinator.activeSession?.failedExitCode == 255)
+    #expect(coordinator.activeSession?.terminalText.contains("SSO error: code expired") == true)
+    #expect(coordinator.requests.first?.state == .pending)
+
+    // Retrying from the failed state starts attempt 2 cleanly.
+    try await coordinator.retryFailedSession()
+    #expect(coordinator.activeSession?.attempt == 2)
+    #expect(coordinator.activeSession?.isFailed == false)
+
+    // Restoring session while live session is active must be a no-op.
+    await coordinator.restoreExistingSession()
+    #expect(coordinator.activeSession?.attempt == 2)
+
+    await coordinator.abortActiveSession()
+    #expect(coordinator.activeSession == nil)
 }
 
 @Test @MainActor func sendTestRequestSnoozeDenyAndDeleteAccountWipe() async throws {
@@ -1454,9 +1543,12 @@ private func makeCoordinator(
         try await coordinator.sendStdin("hello\n")
     }
     try await Task.sleep(for: .milliseconds(20))
-    #expect(coordinator.activeSession == nil)
+    #expect(coordinator.activeSession?.isFailed == true)
+    #expect(coordinator.activeSession?.failureMessage?.contains("broken pipe") == true)
     #expect(coordinator.requests.first?.state == .pending)
     #expect(socket.closed == true)
+    coordinator.dismissFailedSession()
+    #expect(coordinator.activeSession == nil)
 }
 
 @Test @MainActor func staleSessionInstanceErrorCannotClobberNewActiveSession() async throws {

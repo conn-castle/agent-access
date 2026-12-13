@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -23,8 +26,10 @@ const (
 	CloseCodeRequestTerminal = protocol.CloseCodeRequestTerminal
 	CloseCodeReplaced        = protocol.CloseCodeReplaced
 
-	maxWireFrameBytes     = 4 * 1024 * 1024 // 4 MiB safety cap per frame.
-	wsForwardWriteTimeout = 10 * time.Second
+	maxWireFrameBytes       = 4 * 1024 * 1024 // 4 MiB safety cap per frame.
+	wsForwardWriteTimeout   = 10 * time.Second
+	defaultWSPingTimeout    = 10 * time.Second
+	defaultWSMaxMissedPings = 3
 )
 
 type activeSession struct {
@@ -559,12 +564,28 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 		_ = prevHost.Close(CloseCodeReplaced, "replaced by newer host connection")
 	}
 
+	connectedAt := time.Now()
+	var framesIn atomic.Uint64
+	var framesOut atomic.Uint64
+	readEndKind := "normal"
+	readEndCode := -1
+
 	s.logger.Info("host session connected",
 		slog.String("request_id", reqID),
 		slog.String("host_id", principal.HostID),
 	)
 
-	stopKeepalive := startWSKeepalive(r.Context(), conn, s.cfg.WSKeepaliveInterval)
+	stopKeepalive := startWSKeepalive(
+		r.Context(),
+		conn,
+		s.cfg.WSKeepaliveInterval,
+		s.cfg.WSKeepaliveTimeout,
+		s.cfg.WSKeepaliveMaxMissed,
+		s.logger,
+		"host",
+		reqID,
+		0,
+	)
 
 	defer func() {
 		stopKeepalive()
@@ -586,6 +607,11 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 		if appToClose != nil {
+			s.logger.Info("host disconnect aborting active app",
+				slog.String("request_id", reqID),
+				slog.String("host_id", principal.HostID),
+				slog.Uint64("attempt", uint64(activeAttempt)),
+			)
 			_ = appToClose.Close(CloseCodeAttemptAborted, "host disconnected")
 			if released, err := s.store.ReleaseReadyLock(context.Background(), reqID, activeAttempt, s.clock.Now()); err == nil && released != nil {
 				s.hub.notifyWaiters(reqID)
@@ -597,24 +623,46 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 		s.logger.Info("host session disconnected",
 			slog.String("request_id", reqID),
 			slog.String("host_id", principal.HostID),
+			slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
+			slog.Uint64("frames_in", framesIn.Load()),
+			slog.Uint64("frames_out", framesOut.Load()),
+			slog.String("error_kind", readEndKind),
+			slog.Int("ws_close_code", readEndCode),
+			slog.Bool("aborted_app", appToClose != nil),
 		)
 	}()
 
 	for {
 		msgType, data, err := conn.Read(r.Context())
 		if err != nil {
+			readEndKind, readEndCode = classifyWSError(err)
+			if !errors.Is(err, context.Canceled) {
+				s.logger.Info("host session read ended",
+					slog.String("request_id", reqID),
+					slog.String("host_id", principal.HostID),
+					slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
+					slog.Uint64("frames_in", framesIn.Load()),
+					slog.Uint64("frames_out", framesOut.Load()),
+					slog.String("error_kind", readEndKind),
+					slog.Int("ws_close_code", readEndCode),
+				)
+			}
 			return
 		}
+		framesIn.Add(1)
 		if msgType != websocket.MessageBinary {
+			readEndKind = "unsupported_message_type"
 			_ = conn.Close(websocket.StatusUnsupportedData, "binary protobuf frames required")
 			return
 		}
 		var wf pb.WireFrame
 		if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
+			readEndKind = "invalid_wire_frame"
 			_ = conn.Close(websocket.StatusPolicyViolation, "invalid wire frame")
 			return
 		}
 		if wf.RequestId != reqID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP {
+			readEndKind = "routing_mismatch"
 			_ = conn.Close(websocket.StatusPolicyViolation, "wire frame routing mismatch")
 			return
 		}
@@ -623,6 +671,7 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 		sess.mu.Lock()
 		if sess.host != conn {
 			sess.mu.Unlock()
+			readEndKind = "replaced"
 			return
 		}
 		appConn := sess.app
@@ -634,11 +683,16 @@ func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, pri
 			writeErr := appConn.Write(writeCtx, websocket.MessageBinary, data)
 			writeCancel()
 			if writeErr != nil {
+				wKind, wCode := classifyWSError(writeErr)
 				s.logger.Warn("failed forwarding host frame to app",
 					slog.String("request_id", reqID),
 					slog.Uint64("attempt", uint64(wf.Attempt)),
+					slog.String("error_kind", wKind),
+					slog.Int("ws_close_code", wCode),
 				)
 				_ = appConn.Close(CloseCodeAttemptAborted, "app write failed")
+			} else {
+				framesOut.Add(1)
 			}
 		}
 
@@ -802,13 +856,29 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		return
 	}
 
+	connectedAt := time.Now()
+	var framesIn atomic.Uint64
+	var framesOut atomic.Uint64
+	readEndKind := "normal"
+	readEndCode := -1
+
 	s.logger.Info("app session connected",
 		slog.String("request_id", reqID),
 		slog.String("device_id", principal.DeviceID),
 		slog.Uint64("attempt", uint64(attempt)),
 	)
 
-	stopKeepalive := startWSKeepalive(r.Context(), conn, s.cfg.WSKeepaliveInterval)
+	stopKeepalive := startWSKeepalive(
+		r.Context(),
+		conn,
+		s.cfg.WSKeepaliveInterval,
+		s.cfg.WSKeepaliveTimeout,
+		s.cfg.WSKeepaliveMaxMissed,
+		s.logger,
+		"app",
+		reqID,
+		attempt,
+	)
 
 	defer func() {
 		stopKeepalive()
@@ -823,11 +893,21 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		sess.mu.Unlock()
 
 		_ = conn.Close(websocket.StatusNormalClosure, "")
+		abortedHost := false
 		if stillActive {
 			// Check if request is still in_progress for this attempt (i.e. app
 			// disconnected before CommandExited completed/failed).
 			cur, err := s.store.GetRequest(context.Background(), reqID, s.clock.Now())
 			if err == nil && cur.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && cur.Attempt == attempt {
+				abortedHost = true
+				s.logger.Info("app disconnect aborting host attempt",
+					slog.String("request_id", reqID),
+					slog.String("device_id", principal.DeviceID),
+					slog.Uint64("attempt", uint64(attempt)),
+					slog.Bool("host_online", hostToAbort != nil),
+					slog.String("error_kind", readEndKind),
+					slog.Int("ws_close_code", readEndCode),
+				)
 				_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
 				if hostToAbort != nil {
 					_ = hostToAbort.Close(CloseCodeAttemptAborted, "app disconnected")
@@ -842,30 +922,47 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 			slog.String("request_id", reqID),
 			slog.String("device_id", principal.DeviceID),
 			slog.Uint64("attempt", uint64(attempt)),
+			slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
+			slog.Uint64("frames_in", framesIn.Load()),
+			slog.Uint64("frames_out", framesOut.Load()),
+			slog.String("error_kind", readEndKind),
+			slog.Int("ws_close_code", readEndCode),
+			slog.Bool("aborted_host", abortedHost),
 		)
 	}()
 
 	for {
 		msgType, data, err := conn.Read(r.Context())
 		if err != nil {
+			readEndKind, readEndCode = classifyWSError(err)
 			if !errors.Is(err, context.Canceled) {
 				s.logger.Info("app session read ended",
 					slog.String("request_id", reqID),
+					slog.String("device_id", principal.DeviceID),
 					slog.Uint64("attempt", uint64(attempt)),
+					slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
+					slog.Uint64("frames_in", framesIn.Load()),
+					slog.Uint64("frames_out", framesOut.Load()),
+					slog.String("error_kind", readEndKind),
+					slog.Int("ws_close_code", readEndCode),
 				)
 			}
 			return
 		}
+		framesIn.Add(1)
 		if msgType != websocket.MessageBinary {
+			readEndKind = "unsupported_message_type"
 			_ = conn.Close(websocket.StatusUnsupportedData, "binary protobuf frames required")
 			return
 		}
 		var wf pb.WireFrame
 		if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
+			readEndKind = "invalid_wire_frame"
 			_ = conn.Close(websocket.StatusPolicyViolation, "invalid wire frame")
 			return
 		}
 		if wf.RequestId != reqID || wf.Attempt != attempt || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+			readEndKind = "routing_mismatch"
 			_ = conn.Close(websocket.StatusPolicyViolation, "wire frame routing mismatch")
 			return
 		}
@@ -874,12 +971,14 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		sess.mu.Lock()
 		if sess.app != conn || sess.attempt != wf.Attempt {
 			sess.mu.Unlock()
+			readEndKind = "attempt_inactive"
 			_ = conn.Close(CloseCodeAttemptAborted, "attempt no longer active")
 			return
 		}
 		hostConn := sess.host
 		sess.mu.Unlock()
 		if hostConn == nil {
+			readEndKind = "host_offline"
 			_ = conn.Close(CloseCodeAttemptAborted, "host disconnected")
 			return
 		}
@@ -887,15 +986,71 @@ func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, prin
 		writeErr := hostConn.Write(writeCtx, websocket.MessageBinary, data)
 		writeCancel()
 		if writeErr != nil {
+			readEndKind, readEndCode = classifyWSError(writeErr)
+			s.logger.Warn("failed forwarding app frame to host",
+				slog.String("request_id", reqID),
+				slog.Uint64("attempt", uint64(attempt)),
+				slog.String("error_kind", readEndKind),
+				slog.Int("ws_close_code", readEndCode),
+			)
 			_ = conn.Close(CloseCodeAttemptAborted, "host write failed")
 			return
 		}
+		framesOut.Add(1)
 	}
 }
 
-func startWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval time.Duration) func() {
+func classifyWSError(err error) (string, int) {
+	if err == nil {
+		return "normal", -1
+	}
+	if status := websocket.CloseStatus(err); status != -1 {
+		return "close", int(status)
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled", -1
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", -1
+	}
+	if errors.Is(err, io.EOF) {
+		return "eof", -1
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected_eof", -1
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "closed_local", -1
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return "net_timeout", -1
+		}
+		return "net_error", -1
+	}
+	return "error", -1
+}
+
+func startWSKeepalive(
+	parentCtx context.Context,
+	conn *websocket.Conn,
+	interval time.Duration,
+	pingTimeout time.Duration,
+	maxMissed int,
+	logger *slog.Logger,
+	role string,
+	requestID string,
+	attempt uint32,
+) func() {
 	if interval <= 0 {
 		interval = 30 * time.Second
+	}
+	if pingTimeout <= 0 {
+		pingTimeout = defaultWSPingTimeout
+	}
+	if maxMissed <= 0 {
+		maxMissed = defaultWSMaxMissedPings
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
@@ -903,20 +1058,50 @@ func startWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval 
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		missed := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+				pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
 				err := conn.Ping(pingCtx)
 				pingCancel()
-				if err != nil {
-					if ctx.Err() == nil {
-						_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
-					}
+				if err == nil {
+					missed = 0
+					continue
+				}
+				if ctx.Err() != nil {
 					return
 				}
+				missed++
+				if errors.Is(err, context.DeadlineExceeded) && missed < maxMissed {
+					if logger != nil {
+						logger.Warn("ws keepalive ping timeout",
+							slog.String("event", "ws_keepalive_timeout"),
+							slog.String("role", role),
+							slog.String("request_id", requestID),
+							slog.Uint64("attempt", uint64(attempt)),
+							slog.Int("missed_pings", missed),
+							slog.Int("max_missed", maxMissed),
+						)
+					}
+					continue
+				}
+				errKind, closeCode := classifyWSError(err)
+				if logger != nil {
+					logger.Warn("ws keepalive failed",
+						slog.String("event", "ws_keepalive_failed"),
+						slog.String("role", role),
+						slog.String("request_id", requestID),
+						slog.Uint64("attempt", uint64(attempt)),
+						slog.Int("missed_pings", missed),
+						slog.String("error_kind", errKind),
+						slog.Int("ws_close_code", closeCode),
+					)
+				}
+				_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
+				return
 			}
 		}
 	}()

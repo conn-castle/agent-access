@@ -72,9 +72,56 @@ public enum DiagnosticLog {
                 // Best-effort cache sink; never break app execution.
             }
         }
+        func readRecent(maxBytes: Int) -> String {
+            guard let fileURL else { return "" }
+            let boundedMax = max(1024, maxBytes)
+            lock.lock()
+            defer { lock.unlock() }
+
+            var combined = Data()
+            if let rotatedURL, let rotatedData = try? Data(contentsOf: rotatedURL), !rotatedData.isEmpty {
+                combined.append(rotatedData)
+            }
+            if let currentData = try? Data(contentsOf: fileURL), !currentData.isEmpty {
+                combined.append(currentData)
+            }
+            guard !combined.isEmpty else { return "" }
+
+            if combined.count > boundedMax {
+                var slice = combined.suffix(boundedMax)
+                if let firstNewline = slice.firstIndex(of: 0x0A) {
+                    let next = slice.index(after: firstNewline)
+                    if next < slice.endIndex {
+                        slice = slice[next...]
+                    }
+                }
+                combined = Data(slice)
+            }
+            return String(decoding: combined, as: UTF8.self)
+        }
+
+        func clear() {
+            lock.lock()
+            defer { lock.unlock() }
+            let fm = FileManager.default
+            if let fileURL {
+                try? fm.removeItem(at: fileURL)
+            }
+            if let rotatedURL {
+                try? fm.removeItem(at: rotatedURL)
+            }
+        }
     }
 
     private static let fileSink = FileSink()
+
+    public static func readRecentLogs(maxBytes: Int = 64 * 1024) -> String {
+        fileSink.readRecent(maxBytes: maxBytes)
+    }
+
+    public static func clearLogs() {
+        fileSink.clear()
+    }
 
     public static func info(_ category: String, _ event: String, fields: [String: String] = [:]) {
         log(level: .info, category: category, event: event, fields: fields)
@@ -144,5 +191,10 @@ public enum DiagnosticLog {
     static func writeLineForTesting(_ line: String, in directoryURL: URL, maxBytes: Int) {
         let sink = FileSink(directoryURL: directoryURL, maxBytes: maxBytes)
         sink.append(line)
+    }
+
+    static func readRecentForTesting(in directoryURL: URL, maxBytes: Int) -> String {
+        let sink = FileSink(directoryURL: directoryURL, maxBytes: maxBytes)
+        return sink.readRecent(maxBytes: maxBytes)
     }
 }

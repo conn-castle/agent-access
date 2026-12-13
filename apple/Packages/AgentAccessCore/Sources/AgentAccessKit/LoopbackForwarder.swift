@@ -104,11 +104,22 @@ public final class LoopbackForwarder: @unchecked Sendable {
         guard target.port > 0 else {
             throw LoopbackForwarderError.invalidPort(target.port)
         }
+        DiagnosticLog.info("loopback", "loopback_start", fields: [
+            "port": "\(target.port)",
+            "host_kind": Self.hostKind(target.host),
+        ])
         try await startListeners()
     }
 
     public func stop() {
         let (oldListeners, oldConnections, oldTimeouts) = detachActiveResources()
+        if !oldListeners.isEmpty || !oldConnections.isEmpty {
+            DiagnosticLog.info("loopback", "loopback_stop", fields: [
+                "port": "\(target.port)",
+                "listeners": "\(oldListeners.count)",
+                "connections": "\(oldConnections.count)",
+            ])
+        }
         for timeout in oldTimeouts {
             timeout.cancel()
         }
@@ -181,10 +192,17 @@ public final class LoopbackForwarder: @unchecked Sendable {
     }
 
     public func markBackgrounded() {
-        lock.withLock {
+        let marked = lock.withLock { () -> Bool in
             if isStarted {
                 needsRebindOnForeground = true
+                return true
             }
+            return false
+        }
+        if marked {
+            DiagnosticLog.info("loopback", "loopback_mark_backgrounded", fields: [
+                "port": "\(target.port)",
+            ])
         }
     }
 
@@ -206,7 +224,21 @@ public final class LoopbackForwarder: @unchecked Sendable {
         }
 
         guard shouldRebind else { return }
-        try await startListeners(preserveRetryOnFailure: true)
+        DiagnosticLog.info("loopback", "loopback_rebind_start", fields: [
+            "port": "\(target.port)",
+        ])
+        do {
+            try await startListeners(preserveRetryOnFailure: true)
+            DiagnosticLog.info("loopback", "loopback_rebind_ok", fields: [
+                "port": "\(target.port)",
+            ])
+        } catch {
+            DiagnosticLog.warning("loopback", "loopback_rebind_error", fields: [
+                "port": "\(target.port)",
+                "error": error.localizedDescription,
+            ])
+            throw error
+        }
     }
 
     public func handleParsedRequest(_ parsed: ParsedLoopbackHTTPRequest) async -> Data {
@@ -215,6 +247,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
             return LoopbackHTTPCodec.localFaviconResponse()
         }
         if parsed.path != target.expectedPath {
+            DiagnosticLog.info("loopback", "loopback_path_mismatch", fields: [
+                "port": "\(target.port)",
+            ])
             return LoopbackHTTPCodec.localNotFoundResponse()
         }
 
@@ -227,14 +262,40 @@ public final class LoopbackForwarder: @unchecked Sendable {
         req.headers = parsed.headers
         req.body = parsed.body
 
+        let startedAt = Date()
         do {
             let response = try await context.forwardRequest(req)
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            DiagnosticLog.info("loopback", "loopback_conn_forward_done", fields: [
+                "port": "\(target.port)",
+                "status": "\(response.statusCode)",
+                "duration_ms": "\(durationMs)",
+                "has_error": response.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "false" : "true",
+            ])
             return LoopbackHTTPCodec.serializeResponse(response)
         } catch {
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            DiagnosticLog.warning("loopback", "loopback_conn_forward_error", fields: [
+                "port": "\(target.port)",
+                "duration_ms": "\(durationMs)",
+                "error": error.localizedDescription,
+            ])
             var errorResponse = Agentaccess_V1_LoopbackHTTPResponse()
             errorResponse.correlationID = req.correlationID
             errorResponse.errorMessage = error.localizedDescription
             return LoopbackHTTPCodec.serializeResponse(errorResponse)
+        }
+    }
+
+    private static func hostKind(_ host: String) -> String {
+        let normalized = host
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        switch normalized {
+        case "127.0.0.1": return "ipv4"
+        case "::1": return "ipv6"
+        case "localhost": return "localhost"
+        default: return "other"
         }
     }
 
@@ -323,6 +384,10 @@ public final class LoopbackForwarder: @unchecked Sendable {
             }
             throw LoopbackForwarderError.bindFailed("listener cancelled before activation")
         }
+        DiagnosticLog.info("loopback", "loopback_ready", fields: [
+            "port": "\(target.port)",
+            "listeners": "\(startedListeners.count)",
+        ])
     }
 
     private func createAndStartListener(
@@ -339,11 +404,12 @@ public final class LoopbackForwarder: @unchecked Sendable {
             self?.acceptConnection(connection, expectedGeneration: expectedGeneration)
         }
 
+        let portValue = target.port
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let gate = OnceContinuationGate()
 
-                listener.stateUpdateHandler = { state in
+                listener.stateUpdateHandler = { [weak self] state in
                     switch state {
                     case .ready:
                         if gate.claim() {
@@ -351,8 +417,38 @@ public final class LoopbackForwarder: @unchecked Sendable {
                         }
                     case .failed(let error):
                         if gate.claim() {
+                            DiagnosticLog.warning("loopback", "loopback_bind_error", fields: [
+                                "port": "\(portValue)",
+                                "error": error.localizedDescription,
+                            ])
                             listener.cancel()
                             continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): \(error.localizedDescription)"))
+                        } else if let self {
+                            // Post-ready listener failure (e.g., iOS reclaimed listening socket while backgrounded).
+                            let shouldMark = self.lock.withLock { () -> Bool in
+                                guard self.isStarted, self.generation == expectedGeneration else { return false }
+                                self.needsRebindOnForeground = true
+                                return true
+                            }
+                            if shouldMark {
+                                DiagnosticLog.warning("loopback", "loopback_listener_state", fields: [
+                                    "port": "\(portValue)",
+                                    "state": "failed",
+                                    "error": error.localizedDescription,
+                                ])
+                            }
+                        }
+                    case .waiting(let error):
+                        if let self {
+                            let isCurrent = self.lock.withLock { self.isStarted && self.generation == expectedGeneration }
+                            if isCurrent {
+                                self.lock.withLock { self.needsRebindOnForeground = true }
+                                DiagnosticLog.warning("loopback", "loopback_listener_state", fields: [
+                                    "port": "\(portValue)",
+                                    "state": "waiting",
+                                    "error": error.localizedDescription,
+                                ])
+                            }
                         }
                     case .cancelled:
                         if gate.claim() {
@@ -385,6 +481,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
             connection.cancel()
             return
         }
+        DiagnosticLog.info("loopback", "loopback_conn_accept", fields: [
+            "port": "\(target.port)",
+        ])
 
         let timeoutDuration = self.readTimeout
         let timeoutTask = Task { [weak self] in
@@ -393,6 +492,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
             }
             guard !Task.isCancelled, let self else { return }
             guard self.markConnectionReadTimedOut(id: id) else { return }
+            DiagnosticLog.warning("loopback", "loopback_conn_timeout", fields: [
+                "port": "\(self.target.port)",
+            ])
             self.sendAndClose(connection: connection, data: LoopbackHTTPCodec.localRequestTimeoutResponse())
         }
 

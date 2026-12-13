@@ -4,14 +4,19 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,10 +29,12 @@ import (
 )
 
 var (
-	completedConfirmTimeout = 3 * time.Second
-	hostWSKeepaliveInterval = 30 * time.Second
-	hostWSPingTimeout       = 10 * time.Second
-	urlWrapIdleFlushDelay   = 150 * time.Millisecond
+	completedConfirmTimeout       = 3 * time.Second
+	hostWSKeepaliveInterval       = 30 * time.Second
+	hostWSPingTimeout             = 10 * time.Second
+	hostWSMaxMissedPings          = 3
+	urlWrapIdleFlushDelay         = 150 * time.Millisecond
+	helperLogMaxBytes       int64 = 512 * 1024
 	helperLogMu             sync.Mutex
 )
 
@@ -59,12 +66,55 @@ func safeHelperErrorCode(err error) string {
 	if errors.As(err, &exitErr) {
 		return fmt.Sprintf("exit_code_%d", exitErr.ExitCode())
 	}
+	if errors.Is(err, io.EOF) {
+		return "eof"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected_eof"
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "conn_closed"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var tlsRecordErr tls.RecordHeaderError
+	var x509Unknown x509.UnknownAuthorityError
+	var x509Invalid x509.CertificateInvalidError
+	var x509Hostname x509.HostnameError
+	if errors.As(err, &tlsRecordErr) || errors.As(err, &x509Unknown) || errors.As(err, &x509Invalid) || errors.As(err, &x509Hostname) {
+		return "tls_error"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "conn_refused"
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return "conn_reset"
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return "broken_pipe"
+	}
+	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return "net_unreachable"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return "net_timeout"
+		}
+		return "net_error"
+	}
 	return "error"
 }
 
 // logHelperEvent appends a non-sensitive diagnostic line to <configDir>/helper.log (0600).
 // Commands, reasons, URLs, tokens, and stdin are never written.
 func logHelperEvent(requestID, event string, err error) {
+	logHelperEventFields(requestID, event, err)
+}
+
+func logHelperEventFields(requestID, event string, err error, fields ...string) {
 	dir, dirErr := ConfigDir()
 	if dirErr != nil || strings.TrimSpace(dir) == "" {
 		return
@@ -73,15 +123,37 @@ func logHelperEvent(requestID, event string, err error) {
 		return
 	}
 	logPath := filepath.Join(dir, "helper.log")
+	rotatedPath := filepath.Join(dir, "helper.log.1")
 
-	line := fmt.Sprintf("%s request_id=%s event=%s", time.Now().UTC().Format(time.RFC3339), requestID, event)
+	var b strings.Builder
+	b.WriteString(time.Now().UTC().Format(time.RFC3339Nano))
+	b.WriteString(" request_id=")
+	b.WriteString(sanitizeLogToken(requestID))
+	b.WriteString(" event=")
+	b.WriteString(sanitizeLogToken(event))
 	if code := safeHelperErrorCode(err); code != "" {
-		line += " code=" + code
+		b.WriteString(" code=")
+		b.WriteString(sanitizeLogToken(code))
 	}
-	line += "\n"
+	for _, field := range fields {
+		clean := sanitizeLogToken(field)
+		if clean != "" {
+			b.WriteByte(' ')
+			b.WriteString(clean)
+		}
+	}
+	b.WriteByte('\n')
+	line := b.String()
 
 	helperLogMu.Lock()
 	defer helperLogMu.Unlock()
+	if maxBytes := helperLogMaxBytes; maxBytes > 0 {
+		if info, statErr := os.Stat(logPath); statErr == nil && info.Size()+int64(len(line)) > maxBytes {
+			_ = os.Remove(rotatedPath)
+			_ = os.Rename(logPath, rotatedPath)
+			_ = os.Chmod(rotatedPath, 0o600)
+		}
+	}
 	f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if openErr != nil {
 		return
@@ -89,6 +161,14 @@ func logHelperEvent(requestID, event string, err error) {
 	defer f.Close()
 	_ = f.Chmod(0o600)
 	_, _ = f.WriteString(line)
+}
+
+func sanitizeLogToken(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, " ", "_")
+	return s
 }
 
 // SpawnDetachedHelper launches `agent-access _helper --request-id <id>` in a
@@ -144,6 +224,7 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		return err
 	}
 	if protocol.IsTerminalState(rec.State) || time.Now().Unix() >= rec.ExpiresAt {
+		logHelperEventFields(requestID, "helper_exited", nil, "reason=already_terminal", "state="+protocol.FormatRequestState(rec.State))
 		return nil
 	}
 	payload, err := e2ee.OpenRequestPayload(hostKey, requestID, cfg.HostID, rec.Payload)
@@ -151,6 +232,15 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		logHelperEvent(requestID, "decrypt_request_payload_failed", err)
 		return fmt.Errorf("decrypt request payload: %w", err)
 	}
+
+	expiresInSec := rec.ExpiresAt - time.Now().Unix()
+	if expiresInSec < 0 {
+		expiresInSec = 0
+	}
+	logHelperEventFields(requestID, "helper_started", nil,
+		"state="+protocol.FormatRequestState(rec.State),
+		fmt.Sprintf("expires_in_s=%d", expiresInSec),
+	)
 
 	helperCtx, cancelHelper := context.WithDeadline(ctx, time.Unix(rec.ExpiresAt, 0).Add(15*time.Second))
 	defer cancelHelper()
@@ -160,17 +250,21 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 
 	for {
 		if ctx.Err() != nil {
+			logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 			return ctx.Err()
 		}
 		if helperCtx.Err() != nil || time.Now().Unix() >= rec.ExpiresAt {
+			logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 			return nil
 		}
 		cur, err := client.GetRequest(helperCtx, requestID, 0)
 		if err != nil {
 			if ctx.Err() != nil {
+				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 				return ctx.Err()
 			}
 			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= rec.ExpiresAt {
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			}
 			var cliErr *CLIError
@@ -181,14 +275,17 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 			logHelperEvent(requestID, "get_request_retry", err)
 			sleep := backoff
 			if untilExpiry := time.Until(time.Unix(rec.ExpiresAt, 0)); untilExpiry <= 0 {
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			} else if untilExpiry < sleep {
 				sleep = untilExpiry
 			}
 			select {
 			case <-ctx.Done():
+				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 				return ctx.Err()
 			case <-helperCtx.Done():
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			case <-time.After(sleep):
 				if backoff < 5*time.Second {
@@ -198,6 +295,7 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 			}
 		}
 		if protocol.IsTerminalState(cur.State) || time.Now().Unix() >= cur.ExpiresAt {
+			logHelperEventFields(requestID, "helper_exited", nil, "reason=terminal_state", "state="+protocol.FormatRequestState(cur.State))
 			return nil
 		}
 
@@ -209,22 +307,27 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		conn, err := client.DialHostSession(helperCtx, requestID, hostNonce)
 		if err != nil {
 			if ctx.Err() != nil {
+				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 				return ctx.Err()
 			}
 			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= cur.ExpiresAt {
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			}
 			logHelperEvent(requestID, "dial_host_session_retry", err)
 			sleep := backoff
 			if untilExpiry := time.Until(time.Unix(cur.ExpiresAt, 0)); untilExpiry <= 0 {
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			} else if untilExpiry < sleep {
 				sleep = untilExpiry
 			}
 			select {
 			case <-ctx.Done():
+				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 				return ctx.Err()
 			case <-helperCtx.Done():
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 				return nil
 			case <-time.After(sleep):
 				if backoff < 5*time.Second {
@@ -235,9 +338,16 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		}
 		connStart := time.Now()
 		attemptBefore := highestAttempt
+		logHelperEventFields(requestID, "ws_connected", nil, fmt.Sprintf("highest_attempt=%d", highestAttempt))
 		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt)
 		_ = conn.Close(websocket.StatusNormalClosure, "")
+		connDurationMs := time.Since(connStart).Milliseconds()
 		if done {
+			logHelperEventFields(requestID, "helper_exited", nil,
+				"reason=completed",
+				fmt.Sprintf("duration_ms=%d", connDurationMs),
+				fmt.Sprintf("highest_attempt=%d", highestAttempt),
+			)
 			return nil
 		}
 		if time.Since(connStart) >= 5*time.Second || highestAttempt > attemptBefore {
@@ -249,19 +359,22 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 			if errors.As(err, &closeErr) {
 				switch closeErr.Code {
 				case protocol.CloseCodeRequestTerminal:
+					logHelperEventFields(requestID, "helper_exited", err, "reason=ws_terminal", fmt.Sprintf("duration_ms=%d", connDurationMs))
 					return nil
 				case protocol.CloseCodeReplaced:
-					logHelperEvent(requestID, "session_replaced", err)
+					logHelperEventFields(requestID, "session_replaced", err, fmt.Sprintf("duration_ms=%d", connDurationMs))
 					return nil
 				case protocol.CloseCodeAttemptAborted:
-					logHelperEvent(requestID, "attempt_aborted", err)
+					logHelperEventFields(requestID, "attempt_aborted", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 					fastReconnect = true
 				default:
-					logHelperEvent(requestID, "host_session_closed", err)
+					logHelperEventFields(requestID, "host_session_closed", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 				}
 			} else {
-				logHelperEvent(requestID, "host_session_error", err)
+				logHelperEventFields(requestID, "host_session_error", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 			}
+		} else {
+			logHelperEventFields(requestID, "ws_disconnected", nil, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 		}
 		if !fastReconnect {
 			sleep := backoff
@@ -324,47 +437,48 @@ func requestTargetPath(pathAndQuery string) string {
 	return normalizeLoopbackPath(path)
 }
 
-func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) {
+func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.capturedCount++
 
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return
+		return false
 	}
 	uScheme := strings.ToLower(u.Scheme)
 	if (uScheme != "http" && uScheme != "https") || u.Hostname() == "" {
-		return
+		return false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return
+		return false
 	}
 	vals, hasRedirectURI := q["redirect_uri"]
 	if !hasRedirectURI {
 		p.pastedFallbackEligible = true
-		return
+		return false
 	}
 	if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
-		return
+		return false
 	}
 	ru, err := url.Parse(vals[0])
 	if err != nil {
-		return
+		return false
 	}
 	if !strings.EqualFold(ru.Scheme, "http") || ru.User != nil {
-		return
+		return false
 	}
 	host, port, err := parseLoopbackAuthority(ru.Host)
 	if err != nil {
-		return
+		return false
 	}
 	p.allowedTargets[loopbackTarget{
 		host: host,
 		port: port,
 		path: normalizeLoopbackPath(ru.EscapedPath()),
 	}] = struct{}{}
+	return true
 }
 
 func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
@@ -437,11 +551,25 @@ func confirmCompletedWithRelay(ctx context.Context, client *Client, requestID st
 }
 
 func startHostWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval, pingTimeout time.Duration) func() {
+	return startHostWSKeepaliveWithLogging(parentCtx, conn, "", interval, pingTimeout, hostWSMaxMissedPings)
+}
+
+func startHostWSKeepaliveWithLogging(
+	parentCtx context.Context,
+	conn *websocket.Conn,
+	requestID string,
+	interval time.Duration,
+	pingTimeout time.Duration,
+	maxMissed int,
+) func() {
 	if interval <= 0 {
 		return func() {}
 	}
 	if pingTimeout <= 0 {
 		pingTimeout = 10 * time.Second
+	}
+	if maxMissed <= 0 {
+		maxMissed = 3
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
@@ -449,6 +577,7 @@ func startHostWSKeepalive(parentCtx context.Context, conn *websocket.Conn, inter
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		missed := 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -457,12 +586,30 @@ func startHostWSKeepalive(parentCtx context.Context, conn *websocket.Conn, inter
 				pCtx, pCancel := context.WithTimeout(ctx, pingTimeout)
 				err := conn.Ping(pCtx)
 				pCancel()
-				if err != nil {
-					if ctx.Err() == nil {
-						_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
-					}
+				if err == nil {
+					missed = 0
+					continue
+				}
+				if ctx.Err() != nil {
 					return
 				}
+				missed++
+				if errors.Is(err, context.DeadlineExceeded) && missed < maxMissed {
+					if requestID != "" {
+						logHelperEventFields(requestID, "ws_keepalive_timeout", err,
+							fmt.Sprintf("missed=%d", missed),
+							fmt.Sprintf("max_missed=%d", maxMissed),
+						)
+					}
+					continue
+				}
+				if requestID != "" {
+					logHelperEventFields(requestID, "ws_keepalive_failed", err,
+						fmt.Sprintf("missed=%d", missed),
+					)
+				}
+				_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
+				return
 			}
 		}
 	}()
@@ -607,7 +754,7 @@ func serveHostConnection(
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
 
-	stopKeepalive := startHostWSKeepalive(connCtx, conn, hostWSKeepaliveInterval, hostWSPingTimeout)
+	stopKeepalive := startHostWSKeepaliveWithLogging(connCtx, conn, requestID, hostWSKeepaliveInterval, hostWSPingTimeout, hostWSMaxMissedPings)
 	defer stopKeepalive()
 
 	// Single reader goroutine owns conn.Read so per-attempt cancellation never
@@ -672,7 +819,7 @@ func serveHostConnection(
 		}
 		*highestAttempt = wf.Attempt
 
-		completed, readErr := runPTYAttempt(connCtx, conn, client, requestID, inbound, sessCipher, command, startCmd)
+		completed, readErr := runPTYAttempt(connCtx, conn, client, requestID, wf.Attempt, inbound, sessCipher, command, startCmd)
 		if completed {
 			return true, nil
 		}
@@ -689,11 +836,16 @@ func runPTYAttempt(
 	conn *websocket.Conn,
 	client *Client,
 	requestID string,
+	attempt uint32,
 	inbound <-chan wsReadItem,
 	sessCipher *e2ee.SessionCipher,
 	command []string,
 	startCmd *pb.StartCommand,
 ) (completed bool, connErr error) {
+	attemptStartedAt := time.Now()
+	var terminalBytes atomic.Uint64
+	var urlsCaptured atomic.Uint64
+	var loopbacksReplayed atomic.Uint64
 	attemptCtx, cancelAttempt := context.WithCancel(connCtx)
 	defer cancelAttempt()
 
@@ -737,6 +889,12 @@ func runPTYAttempt(
 	if rows == 0 {
 		rows = 24
 	}
+
+	logHelperEventFields(requestID, "attempt_started", nil,
+		fmt.Sprintf("attempt=%d", attempt),
+		fmt.Sprintf("cols=%d", cols),
+		fmt.Sprintf("rows=%d", rows),
+	)
 
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Env = shim.Env(os.Environ())
@@ -801,7 +959,13 @@ func runPTYAttempt(
 	lbPolicy := newAttemptLoopbackPolicy()
 
 	emitCapturedURL := func(u, source string) {
-		lbPolicy.RecordCapturedURL(u)
+		hasLoopback := lbPolicy.RecordCapturedURL(u)
+		urlsCaptured.Add(1)
+		logHelperEventFields(requestID, "url_captured", nil,
+			fmt.Sprintf("attempt=%d", attempt),
+			"source="+source,
+			fmt.Sprintf("has_loopback=%t", hasLoopback),
+		)
 		_ = sendFrame(&pb.SessionFrame{
 			Payload: &pb.SessionFrame_CapturedUrl{
 				CapturedUrl: &pb.CapturedURL{Url: u, Source: source},
@@ -830,6 +994,7 @@ func runPTYAttempt(
 		for {
 			n, readErr := ptmx.Read(buf)
 			if n > 0 {
+				terminalBytes.Add(uint64(n))
 				chunk := append([]byte(nil), buf[:n]...)
 				stopWrapTimer()
 
@@ -926,8 +1091,11 @@ func runPTYAttempt(
 					loopbackWG.Add(1)
 					go func() {
 						defer loopbackWG.Done()
+						lbStart := time.Now()
 						var lbResp *pb.LoopbackHTTPResponse
+						rejected := false
 						if err := lbPolicy.Allows(reqCopy); err != nil {
+							rejected = true
 							lbResp = &pb.LoopbackHTTPResponse{
 								CorrelationId: reqCopy.CorrelationId,
 								ErrorMessage:  err.Error(),
@@ -935,6 +1103,15 @@ func runPTYAttempt(
 						} else {
 							lbResp = ReplayLoopbackHTTP(attemptCtx, reqCopy)
 						}
+						loopbacksReplayed.Add(1)
+						logHelperEventFields(requestID, "loopback_replayed", nil,
+							fmt.Sprintf("attempt=%d", attempt),
+							fmt.Sprintf("port=%d", reqCopy.Port),
+							fmt.Sprintf("status=%d", lbResp.StatusCode),
+							fmt.Sprintf("duration_ms=%d", time.Since(lbStart).Milliseconds()),
+							fmt.Sprintf("rejected=%t", rejected),
+							fmt.Sprintf("has_error=%t", strings.TrimSpace(lbResp.ErrorMessage) != ""),
+						)
 						if err := sendFrame(&pb.SessionFrame{
 							Payload: &pb.SessionFrame_LoopbackHttpResponse{
 								LoopbackHttpResponse: lbResp,
@@ -944,6 +1121,7 @@ func runPTYAttempt(
 						}
 					}()
 				case *pb.SessionFrame_AbortAttempt:
+					logHelperEventFields(requestID, "attempt_abort_frame", nil, fmt.Sprintf("attempt=%d", attempt))
 					killChildGroup()
 				}
 			}
@@ -1017,11 +1195,22 @@ func runPTYAttempt(
 		}
 	}
 
+	attemptDurationMs := time.Since(attemptStartedAt).Milliseconds()
 	outcome := pb.CommandOutcome_COMMAND_OUTCOME_FAILED
 	if exitCode == 0 && rErr == nil {
 		outcome = pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED
 	}
 	if rErr != nil {
+		logHelperEventFields(requestID, "command_exited", rErr,
+			fmt.Sprintf("attempt=%d", attempt),
+			fmt.Sprintf("exit_code=%d", exitCode),
+			fmt.Sprintf("duration_ms=%d", attemptDurationMs),
+			fmt.Sprintf("aborted=%t", wasAborted),
+			fmt.Sprintf("terminal_bytes=%d", terminalBytes.Load()),
+			fmt.Sprintf("urls=%d", urlsCaptured.Load()),
+			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
+			"outcome=aborted",
+		)
 		return false, rErr
 	}
 	sendErr := sendFrame(&pb.SessionFrame{
@@ -1037,12 +1226,31 @@ func runPTYAttempt(
 		return false, sendErr
 	}
 	if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+		logHelperEventFields(requestID, "command_exited", nil,
+			fmt.Sprintf("attempt=%d", attempt),
+			"exit_code=0",
+			fmt.Sprintf("duration_ms=%d", attemptDurationMs),
+			fmt.Sprintf("aborted=%t", wasAborted),
+			fmt.Sprintf("terminal_bytes=%d", terminalBytes.Load()),
+			fmt.Sprintf("urls=%d", urlsCaptured.Load()),
+			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
+			"outcome=completed",
+		)
 		if confirmCompletedWithRelay(connCtx, client, requestID) {
 			return true, nil
 		}
 		logHelperEvent(requestID, "completion_not_confirmed", nil)
 		return false, nil
 	}
-	logHelperEvent(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), nil)
+	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), nil,
+		fmt.Sprintf("attempt=%d", attempt),
+		fmt.Sprintf("exit_code=%d", exitCode),
+		fmt.Sprintf("duration_ms=%d", attemptDurationMs),
+		fmt.Sprintf("aborted=%t", wasAborted),
+		fmt.Sprintf("terminal_bytes=%d", terminalBytes.Load()),
+		fmt.Sprintf("urls=%d", urlsCaptured.Load()),
+		fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
+		"outcome=failed",
+	)
 	return false, nil
 }

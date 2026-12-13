@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -229,6 +230,11 @@ func (s *Scheduler) Step(ctx context.Context) {
 				)
 				continue
 			}
+			s.logger.Info("scheduler expired request",
+				slog.String("event", "request_expired"),
+				slog.String("request_id", rec.Id),
+				slog.String("user_id", rec.UserId),
+			)
 			s.ClearDelivery(rec.UserId, rec.Id)
 			if s.onChange != nil {
 				s.onChange(rec.Id, expired)
@@ -246,6 +252,11 @@ func (s *Scheduler) Step(ctx context.Context) {
 				)
 				continue
 			}
+			s.logger.Info("scheduler resumed snoozed request",
+				slog.String("event", "request_snooze_resumed"),
+				slog.String("request_id", rec.Id),
+				slog.String("user_id", rec.UserId),
+			)
 			rec = resumed
 			if s.onChange != nil {
 				s.onChange(rec.Id, resumed)
@@ -288,6 +299,12 @@ func (s *Scheduler) Step(ctx context.Context) {
 				continue
 			}
 			if released != nil {
+				s.logger.Info("scheduler released stale ready lock",
+					slog.String("event", "ready_lock_released"),
+					slog.String("request_id", rec.Id),
+					slog.Uint64("attempt", uint64(rec.Attempt)),
+					slog.String("state", protocol.FormatRequestState(released.State)),
+				)
 				if protocol.IsTerminalState(released.State) {
 					s.ClearDelivery(released.UserId, released.Id)
 				} else if released.State == pb.RequestState_REQUEST_STATE_PENDING {
@@ -324,6 +341,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 
 		var notifyMacs []string
 		var escalateMobile bool
+		var escalateReason string
 
 		s.mu.Lock()
 		st, ok := s.delivery[snap.Id]
@@ -344,6 +362,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 			} else {
 				st.mobileEscalated = true
 				escalateMobile = true
+				escalateReason = "no_online_mac"
 			}
 		} else if !st.mobileEscalated {
 			ackTimedOut := st.macNotified && !st.macAcked && !now.Before(st.macNotifiedAt.Add(s.macAckTimeout))
@@ -352,6 +371,14 @@ func (s *Scheduler) Step(ctx context.Context) {
 			if noMacsLeft || ackTimedOut || escalateReached {
 				st.mobileEscalated = true
 				escalateMobile = true
+				switch {
+				case noMacsLeft:
+					escalateReason = "mac_went_offline"
+				case ackTimedOut:
+					escalateReason = "mac_ack_timeout"
+				default:
+					escalateReason = "escalate_delay"
+				}
 			}
 		}
 		s.mu.Unlock()
@@ -378,6 +405,12 @@ func (s *Scheduler) Step(ctx context.Context) {
 		}
 
 		if len(notifyMacs) > 0 {
+			s.logger.Info("scheduler notifying mac",
+				slog.String("event", "delivery_mac"),
+				slog.String("request_id", snap.Id),
+				slog.String("user_id", snap.UserId),
+				slog.Int("mac_count", len(notifyMacs)),
+			)
 			s.notifier.NotifyMac(snap.UserId, snap.Id, notifyMacs)
 		}
 		if escalateMobile {
@@ -404,11 +437,23 @@ func (s *Scheduler) Step(ctx context.Context) {
 				continue
 			}
 			var mobile []*StoredDevice
+			tokenCount := 0
 			for _, d := range devs {
 				if d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IOS || d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IPADOS {
 					mobile = append(mobile, d)
+					if strings.TrimSpace(d.APNSToken) != "" {
+						tokenCount++
+					}
 				}
 			}
+			s.logger.Info("scheduler escalating to mobile",
+				slog.String("event", "delivery_mobile"),
+				slog.String("request_id", snap.Id),
+				slog.String("user_id", snap.UserId),
+				slog.String("reason", escalateReason),
+				slog.Int("mobile_count", len(mobile)),
+				slog.Int("token_count", tokenCount),
+			)
 			s.notifier.NotifyMobilePush(snap.UserId, snap.Id, mobile)
 		}
 	}

@@ -10,6 +10,37 @@ public enum iOSTab: Hashable, Sendable {
     case settings
 }
 
+@MainActor
+final class SessionBackgroundTaskKeeper {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard taskID == .invalid else { return }
+            let id = UIApplication.shared.beginBackgroundTask(withName: "AgentAccessLiveSession") { [weak self] in
+                Task { @MainActor [weak self] in
+                    DiagnosticLog.warning("ios.lifecycle", "bg_task_expired")
+                    self?.endIfNeeded()
+                }
+            }
+            if id != .invalid {
+                taskID = id
+                DiagnosticLog.info("ios.lifecycle", "bg_task_begin")
+            }
+        } else {
+            endIfNeeded()
+        }
+    }
+
+    private func endIfNeeded() {
+        guard taskID != .invalid else { return }
+        let ending = taskID
+        taskID = .invalid
+        UIApplication.shared.endBackgroundTask(ending)
+        DiagnosticLog.info("ios.lifecycle", "bg_task_end")
+    }
+}
+
 public struct iOSRootView: View {
     @Bindable private var coordinator: AppCoordinator
     @Bindable private var safariAuthController: SafariAuthController
@@ -34,6 +65,8 @@ public struct iOSRootView: View {
     @State private var isForwardingPastedURL = false
 
     @State private var appleAuthService = AppleAuthorizationService()
+    @State private var foregroundRefreshTask: Task<Void, Never>?
+    @State private var backgroundTaskKeeper = SessionBackgroundTaskKeeper()
 
     public init(
         coordinator: AppCoordinator,
@@ -62,20 +95,31 @@ public struct iOSRootView: View {
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            Task {
-                await handleScenePhaseChange(newPhase)
+            foregroundRefreshTask?.cancel()
+            foregroundRefreshTask = nil
+            if newPhase == .active {
+                foregroundRefreshTask = Task {
+                    await handleScenePhaseChange(newPhase)
+                }
+            } else {
+                Task {
+                    await handleScenePhaseChange(newPhase)
+                }
             }
         }
         .onChange(of: coordinator.activeSession?.sessionInstanceID) { _, newSessionID in
-            safariAuthController.syncActiveSession(
-                sessionInstanceID: newSessionID,
-                isCompleted: coordinator.activeSession?.isCompleted ?? false
-            )
+            syncActiveSessionSideEffects(sessionInstanceID: newSessionID)
             resetFallbackPasteState()
         }
-        .onChange(of: coordinator.activeSession?.isCompleted) { _, isCompleted in
-            if isCompleted == true || coordinator.activeSession == nil {
-                safariAuthController.stopForwarding()
+        .onChange(of: coordinator.activeSession?.isCompleted) { _, _ in
+            syncActiveSessionSideEffects(sessionInstanceID: coordinator.activeSession?.sessionInstanceID)
+            if coordinator.activeSession?.isCompleted == true || coordinator.activeSession == nil {
+                resetFallbackPasteState()
+            }
+        }
+        .onChange(of: coordinator.activeSession?.isFailed) { _, _ in
+            syncActiveSessionSideEffects(sessionInstanceID: coordinator.activeSession?.sessionInstanceID)
+            if coordinator.activeSession?.isFailed == true {
                 resetFallbackPasteState()
             }
         }
@@ -90,7 +134,9 @@ public struct iOSRootView: View {
                     await pushCoordinator.syncTokenIfPossible()
                 }
             } else {
-                safariAuthController.stopForwarding()
+                pushCoordinator.resetSyncedToken()
+                backgroundTaskKeeper.setActive(false)
+                safariAuthController.syncActiveSession(sessionInstanceID: nil, isCompleted: false, isFailed: false)
                 resetFallbackPasteState()
                 selectedTab = .requests
                 showPaywall = false
@@ -101,29 +147,49 @@ public struct iOSRootView: View {
         }
     }
 
+    private func syncActiveSessionSideEffects(sessionInstanceID: UUID?) {
+        let isCompleted = coordinator.activeSession?.isCompleted ?? false
+        let isFailed = coordinator.activeSession?.isFailed ?? false
+        safariAuthController.syncActiveSession(
+            sessionInstanceID: sessionInstanceID,
+            isCompleted: isCompleted,
+            isFailed: isFailed
+        )
+        let isLiveRunning = (sessionInstanceID != nil && !isCompleted && !isFailed)
+        backgroundTaskKeeper.setActive(isLiveRunning)
+    }
+
     // MARK: - Scene & Foreground Lifecycle
 
     func handleScenePhaseChange(_ newPhase: ScenePhase) async {
         DiagnosticLog.info("ios.lifecycle", "scene_phase_change", fields: [
             "phase": "\(newPhase)",
             "signed_in": coordinator.isSignedIn ? "true" : "false",
+            "has_session": coordinator.activeSession != nil ? "true" : "false",
         ])
         safariAuthController.syncActiveSession(
             sessionInstanceID: coordinator.activeSession?.sessionInstanceID,
-            isCompleted: coordinator.activeSession?.isCompleted ?? false
+            isCompleted: coordinator.activeSession?.isCompleted ?? false,
+            isFailed: coordinator.activeSession?.isFailed ?? false
         )
         await safariAuthController.handleScenePhaseChange(newPhase)
         if newPhase == .active {
-            await pushCoordinator.refreshAuthorizationStatus()
+            guard !Task.isCancelled else { return }
             if coordinator.isSignedIn {
-                await pushCoordinator.syncTokenIfPossible()
+                // Refresh requests immediately without blocking behind APNs token sync.
                 await refreshForegroundAccountAndRequests()
+                guard !Task.isCancelled else { return }
+                await pushCoordinator.refreshAuthorizationStatus()
+                guard !Task.isCancelled else { return }
+                await pushCoordinator.syncTokenIfPossible()
+            } else {
+                await pushCoordinator.refreshAuthorizationStatus()
             }
         }
     }
 
     func refreshForegroundAccountAndRequests() async {
-        guard coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
+        guard !Task.isCancelled, coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
         if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
             await coordinator.retryAccountKeySync()
         } else {
@@ -132,6 +198,9 @@ public struct iOSRootView: View {
             } catch is CancellationError {
                 return
             } catch {
+                if Task.isCancelled {
+                    return
+                }
                 DiagnosticLog.error("ios.lifecycle", "foreground_refresh_error", fields: ["error": error.localizedDescription])
                 coordinator.lastError = error.localizedDescription
             }

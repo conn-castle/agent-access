@@ -84,6 +84,20 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
                     onDismissCompleted: {
                         coordinator.dismissCompletedSession()
                     },
+                    onDismissFailed: {
+                        coordinator.dismissFailedSession()
+                    },
+                    onRetryFailed: {
+                        Task {
+                            do {
+                                try await coordinator.retryFailedSession()
+                            } catch is CancellationError {
+                                // Ignore task cancellation.
+                            } catch {
+                                coordinator.lastError = error.localizedDescription
+                            }
+                        }
+                    },
                     onDismissError: {
                         coordinator.clearSessionError()
                         coordinator.clearError()
@@ -151,7 +165,7 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
                     ForEach(visibleRequests) { request in
                         RequestDetailCard(
                             request: request,
-                            hasActiveSession: coordinator.activeSession != nil || coordinator.isStartingSession,
+                            hasActiveSession: (coordinator.activeSession != nil && coordinator.activeSession?.isFailed != true) || coordinator.isStartingSession,
                             isStartingThisRequest: coordinator.startingRequestID == request.id,
                             activeDeviceName: request.activeDeviceID.flatMap { coordinator.deviceDisplayName(for: $0) },
                             onReady: {

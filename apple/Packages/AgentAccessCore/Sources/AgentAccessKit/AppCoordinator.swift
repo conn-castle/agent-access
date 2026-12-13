@@ -182,6 +182,10 @@ public final class AppCoordinator {
     }
 
     public func restoreExistingSession() async {
+        if activeSession != nil || isStartingSession {
+            DiagnosticLog.info("coordinator", "restore_session_skipped_active")
+            return
+        }
         isRestoringSession = true
         defer { isRestoringSession = false }
         DiagnosticLog.info("coordinator", "restore_session_start")
@@ -561,7 +565,7 @@ public final class AppCoordinator {
     // MARK: - Live Session (Ready / Stdin / Loopback / Abort)
 
     public func startReady(requestID: String, cols: UInt32 = 120, rows: UInt32 = 40) async throws {
-        guard activeSession == nil, !isStartingSession else {
+        guard (activeSession == nil || activeSession?.isFailed == true), !isStartingSession else {
             let err = AppCoordinatorError.sessionAlreadyActive
             lastError = err.localizedDescription
             throw err
@@ -577,11 +581,18 @@ public final class AppCoordinator {
         let sessionInstanceID = UUID()
         completedAutoDismissTask?.cancel()
         completedAutoDismissTask = nil
+        if activeSession?.isFailed == true {
+            activeSession = nil
+        }
         isStartingSession = true
         startingRequestID = requestID
         activeSessionInstanceID = sessionInstanceID
         lastError = nil
         lastErrorIsSubscriptionInactive = false
+        DiagnosticLog.info("session", "session_start_begin", fields: [
+            "cols": "\(cols)",
+            "rows": "\(rows)",
+        ])
 
         defer {
             if isStartingSession && activeSessionInstanceID == sessionInstanceID {
@@ -638,9 +649,15 @@ public final class AppCoordinator {
         }
 
         let attempt = readyResponse.request.attempt
+        DiagnosticLog.info("session", "session_ready_ok", fields: [
+            "attempt": "\(attempt)",
+        ])
         do {
             try attemptTracker.claimNextAttempt(requestID: requestID, attempt: attempt)
         } catch {
+            DiagnosticLog.error("session", "session_attempt_rejected", fields: [
+                "attempt": "\(attempt)",
+            ])
             revertRequestToPending(requestID: requestID)
             lastError = error.localizedDescription
             throw error
@@ -654,6 +671,10 @@ public final class AppCoordinator {
         do {
             (socket, hostNonce) = try await relayClient.connectAppSession(requestID: requestID, attempt: attempt)
         } catch {
+            DiagnosticLog.warning("session", "session_connect_error", fields: [
+                "attempt": "\(attempt)",
+                "error": error.localizedDescription,
+            ])
             if self.activeSessionInstanceID == sessionInstanceID {
                 revertRequestToPending(requestID: requestID)
                 lastError = error.localizedDescription
@@ -730,6 +751,9 @@ public final class AppCoordinator {
             )
             self.isStartingSession = false
             self.startingRequestID = nil
+            DiagnosticLog.info("session", "session_started", fields: [
+                "attempt": "\(attempt)",
+            ])
 
             sessionReceiveTask?.cancel()
             sessionReceiveTask = Task { [weak self] in
@@ -812,6 +836,15 @@ public final class AppCoordinator {
             return
         }
 
+        if session.isFailed {
+            dismissFailedSession()
+            return
+        }
+
+        DiagnosticLog.info("session", "session_abort", fields: [
+            "attempt": "\(session.attempt)",
+        ])
+
         let sessionInstanceID = session.sessionInstanceID
         let sender = activeFrameSender
         let socket = activeSocket
@@ -852,12 +885,36 @@ public final class AppCoordinator {
 
     public func dismissCompletedSession() {
         guard activeSession?.isCompleted == true else { return }
+        DiagnosticLog.info("session", "session_completed_dismiss", fields: [
+            "attempt": "\(activeSession?.attempt ?? 0)",
+        ])
         completedAutoDismissTask?.cancel()
         completedAutoDismissTask = nil
         testSessionTask?.cancel()
         testSessionTask = nil
         activeSession = nil
         activeSessionInstanceID = nil
+    }
+
+    public func dismissFailedSession() {
+        guard activeSession?.isFailed == true else { return }
+        DiagnosticLog.info("session", "session_failed_dismiss", fields: [
+            "attempt": "\(activeSession?.attempt ?? 0)",
+        ])
+        activeSession = nil
+        activeSessionInstanceID = nil
+        lastError = nil
+    }
+
+    public func retryFailedSession() async throws {
+        guard let session = activeSession, session.isFailed else {
+            throw AppCoordinatorError.noActiveSession
+        }
+        DiagnosticLog.info("session", "session_retry", fields: [
+            "prev_attempt": "\(session.attempt)",
+        ])
+        let requestID = session.request.id
+        try await startReady(requestID: requestID)
     }
 
     private func scheduleCompletedAutoDismiss(for sessionInstanceID: UUID) {
@@ -905,10 +962,21 @@ public final class AppCoordinator {
             )
         }
 
+        DiagnosticLog.info("session", "session_open_link", fields: [
+            "attempt": "\(attempt)",
+            "source": link.source,
+            "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
+            "is_local_mac": isLocalMacHost ? "true" : "false",
+        ])
+
         do {
             try await loopbackHandler.openCapturedURL(link.url, context: context)
             return true
         } catch {
+            DiagnosticLog.warning("session", "session_open_link_error", fields: [
+                "attempt": "\(attempt)",
+                "error": error.localizedDescription,
+            ])
             guard activeSessionInstanceID == sessionInstanceID else { return false }
             activeSession?.errorMessage = error.localizedDescription
             lastError = error.localizedDescription
@@ -1013,33 +1081,56 @@ public final class AppCoordinator {
         frame.payload = .loopbackHTTPRequest(request)
 
         let timeoutDuration = self.loopbackTimeout
-        return try await withCheckedThrowingContinuation { continuation in
-            let timeoutTask = Task { @MainActor [weak self] in
-                if timeoutDuration > .zero {
-                    try? await Task.sleep(for: timeoutDuration)
+        let port = request.port
+        let startedAt = Date()
+        DiagnosticLog.info("session", "loopback_forward_start", fields: [
+            "port": "\(port)",
+        ])
+        do {
+            let response: Agentaccess_V1_LoopbackHTTPResponse = try await withCheckedThrowingContinuation { continuation in
+                let timeoutTask = Task { @MainActor [weak self] in
+                    if timeoutDuration > .zero {
+                        try? await Task.sleep(for: timeoutDuration)
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.activeSessionInstanceID == currentInstanceID else { return }
+                    if let pending = self.pendingLoopbackResponses.removeValue(forKey: correlationID) {
+                        pending.continuation.resume(throwing: AppCoordinatorError.loopbackTimeout)
+                    }
                 }
-                guard !Task.isCancelled, let self else { return }
-                guard self.activeSessionInstanceID == currentInstanceID else { return }
-                if let pending = self.pendingLoopbackResponses.removeValue(forKey: correlationID) {
-                    pending.continuation.resume(throwing: AppCoordinatorError.loopbackTimeout)
-                }
-            }
 
-            pendingLoopbackResponses[correlationID] = PendingLoopback(
-                continuation: continuation,
-                timeoutTask: timeoutTask
-            )
+                pendingLoopbackResponses[correlationID] = PendingLoopback(
+                    continuation: continuation,
+                    timeoutTask: timeoutTask
+                )
 
-            Task { @MainActor [weak self] in
-                do {
-                    try await sender.send(frame, outcome: .unspecified)
-                } catch {
-                    if let pending = self?.pendingLoopbackResponses.removeValue(forKey: correlationID) {
-                        pending.timeoutTask.cancel()
-                        pending.continuation.resume(throwing: error)
+                Task { @MainActor [weak self] in
+                    do {
+                        try await sender.send(frame, outcome: .unspecified)
+                    } catch {
+                        if let pending = self?.pendingLoopbackResponses.removeValue(forKey: correlationID) {
+                            pending.timeoutTask.cancel()
+                            pending.continuation.resume(throwing: error)
+                        }
                     }
                 }
             }
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            DiagnosticLog.info("session", "loopback_forward_ok", fields: [
+                "port": "\(port)",
+                "status": "\(response.statusCode)",
+                "duration_ms": "\(durationMs)",
+                "has_error": response.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "false" : "true",
+            ])
+            return response
+        } catch {
+            let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+            DiagnosticLog.warning("session", "loopback_forward_error", fields: [
+                "port": "\(port)",
+                "duration_ms": "\(durationMs)",
+                "error": error.localizedDescription,
+            ])
+            throw error
         }
     }
 
@@ -1059,7 +1150,9 @@ public final class AppCoordinator {
         handleRecoverableSessionFailure(
             requestID: requestID,
             sessionInstanceID: sessionInstanceID,
-            message: error.localizedDescription
+            message: error.localizedDescription,
+            exitCode: nil,
+            reasonKind: "frame_send_error"
         )
     }
 
@@ -1070,7 +1163,6 @@ public final class AppCoordinator {
         socket: AppSessionSocket,
         cipher: SessionCipher
     ) async {
-        _ = attempt
         while !Task.isCancelled {
             guard activeSessionInstanceID == sessionInstanceID else { return }
             do {
@@ -1083,7 +1175,7 @@ public final class AppCoordinator {
                     sessionInstanceID: sessionInstanceID,
                     socket: socket
                 )
-                if activeSession == nil || activeSession?.isCompleted == true || activeSessionInstanceID != sessionInstanceID {
+                if activeSession == nil || activeSession?.isCompleted == true || activeSession?.isFailed == true || activeSessionInstanceID != sessionInstanceID {
                     return
                 }
             } catch is CancellationError {
@@ -1092,6 +1184,10 @@ public final class AppCoordinator {
                 guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
                 if case .sessionClosed(let code, _) = relayErr,
                    code == RelayWebSocketCloseCode.requestTerminal {
+                    DiagnosticLog.info("session", "session_terminal_close", fields: [
+                        "attempt": "\(attempt)",
+                        "close_code": "\(code)",
+                    ])
                     requests.removeAll { $0.id == requestID }
                     cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
                     if activeSession?.isCompleted != true {
@@ -1099,10 +1195,18 @@ public final class AppCoordinator {
                     }
                     return
                 }
+                let reasonKind: String
+                if case .sessionClosed(let code, _) = relayErr {
+                    reasonKind = "ws_close_\(code)"
+                } else {
+                    reasonKind = "relay_error"
+                }
                 handleRecoverableSessionFailure(
                     requestID: requestID,
                     sessionInstanceID: sessionInstanceID,
-                    message: relayErr.localizedDescription
+                    message: relayErr.localizedDescription,
+                    exitCode: nil,
+                    reasonKind: reasonKind
                 )
                 return
             } catch {
@@ -1110,7 +1214,9 @@ public final class AppCoordinator {
                 handleRecoverableSessionFailure(
                     requestID: requestID,
                     sessionInstanceID: sessionInstanceID,
-                    message: error.localizedDescription
+                    message: error.localizedDescription,
+                    exitCode: nil,
+                    reasonKind: "decrypt_or_transport_error"
                 )
                 return
             }
@@ -1152,6 +1258,17 @@ public final class AppCoordinator {
                 pending.continuation.resume(returning: response)
             }
         case .commandExited(let exited):
+            let durationMs = activeSession.map { Int((clock().timeIntervalSince($0.startedAt) * 1000).rounded()) } ?? 0
+            let termChars = activeSession?.terminalText.count ?? 0
+            let linkCount = activeSession?.links.count ?? 0
+            let attemptNum = activeSession?.attempt ?? 0
+            DiagnosticLog.info("session", "session_command_exited", fields: [
+                "attempt": "\(attemptNum)",
+                "exit_code": "\(exited.exitCode)",
+                "duration_ms": "\(durationMs)",
+                "terminal_chars": "\(termChars)",
+                "link_count": "\(linkCount)",
+            ])
             if exited.exitCode == 0 {
                 if let flushed = activeScanner?.flush() {
                     for url in flushed {
@@ -1165,12 +1282,14 @@ public final class AppCoordinator {
                 scheduleCompletedAutoDismiss(for: sessionInstanceID)
             } else {
                 let msg = exited.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "Command exited with code \(exited.exitCode). Choose Start to try again."
+                    ? "Command exited with code \(exited.exitCode). Review the terminal output or try again."
                     : exited.errorMessage
                 handleRecoverableSessionFailure(
                     requestID: requestID,
                     sessionInstanceID: sessionInstanceID,
-                    message: msg
+                    message: msg,
+                    exitCode: exited.exitCode,
+                    reasonKind: "command_exited_nonzero"
                 )
             }
         default:
@@ -1181,13 +1300,31 @@ public final class AppCoordinator {
     private func handleRecoverableSessionFailure(
         requestID: String,
         sessionInstanceID: UUID,
-        message: String
+        message: String,
+        exitCode: Int32?,
+        reasonKind: String
     ) {
         guard activeSessionInstanceID == sessionInstanceID else { return }
+        let attemptNum = activeSession?.attempt ?? 0
+        let durationMs = activeSession.map { Int((clock().timeIntervalSince($0.startedAt) * 1000).rounded()) } ?? 0
+        DiagnosticLog.warning("session", "session_recoverable_failure", fields: [
+            "attempt": "\(attemptNum)",
+            "reason_kind": reasonKind,
+            "exit_code": exitCode.map(String.init) ?? "-",
+            "duration_ms": "\(durationMs)",
+            "terminal_chars": "\(activeSession?.terminalText.count ?? 0)",
+        ])
         lastError = message
         cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
         revertRequestToPending(requestID: requestID)
-        activeSession = nil
+        if var session = activeSession, session.sessionInstanceID == sessionInstanceID {
+            session.failureMessage = message
+            session.failedExitCode = exitCode
+            session.errorMessage = nil
+            activeSession = session
+        } else {
+            activeSession = nil
+        }
     }
 
     private func cleanupLiveTransport(
@@ -1282,6 +1419,11 @@ public final class AppCoordinator {
             return
         }
         let link = CapturedLink(url: url, source: source)
+        DiagnosticLog.info("session", "session_url_captured", fields: [
+            "attempt": "\(session.attempt)",
+            "source": source,
+            "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
+        ])
         // Insert at the end of its priority tier so external loopback OAuth URLs
         // appear ahead of manual paste links and direct http://localhost noise.
         if let insertIdx = session.links.firstIndex(where: { $0.priorityRank > link.priorityRank }) {

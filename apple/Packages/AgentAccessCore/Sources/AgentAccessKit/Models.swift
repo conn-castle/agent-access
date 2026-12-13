@@ -261,6 +261,12 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
     public var expiresAt: Date?
     public var isCompleted: Bool
     public var errorMessage: String?
+    public var failureMessage: String?
+    public var failedExitCode: Int32?
+
+    public var isFailed: Bool {
+        failureMessage != nil
+    }
 
     public init(
         request: DecryptedRequest,
@@ -272,7 +278,9 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
         startedAt: Date = Date(),
         ttlSeconds: UInt32? = nil,
         isCompleted: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        failureMessage: String? = nil,
+        failedExitCode: Int32? = nil
     ) {
         self.id = "\(request.id)#\(attempt)"
         self.request = request
@@ -287,6 +295,8 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
         self.expiresAt = resolvedTTL.map { startedAt.addingTimeInterval(TimeInterval($0)) }
         self.isCompleted = isCompleted
         self.errorMessage = errorMessage
+        self.failureMessage = failureMessage
+        self.failedExitCode = failedExitCode
     }
 }
 

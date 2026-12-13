@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1986,5 +1987,65 @@ func TestCLIVersionFlag(t *testing.T) {
 		if code != 0 || strings.TrimSpace(out.String()) != Version || errBuf.Len() != 0 {
 			t.Fatalf("arg %q: expected exit=0 stdout=%q stderr='', got exit=%d stdout=%q stderr=%q", arg, Version, code, out.String(), errBuf.String())
 		}
+	}
+}
+
+func TestSafeHelperErrorCodeClassifiesErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"ws_close", websocket.CloseError{Code: protocol.CloseCodeAttemptAborted, Reason: "abort"}, "ws_close_4001"},
+		{"eof", io.EOF, "eof"},
+		{"unexpected_eof", io.ErrUnexpectedEOF, "unexpected_eof"},
+		{"conn_reset", syscall.ECONNRESET, "conn_reset"},
+		{"conn_refused", syscall.ECONNREFUSED, "conn_refused"},
+		{"broken_pipe", syscall.EPIPE, "broken_pipe"},
+		{"dns", &net.DNSError{Err: "no such host", Name: "example.invalid"}, "dns_error"},
+		{"deadline", context.DeadlineExceeded, "context_deadline_exceeded"},
+	}
+	for _, tc := range cases {
+		if got := safeHelperErrorCode(tc.err); got != tc.want {
+			t.Errorf("%s: safeHelperErrorCode=%q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestLogHelperEventFieldsRotatesAndPreservesPermissions(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv(EnvConfigDir, cfgDir)
+
+	origMax := helperLogMaxBytes
+	helperLogMaxBytes = 256
+	defer func() { helperLogMaxBytes = origMax }()
+
+	for i := 0; i < 10; i++ {
+		logHelperEventFields("req-rot", "attempt_started", nil, fmt.Sprintf("attempt=%d", i+1), "cols=120", "rows=40")
+	}
+
+	logPath := filepath.Join(cfgDir, "helper.log")
+	rotatedPath := filepath.Join(cfgDir, "helper.log.1")
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("stat helper.log: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected helper.log mode 0600, got %o", info.Mode().Perm())
+	}
+	rotInfo, err := os.Stat(rotatedPath)
+	if err != nil {
+		t.Fatalf("expected rotated helper.log.1 after exceeding max bytes: %v", err)
+	}
+	if rotInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected helper.log.1 mode 0600, got %o", rotInfo.Mode().Perm())
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read helper.log: %v", err)
+	}
+	if !strings.Contains(string(raw), "event=attempt_started") || !strings.Contains(string(raw), "cols=120") {
+		t.Fatalf("expected structured fields in helper.log, got:\n%s", string(raw))
 	}
 }

@@ -14,6 +14,9 @@ public final class PushNotificationCoordinator: NSObject {
     private weak var coordinator: AppCoordinator?
     private var onOpenPendingList: (@MainActor () -> Void)?
     private var tokenSyncTask: Task<Void, Never>?
+    private var inFlightSyncKey: (deviceID: String, token: String)?
+    private var lastSyncedDeviceID: String?
+    private var lastSyncedTokenHex: String?
 
     public override init() {
         super.init()
@@ -54,44 +57,92 @@ public final class PushNotificationCoordinator: NSObject {
 
     public func didRegisterForRemoteNotifications(deviceToken: Data) {
         let hexToken = Self.hexString(from: deviceToken)
+        let changed = latestDeviceTokenHex != hexToken
         latestDeviceTokenHex = hexToken
         lastRegistrationError = nil
-        tokenSyncTask?.cancel()
-        tokenSyncTask = Task { [weak self] in
+        DiagnosticLog.info("ios.push", "apns_token_registered", fields: [
+            "changed": changed ? "true" : "false",
+        ])
+        if changed {
+            lastSyncedTokenHex = nil
+            tokenSyncTask?.cancel()
+            tokenSyncTask = nil
+            inFlightSyncKey = nil
+        }
+        Task { [weak self] in
             await self?.syncTokenIfPossible()
         }
     }
 
     public func didFailToRegisterForRemoteNotifications(error: Error) {
         lastRegistrationError = error.localizedDescription
+        DiagnosticLog.warning("ios.push", "apns_register_failed", fields: [
+            "error": error.localizedDescription,
+        ])
     }
 
-    public func syncTokenIfPossible() async {
+    public func resetSyncedToken() {
+        lastSyncedDeviceID = nil
+        lastSyncedTokenHex = nil
+        tokenSyncTask?.cancel()
+        tokenSyncTask = nil
+        inFlightSyncKey = nil
+    }
+
+    public func syncTokenIfPossible(force: Bool = false) async {
         guard let token = latestDeviceTokenHex,
               !token.isEmpty,
               let coordinator,
-              coordinator.isSignedIn else {
+              coordinator.isSignedIn,
+              let deviceID = coordinator.deviceID,
+              !deviceID.isEmpty else {
             return
         }
-        do {
-            try await coordinator.updateAPNsToken(token)
-            lastRegistrationError = nil
-            DiagnosticLog.info("ios.push", "apns_token_sync_ok")
-        } catch is CancellationError {
+        if !force, lastSyncedDeviceID == deviceID, lastSyncedTokenHex == token {
             return
-        } catch {
-            lastRegistrationError = error.localizedDescription
-            coordinator.lastError = error.localizedDescription
-            DiagnosticLog.error("ios.push", "apns_token_sync_error", fields: ["error": error.localizedDescription])
+        }
+        if let existingTask = tokenSyncTask,
+           let key = inFlightSyncKey,
+           key.deviceID == deviceID,
+           key.token == token {
+            await existingTask.value
+            return
+        }
+        tokenSyncTask?.cancel()
+        let task = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            do {
+                try await coordinator.updateAPNsToken(token)
+                guard !Task.isCancelled else { return }
+                self.lastSyncedDeviceID = deviceID
+                self.lastSyncedTokenHex = token
+                self.lastRegistrationError = nil
+                DiagnosticLog.info("ios.push", "apns_token_sync_ok")
+            } catch is CancellationError {
+                return
+            } catch {
+                self.lastRegistrationError = error.localizedDescription
+                coordinator.lastError = error.localizedDescription
+                DiagnosticLog.error("ios.push", "apns_token_sync_error", fields: ["error": error.localizedDescription])
+            }
+        }
+        inFlightSyncKey = (deviceID: deviceID, token: token)
+        tokenSyncTask = task
+        await task.value
+        if inFlightSyncKey?.deviceID == deviceID && inFlightSyncKey?.token == token {
+            inFlightSyncKey = nil
+            tokenSyncTask = nil
         }
     }
 
     func handleNotificationTap() async {
+        DiagnosticLog.info("ios.push", "apns_notification_tap")
         onOpenPendingList?()
         await refreshCoordinatorRequests()
     }
 
     func handleForegroundNotification() async {
+        DiagnosticLog.info("ios.push", "apns_notification_foreground")
         await refreshCoordinatorRequests()
     }
 

@@ -711,6 +711,50 @@ struct iOSAppTests {
     }
 
     @Test
+    @MainActor
+    func pushTokenSyncDeduplicatesUnchangedUploadsAndResyncsOnChange() async throws {
+        let relay = TestRelayClient()
+        let keychain = InMemoryKeychainStore()
+        let uploadCount = TestCounterBox()
+        relay.updateAPNsTokenHandler = { _, _ in
+            _ = uploadCount.increment()
+        }
+        let coordinator = AppCoordinator(
+            keychain: keychain,
+            relayClient: relay,
+            subscriptionController: TestSubscriptionController(),
+            platform: .ios,
+            deviceName: "iPhone Dedup",
+            accountKeyRetryDelays: []
+        )
+        try await coordinator.signInWithApple(identityToken: "tok-dedup")
+
+        let push = PushNotificationCoordinator()
+        push.attach(coordinator: coordinator) {}
+        push.didRegisterForRemoteNotifications(deviceToken: Data([0xAA, 0xBB]))
+        for _ in 0..<20 where uploadCount.get() == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(uploadCount.get() == 1)
+
+        // Repeated sync for unchanged (deviceID, token) must not send duplicate PUTs.
+        await push.syncTokenIfPossible()
+        await push.syncTokenIfPossible()
+        #expect(uploadCount.get() == 1)
+
+        // Resetting or receiving a different token must re-upload.
+        push.resetSyncedToken()
+        await push.syncTokenIfPossible()
+        #expect(uploadCount.get() == 2)
+
+        push.didRegisterForRemoteNotifications(deviceToken: Data([0xCC, 0xDD]))
+        for _ in 0..<20 where uploadCount.get() < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(uploadCount.get() == 3)
+    }
+
+    @Test
     func infoPlistContainsLocalNetworkUsageDescriptionAndRequiredKeys() throws {
         let localNetworkDesc = Bundle.main.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription") as? String
         #expect(localNetworkDesc != nil)

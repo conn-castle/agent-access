@@ -27,6 +27,9 @@ import Testing
     #expect(FileManager.default.fileExists(atPath: rotatedURL.path))
     let currentSize = try FileManager.default.attributesOfItem(atPath: currentURL.path)[.size] as? Int ?? 0
     #expect(currentSize <= 1024)
+
+    let recent = DiagnosticLog.readRecentForTesting(in: tempDir, maxBytes: 2048)
+    #expect(recent.contains(payload))
 }
 
 @Test func extractDeviceCodesFindsProviderCodesAndSkipsNoise() {

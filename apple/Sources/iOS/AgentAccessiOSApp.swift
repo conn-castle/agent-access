@@ -37,6 +37,7 @@ public struct AgentAccessiOSApp: App {
 
     @State private var coordinator: AppCoordinator
     @State private var safariAuthController: SafariAuthController
+    @State private var hasStartedInitialSetup = false
 
     public init() {
         let relayURL = Self.resolvedRelayURL()
@@ -91,6 +92,8 @@ public struct AgentAccessiOSApp: App {
                 pushCoordinator: appDelegate.pushCoordinator
             )
             .task {
+                guard !hasStartedInitialSetup else { return }
+                hasStartedInitialSetup = true
                 coordinator.startTransactionListener()
                 await coordinator.restoreExistingSession()
                 await appDelegate.pushCoordinator.requestAuthorizationAndRegister()

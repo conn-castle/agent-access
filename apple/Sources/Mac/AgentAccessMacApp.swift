@@ -620,6 +620,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let isSessionActive = coordinator.isSignedIn
             && currentSession != nil
             && currentSession?.isCompleted == false
+            && currentSession?.isFailed == false
         let currentSessionID = isSessionActive ? currentSession?.sessionInstanceID : nil
         let signedInTransition = !wasSignedIn && coordinator.isSignedIn
         let signedOutTransition = wasSignedIn && !coordinator.isSignedIn
