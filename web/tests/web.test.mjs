@@ -265,15 +265,11 @@ test("robots.txt and sitemap.xml are valid and reference expected URLs", () => {
   assert.match(robots, /Sitemap:\s*https:\/\/agent-access\.dev\/sitemap\.xml/);
 
   const sitemap = readWebFile("sitemap.xml");
-  for (const expectedLoc of [
-    "https://agent-access.dev/",
-    "https://agent-access.dev/docs",
-    "https://agent-access.dev/privacy",
-    "https://agent-access.dev/terms",
-  ]) {
-    assert.ok(
-      sitemap.includes(`<loc>${expectedLoc}</loc>`),
-      `sitemap.xml missing <loc>${expectedLoc}</loc>`,
+  for (const route of ["/", "/docs", "/privacy", "/terms"]) {
+    assert.equal(
+      sitemap.includes(`<loc>https://agent-access.dev${route}</loc>`),
+      fs.existsSync(resolveRouteToFile(route)),
+      `sitemap.xml should list ${route} only when the page is published`,
     );
   }
 });
@@ -352,6 +348,9 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
   const css = readWebFile("styles.css");
   assert.ok(css.includes("@media (prefers-color-scheme: dark)"));
   assert.ok(!/https?:\/\//i.test(css), "styles.css must not reference external URLs");
+  for (const [, asset] of css.matchAll(/url\(["']?([^)"']+)["']?\)/g)) {
+    assert.ok(fs.existsSync(resolveRouteToFile(asset)), `Missing stylesheet asset ${asset}`);
+  }
 
   const requiredHtml = ["index.html", "docs/index.html", "404.html"];
   const optionalLegalHtml = ["privacy/index.html", "terms/index.html"];
@@ -360,6 +359,8 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
   for (const rel of optionalLegalHtml) {
     if (fs.existsSync(path.join(WEB_ROOT, rel))) {
       pagesToCheck.push(rel);
+      const route = "/" + path.dirname(rel);
+      assert.ok(readWebFile("index.html").includes(`href="${route}"`), `Homepage missing ${route}`);
     } else if (process.env.REQUIRE_LEGAL_PAGES === "1") {
       assert.fail(`REQUIRE_LEGAL_PAGES=1 is set, but web/${rel} is missing`);
     } else {
@@ -391,6 +392,13 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
       assert.fail(`${rel} includes external asset/CDN URL: ${externalUrl}`);
     }
 
+    for (const [, srcset] of html.matchAll(/\bsrcset=["']([^"']+)["']/gi)) {
+      for (const candidate of srcset.split(",")) {
+        const [asset] = candidate.trim().split(/\s+/);
+        assert.ok(fs.existsSync(resolveRouteToFile(asset)), `${rel} missing local image ${asset}`);
+      }
+    }
+
     // Verify internal href/src links
     const attrMatches = html.matchAll(/\b(?:href|src)=["']([^"']+)["']/gi);
     for (const match of attrMatches) {
@@ -414,17 +422,6 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
 
       const [pathname, frag] = target.split("#");
       const targetFile = resolveRouteToFile(pathname);
-      const isPendingLegal =
-        !fs.existsSync(targetFile) &&
-        (pathname === "/privacy" || pathname === "/terms");
-
-      if (isPendingLegal) {
-        console.log(
-          `Note: internal link ${pathname} in ${rel} targets ${path.relative(WEB_ROOT, targetFile)} which is not on disk yet.`,
-        );
-        continue;
-      }
-
       assert.ok(
         fs.existsSync(targetFile),
         `${rel} internal link ${target} does not resolve to ${targetFile}`,
@@ -445,21 +442,18 @@ test("landing page, 404 page, and docs include required product and CLI content"
   const indexHtml = readWebFile("index.html");
   const normalizedIndex = indexHtml.replace(/\s+/g, " ");
   for (const snippet of [
-    "darwin/arm64",
+    "Apple silicon Mac",
     "brew install --cask conn-castle/tap/agent-access",
-    "https://github.com/conn-castle/agent-access/releases/latest",
-    "checksums.txt",
-    "sha256sum -c checksums.txt --ignore-missing",
-    "/usr/local/bin",
+    "agent-access init",
+    'href="/docs#install"',
     "$12/year",
     "($1/month)",
     "14-day free trial",
     "PolyForm Perimeter License 1.0.1",
     "iCloud Keychain",
     "HKDF",
-    "/docs",
-    "/privacy",
-    "/terms",
+    'href="/docs"',
+    "end-to-end encrypted",
   ]) {
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
   }

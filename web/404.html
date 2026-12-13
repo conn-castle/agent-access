@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Page Not Found — Agent Access</title>
     <meta name="description" content="The requested Agent Access page could not be found." />
+    <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/lantern.js" defer></script>
   </head>
@@ -12,21 +13,19 @@
     <header class="site-header">
       <div class="container header-inner">
         <a class="brand" href="/">
-          <span class="brand-mark" aria-hidden="true">AA</span>
-          <span class="brand-name">Agent Access</span>
+          <img src="/images/agent-access.svg" alt="" width="40" height="40" />
+          Agent Access
         </a>
         <nav class="site-nav" aria-label="Primary">
           <a href="/">Home</a>
           <a href="/docs">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
         </nav>
       </div>
     </header>
 
     <main class="page-main">
       <div class="container prose-container">
-        <article class="prose card">
+        <article class="prose">
           <h1>Page Not Found</h1>
           <p class="muted">
             The page you requested does not exist or may have moved.
@@ -40,19 +39,28 @@
     </main>
 
     <footer class="site-footer">
-      <div class="container footer-inner">
-        <p class="footer-copy">
-          Agent Access by Conn Castle · Source-available under the
+      <div class="container">
+        <div class="footer-main">
+          <div class="footer-brand">
+            <a class="footer-studio-mark" aria-label="Conn Castle Studios" href="https://conncastlestudios.com" target="_blank" rel="noopener noreferrer">
+              <img src="/images/conn-castle-logo.svg" alt="Conn Castle Studios" width="916" height="572" />
+            </a>
+            <p>Brought to you by Conn Castle Studios. Where innovation meets creativity in every product.</p>
+          </div>
+          <nav class="footer-navigation" aria-label="Footer">
+            <a href="/#how-it-works">How it works</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/docs">Docs</a>
+          </nav>
+        </div>
+        <div class="footer-meta">
+          <p>© 2026 Conn Castle Studios. All rights reserved.</p>
           <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
-          (no external pull requests accepted).
-        </p>
-        <nav class="footer-nav" aria-label="Footer">
-          <a href="/">Home</a>
-          <a href="/docs">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
-          <a href="https://github.com/conn-castle/agent-access">GitHub</a>
-        </nav>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="Agent Access on GitHub">
+            <img src="/images/github.svg" width="18" height="18" alt="" />
+            GitHub <span aria-hidden="true">↗</span>
+          </a>
+        </div>
       </div>
     </footer>
   </body>

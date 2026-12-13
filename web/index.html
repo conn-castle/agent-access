@@ -3,26 +3,32 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Agent Access — Cross-Device Authentication Relay for AI Agents</title>
+    <title>Agent Access — Sign in for your AI agents</title>
     <meta
       name="description"
-      content="Non-disruptive Mac-first authentication prompts with 5-minute iPhone and iPad escalation, zero-trust end-to-end encryption, and generic PTY loopback replay."
+      content="Get login requests from your AI agents on Mac, iPhone, or iPad. The login command waits until you tap Start, so the link won’t expire while you’re away."
     />
+    <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/lantern.js" defer></script>
   </head>
-  <body>
+  <body class="home">
     <header class="site-header">
       <div class="container header-inner">
-        <a class="brand" href="/">
-          <span class="brand-mark" aria-hidden="true">AA</span>
-          <span class="brand-name">Agent Access</span>
+        <a class="brand" href="/" aria-current="page">
+          <img src="/images/agent-access.svg" alt="" width="40" height="40" />
+          Agent Access
         </a>
         <nav class="site-nav" aria-label="Primary">
-          <a href="/" aria-current="page">Home</a>
+          <a class="tour" href="#how-it-works">How it works</a>
           <a href="/docs">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="GitHub">
+            <img src="/images/github.svg" width="20" height="20" alt="" />
+            <span>GitHub</span>
+          </a>
+          <a class="plan-link" href="#pricing" aria-label="Pricing and availability">
+            Pricing<span> &amp; availability</span>
+          </a>
         </nav>
       </div>
     </header>
@@ -30,177 +36,175 @@
     <main>
       <section class="hero">
         <div class="container">
-          <span class="hero-eyebrow">Mac-first · 5m mobile escalation · Zero-trust E2EE</span>
-          <h1>Human-in-the-loop CLI logins without expired links.</h1>
-          <p class="hero-lead">
-            Agent Access notifies you on your Mac without stealing focus, escalates to
-            iPhone and iPad after 5 minutes, and starts the login command locally only once
-            you tap Ready—forwarding loopback OAuth callbacks straight back to the host.
+          <h1>Sign in for <span>your AI agents.</span></h1>
+          <p>
+            Get a prompt on your Mac, iPhone, or iPad. Your agent waits for you
+            to tap <strong>Start</strong>, so the login link won’t expire while you’re away.
           </p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="/docs">Read CLI Docs &amp; Examples</a>
-            <a class="btn btn-secondary" href="#pricing">Pricing &amp; App Store</a>
+
+          <div class="handoff">
+            <div class="terminal">
+              <div class="titlebar"><span aria-hidden="true"></span>AI agent · atlas-web</div>
+              <pre aria-label="Example login request from your agent"><code><span class="prompt" aria-hidden="true">$ </span><b>agent-access</b> request \
+  <span>--reason</span> <i>"Open a pull request on GitHub."</i> \
+  <span>--account</span> work <span>--ttl</span> 15m \
+  -- <b>gh auth login</b> --web</code></pre>
+            </div>
+            <div class="connection" aria-hidden="true">
+              <img src="/images/agent-access.svg" width="66" height="66" alt="" />
+            </div>
+            <a class="screenshot mac" href="/images/mac-request.webp" aria-label="View full Mac request">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="/images/mac-request-dark.webp" />
+                <img src="/images/mac-request.webp" width="840" height="960"
+                  alt="The Mac panel shows the agent’s reason, Open a pull request on GitHub, and the command gh auth login --web. You can start, snooze or deny it." />
+              </picture>
+            </a>
           </div>
-          <div class="install-box">
-            <p class="install-label">Install CLI on macOS (<code>darwin/arm64</code>)</p>
-            <pre><code>brew install --cask conn-castle/tap/agent-access
-agent-access init</code></pre>
-            <p class="meta">
-              <strong>Linux (<code>amd64</code> / <code>arm64</code>):</strong> Homebrew Casks are
-              macOS-only. Download the <code>.tar.gz</code> release archive and
-              <code>checksums.txt</code> from
-              <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>,
-              verify with <code>sha256sum -c checksums.txt --ignore-missing</code>, extract
-              <code>agent-access</code>, and install into <code>/usr/local/bin</code> (<a href="/docs#install">full Linux steps</a>).
-            </p>
-          </div>
+          <a class="walkthrough" href="#how-it-works">See it on iPhone <span aria-hidden="true">↓</span></a>
         </div>
       </section>
 
-      <section class="section">
-        <div class="container">
-          <div class="section-header">
-            <h2>How a request completes</h2>
-            <p>
-              No provider-specific adapters and no premature countdowns. Your agent queues a
-              durable request and waits safely until you are ready to sign in.
-            </p>
-          </div>
-          <div class="flow-steps">
-            <div class="flow-step">
-              <span class="step-num">1</span>
-              <h3>Agent requests auth</h3>
-              <p class="muted">
-                <code>agent-access request</code> encrypts the command, reason, project, and
-                optional account hint, then returns a request ID immediately—before any
-                OAuth or device-code clock starts.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="step-num">2</span>
-              <h3>Mac-first corner panel</h3>
-              <p class="muted">
-                Online Macs show a floating non-activating corner panel across Spaces and a
-                menu bar badge without stealing focus. Collapsed text stays generic for
-                screen-sharing safety.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="step-num">3</span>
-              <h3>5m mobile escalation</h3>
-              <p class="muted">
-                If unanswered after 5 minutes—or immediately when the last paired Mac locks,
-                sleeps, or goes offline—a generic Time-Sensitive push arrives on iPhone and
-                iPad.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="step-num">4</span>
-              <h3>Ready, PTY &amp; loopback</h3>
-              <p class="muted">
-                Tapping <strong>Ready</strong> starts the command in a host PTY, intercepts
-                browser launches into tappable links, and replays loopback
-                <code>redirect_uri</code> callbacks back to the host.
-              </p>
-            </div>
-          </div>
-        </div>
+      <section class="flow container" id="how-it-works" aria-label="How it works on iPhone">
+        <ol>
+          <li>
+            <h2>Your agent asks.</h2>
+            <p>Review the GitHub login command. Tap <strong>Start</strong> when you’re ready.</p>
+            <a class="screenshot phone" href="/images/iphone-request.webp" aria-label="View full iPhone request">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-request-dark.webp" />
+                <img src="/images/iphone-request.webp" width="1179" height="2556"
+                  alt="On iPhone, the GitHub login request from MacBook Pro has Start, Snooze, and Deny buttons." />
+              </picture>
+            </a>
+          </li>
+          <li>
+            <h2>You sign in.</h2>
+            <p>Tap <strong>Copy &amp; Open</strong>, then paste the one-time code on GitHub.</p>
+            <a class="screenshot phone" href="/images/iphone-session.webp" aria-label="View full iPhone sign-in">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-session-dark.webp" />
+                <img src="/images/iphone-session.webp" width="1179" height="2556"
+                  alt="The Sign In screen shows a fresh one-time code, a countdown and a Copy &amp; Open github.com button." />
+              </picture>
+            </a>
+          </li>
+          <li>
+            <h2>Your agent continues.</h2>
+            <p>Back on your Mac, the agent can now open the pull request.</p>
+            <a class="screenshot phone" href="/images/iphone-done.webp" aria-label="View full iPhone confirmation">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-done-dark.webp" />
+                <img src="/images/iphone-done.webp" width="1179" height="2556"
+                  alt="A green checkmark on iPhone confirms that you’re signed in and MacBook Pro can continue." />
+              </picture>
+            </a>
+          </li>
+        </ol>
       </section>
 
-      <section class="section">
+      <section class="setup" id="pricing" aria-labelledby="pricing-title">
         <div class="container">
-          <div class="section-header">
-            <h2>Zero-trust architecture, minimum moving parts</h2>
-            <p>
-              Built as a small set of general auth mechanics rather than a credential vault
-              or a collection of fragile provider plugins.
-            </p>
+          <div class="plan">
+            <img src="/images/agent-access.svg" alt="" width="56" height="56" />
+            <h2 id="pricing-title">$12/year</h2>
+            <p>One subscription for all your devices.<br />Start with a 14-day free trial.</p>
+            <!-- At launch, replace this status with Apple's download badge linked to the live product page. -->
+            <span class="availability">Coming to the App Store</span>
           </div>
-          <div class="grid grid-3">
-            <article class="card">
-              <h3>End-to-end encryption</h3>
-              <p class="muted">
-                One per-account key syncs across your Apple devices via iCloud Keychain. Each
-                paired CLI host receives only a per-host HKDF-derived key during
-                <code>agent-access init</code>, with per-request, per-direction counter nonces
-                and authenticated associated data (AAD).
-              </p>
-            </article>
-            <article class="card">
-              <h3>Relay blindness</h3>
-              <p class="muted">
-                The hosted relay sees only routing, scheduling, and delivery metadata needed to
-                hold requests, run 5-minute escalation and Snooze timers, and send generic
-                push wakeups. It never sees commands, terminal output, OAuth URLs, or tokens.
-              </p>
-            </article>
-            <article class="card">
-              <h3>Generic PTY + loopback replay</h3>
-              <p class="muted">
-                Commands run in the caller's working directory and OS security session inside a
-                PTY with browser launch interception. Works natively with <code>gh</code>,
-                <code>aws</code>, <code>codex</code>, <code>claude</code>, <code>grok</code>,
-                <code>agy</code>, <code>tvly</code>, <code>muse</code>, and future CLIs.
-              </p>
-            </article>
-          </div>
-        </div>
-      </section>
 
-      <section class="section" id="pricing">
-        <div class="container">
-          <div class="card pricing-card">
-            <div>
-              <span class="badge">14-day free trial included</span>
-              <h2>Free Apple app · Simple annual relay subscription</h2>
-              <p class="muted">
-                Download the unified native app free on the Apple App Store for macOS, iOS,
-                and iPadOS (US and Canada storefronts initially). Sign in with Apple—one
-                subscription covers all of your paired hosts and Apple devices and funds the
-                hosted relay service.
+          <div class="questions">
+            <h2>Common questions</h2>
+            <details>
+              <summary>When does my phone alert me?</summary>
+              <p>
+                A small panel appears on your Mac first. If you haven’t responded after five minutes,
+                your iPhone and iPad alert you. If your Mac is locked or offline, they alert you right away.
               </p>
-              <ul class="checklist">
-                <li>14-day free trial before first charge; cancel anytime in Apple Settings</li>
-                <li>Auto-renews annually unless cancelled at least 24 hours before renewal</li>
-                <li>Restore Purchases &amp; Manage Subscriptions built into the app</li>
-                <li>Source-available under the PolyForm Perimeter License 1.0.1</li>
-              </ul>
-            </div>
-            <div class="card">
-              <p class="install-label">Hosted Relay Subscription</p>
-              <div class="price-row">
-                <span class="price-primary">$12/year</span>
-                <span class="price-secondary">($1/month)</span>
-              </div>
-              <p class="muted">
-                Includes a 14-day free trial via Apple In-App Purchase. No passwords, no web
-                checkout, and no per-host fees.
+            </details>
+            <details>
+              <summary>Which tools work with Agent Access?</summary>
+              <p>
+                Your agent uses each tool’s own login command. See examples for
+                <a href="/docs#gh">GitHub CLI</a>, <a href="/docs#aws">AWS</a>,
+                <a href="/docs#codex">Codex</a>, <a href="/docs#claude">Claude</a>,
+                and <a href="/docs">more tools</a>.
               </p>
-              <p class="meta">
-                Review our <a href="/privacy">Privacy Policy</a> and
-                <a href="/terms">Terms of Use</a>.
+            </details>
+            <details>
+              <summary>How do I connect my agent?</summary>
+              <p>
+                Install the CLI on the machine where your agent runs. Use Homebrew on an
+                Apple silicon Mac or follow the <a href="/docs#install">Linux instructions</a>.
               </p>
-            </div>
+              <pre><code>brew install --cask conn-castle/tap/agent-access</code></pre>
+              <p>
+                Once you have the Apple app, run <code>agent-access init</code>
+                and scan the QR code under <strong>Devices → Add Host</strong>.
+              </p>
+            </details>
+            <details>
+              <summary>Who can see my login details?</summary>
+              <p>
+                Requests, terminal output, and sign-in links are end-to-end encrypted.
+                The relay sees routing information, including host display names, and when to send notifications.
+              </p>
+              <p>
+                iCloud Keychain syncs your account key across your Apple devices.
+                Each paired machine gets its own key derived with HKDF.
+              </p>
+            </details>
+            <details>
+              <summary>How does billing work?</summary>
+              <p>
+                The subscription renews annually at $12 ($1/month).
+                Cancel in Apple Settings at least 24 hours before the trial ends or your next renewal.
+              </p>
+            </details>
           </div>
         </div>
       </section>
     </main>
-
     <footer class="site-footer">
-      <div class="container footer-inner">
-        <p class="footer-copy">
-          Agent Access by Conn Castle · Source-available under the
+      <div class="container">
+        <div class="footer-main">
+          <div class="footer-brand">
+            <a class="footer-studio-mark" aria-label="Conn Castle Studios" href="https://conncastlestudios.com" target="_blank" rel="noopener noreferrer">
+              <img src="/images/conn-castle-logo.svg" alt="Conn Castle Studios" width="916" height="572" />
+            </a>
+            <p>Brought to you by Conn Castle Studios. Where innovation meets creativity in every product.</p>
+          </div>
+          <nav class="footer-navigation" aria-label="Footer">
+            <a href="/#how-it-works">How it works</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/docs">Docs</a>
+          </nav>
+        </div>
+        <div class="footer-meta">
+          <p>© 2026 Conn Castle Studios. All rights reserved.</p>
           <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
-          (no external pull requests accepted).
-        </p>
-        <nav class="footer-nav" aria-label="Footer">
-          <a href="/">Home</a>
-          <a href="/docs">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
-          <a href="https://github.com/conn-castle/agent-access">GitHub</a>
-        </nav>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="Agent Access on GitHub">
+            <img src="/images/github.svg" width="18" height="18" alt="" />
+            GitHub <span aria-hidden="true">↗</span>
+          </a>
+        </div>
       </div>
     </footer>
+    <dialog aria-label="App screenshot">
+      <button type="button" aria-label="Close screenshot">×</button>
+    </dialog>
+    <script type="module">
+      const preview = document.querySelector("dialog");
+      for (const link of document.querySelectorAll(".screenshot")) {
+        link.addEventListener("click", (event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          preview.append(link.querySelector("picture").cloneNode(true));
+          preview.showModal();
+        });
+      }
+      preview.addEventListener("click", () => preview.close());
+      preview.addEventListener("close", () => preview.querySelector("picture").remove());
+    </script>
   </body>
 </html>

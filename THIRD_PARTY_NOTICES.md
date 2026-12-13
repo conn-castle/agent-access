@@ -11,6 +11,7 @@ into the repository.
 
 | Path | Upstream | License | Copyright |
 | --- | --- | --- | --- |
+| `web/fonts/inter.woff2` | [Inter](https://github.com/rsms/inter) via [Fontsource](https://fontsource.org/fonts/inter) | [SIL OFL 1.1](web/fonts/inter-OFL.txt) | Copyright 2020 The Inter Project Authors |
 | `.agent-layer/instructions-imported/rules.md` | [nicholasjconn/skills](https://github.com/nicholasjconn/skills) (`instructions/rules.md`) | MIT | Copyright (c) 2026 Nicholas J. Conn |
 | `.agent-layer/skills-imported/request-human-code-review/` | [nicholasjconn/skills](https://github.com/nicholasjconn/skills) (`skills/development/request-human-code-review`) | MIT | Copyright (c) 2026 Nicholas J. Conn |
 | `.agent-layer/skills-imported/request-human-html-review/` | [nicholasjconn/skills](https://github.com/nicholasjconn/skills) (`skills/tools/request-human-html-review`) | MIT | Copyright (c) 2026 Nicholas J. Conn |

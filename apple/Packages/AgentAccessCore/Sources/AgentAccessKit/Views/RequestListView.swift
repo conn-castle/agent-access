@@ -92,17 +92,16 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
                         sessionTroubleshooting(session)
                     }
                 )
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
             } else {
                 requestListBody
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.large)
-                #endif
             }
         }
+        #if os(iOS)
+        .navigationTitle(coordinator.activeSession == nil ? "Requests" : "Login Request")
+        .toolbarTitleDisplayMode(.inlineLarge)
+        #else
         .navigationTitle(coordinator.activeSession == nil ? "Requests" : "Sign In")
+        #endif
         .task {
             if coordinator.isSignedIn && coordinator.products.isEmpty && !coordinator.isLoadingProducts {
                 await coordinator.loadSubscriptionProducts()

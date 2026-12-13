@@ -21,7 +21,7 @@ Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.
 
 ### Apple App (macOS, iPhone & iPad)
 
-Download **Agent Access** from the Apple App Store (links at [agent-access.dev](https://agent-access.dev)). Sign in with Apple so your end-to-end encryption key syncs privately across your devices via iCloud Keychain.
+Pairing a host requires the Agent Access app. See [pricing and app availability](https://agent-access.dev/#pricing).
 
 ## Quickstart
 

@@ -8,6 +8,7 @@
       name="description"
       content="agent-access CLI reference and worked login examples for gh, aws, codex, claude, grok, agy, tvly, and muse."
     />
+    <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/lantern.js" defer></script>
   </head>
@@ -15,67 +16,68 @@
     <header class="site-header">
       <div class="container header-inner">
         <a class="brand" href="/">
-          <span class="brand-mark" aria-hidden="true">AA</span>
-          <span class="brand-name">Agent Access</span>
+          <img src="/images/agent-access.svg" alt="" width="40" height="40" />
+          Agent Access
         </a>
         <nav class="site-nav" aria-label="Primary">
-          <a href="/">Home</a>
+          <a class="tour" href="/#how-it-works">How it works</a>
           <a href="/docs" aria-current="page">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="GitHub">
+            <img src="/images/github.svg" width="20" height="20" alt="" />
+            <span>GitHub</span>
+          </a>
+          <a class="plan-link" href="/#pricing" aria-label="Pricing and availability">
+            Pricing<span> &amp; availability</span>
+          </a>
         </nav>
       </div>
     </header>
 
     <main class="page-main">
-      <div class="container prose-container">
-        <article class="prose">
-          <h1>CLI Documentation &amp; Worked Examples</h1>
-          <p class="meta">
-            Generic PTY runner with browser launch interception and loopback callback replay.
-          </p>
-
-          <div class="callout">
-            <p>
-              <strong>No provider-specific adapters:</strong> Agent Access has no
-              <code>--type</code> flag and no built-in per-provider presets. Agent commands
-              wrap each CLI's <strong>native login command</strong> directly inside a local
-              PTY after you tap <strong>Ready</strong> in the Apple app.
-            </p>
-          </div>
-
-          <nav class="toc" aria-label="On this page">
-            <a href="#install">Install &amp; Pair</a>
-            <a href="#cli-reference">CLI Reference</a>
-            <a href="#states">States &amp; Errors</a>
-            <a href="#gh">gh</a>
-            <a href="#aws">aws</a>
-            <a href="#codex">codex</a>
-            <a href="#claude">claude</a>
-            <a href="#grok">grok</a>
-            <a href="#agy">agy</a>
-            <a href="#tvly">tvly</a>
-            <a href="#muse">muse</a>
-          </nav>
-
-          <h2 id="install">Install &amp; Pair</h2>
+      <article class="container docs-layout prose">
+        <header>
+          <h1>CLI documentation</h1>
           <p>
-            Install the CLI for your host platform, then pair the host once with the Agent
-            Access Apple app:
+            Use <code>agent-access request</code> to send a login prompt to your Mac, iPhone, or iPad.
+            The login command runs on your agent’s machine when you tap <strong>Start</strong>.
+          </p>
+        </header>
+
+        <nav class="toc" aria-label="On this page">
+          <div>
+            <span>Guide</span>
+            <a href="#install">Install &amp; pair</a>
+            <a href="#cli-reference">CLI reference</a>
+            <a href="#states">States &amp; errors</a>
+          </div>
+          <div>
+            <span>Examples</span>
+            <a href="#gh">GitHub CLI</a>
+            <a href="#aws">AWS CLI</a>
+            <a href="#codex">Codex</a>
+            <a href="#claude">Claude Code</a>
+            <a href="#grok">Grok</a>
+            <a href="#agy">Antigravity</a>
+            <a href="#tvly">Tavily</a>
+            <a href="#muse">Muse</a>
+          </div>
+        </nav>
+
+        <div>
+          <h2 id="install">Install &amp; pair</h2>
+          <p>
+            Install the CLI where your agent runs. Pairing requires the Agent Access app
+            on your Mac, iPhone, or iPad. <a href="/#pricing">Check app availability</a>.
           </p>
           <h3>macOS (<code>darwin/arm64</code>)</h3>
-          <p>Install via Conn Castle's Homebrew Cask:</p>
+          <p>Use Homebrew on an Apple silicon Mac.</p>
           <pre><code>brew install --cask conn-castle/tap/agent-access
 agent-access init</code></pre>
           <h3>Linux (<code>amd64</code> / <code>arm64</code>)</h3>
           <p>
-            Homebrew Casks are macOS-only. Download the matching <code>.tar.gz</code> release
-            archive (<code>agent-access_&lt;version&gt;_linux_amd64.tar.gz</code> or
-            <code>agent-access_&lt;version&gt;_linux_arm64.tar.gz</code>) and
-            <code>checksums.txt</code> from
-            <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>,
-            verify the checksum, extract <code>agent-access</code>, and install into
-            <code>/usr/local/bin</code>:
+            Download <code>checksums.txt</code> and the Linux archive for your architecture from
+            <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>.
+            Replace the archive name below with the file you downloaded.
           </p>
           <pre><code>sha256sum -c checksums.txt --ignore-missing
 tar -xzf agent-access_&lt;version&gt;_linux_amd64.tar.gz
@@ -87,7 +89,12 @@ agent-access init</code></pre>
             or iPadOS app to bind the host and exchange its per-host HKDF-derived E2EE key.
           </p>
 
-          <h2 id="cli-reference"><code>agent-access</code> CLI Reference</h2>
+          <h2 id="cli-reference">CLI reference</h2>
+          <p>
+            Agent Access runs each tool in a local pseudoterminal (PTY), captures sign-in
+            links, and forwards loopback callbacks. It has no provider-specific presets
+            or <code>--type</code> flag.
+          </p>
 
           <h3><code>agent-access init</code></h3>
           <pre><code>agent-access init [--relay &lt;url&gt;] [--name &lt;host-name&gt;] [--poll-interval &lt;duration&gt;]</code></pre>
@@ -112,7 +119,7 @@ agent-access init</code></pre>
             <li><code>--reasoning</code> (optional, requires <code>--harness</code> and <code>--model</code>) — Agent reasoning level.</li>
             <li><code>--ttl</code> (optional) — Known provider link or device-code expiration (for example <code>15m</code> or <code>900</code>) for the live countdown.</li>
             <li><code>--json</code> (optional) — Emit JSON output (<code>{"id":"...","state":"..."}</code>).</li>
-            <li><code>-- &lt;command...&gt;</code> (required) — Exact native login command to run only after Ready.</li>
+            <li><code>-- &lt;command...&gt;</code> (required) — Exact native login command to run only after you tap <strong>Start</strong>.</li>
           </ul>
           <p class="muted">
             During pairing, the host display name is sent as plaintext metadata so you can
@@ -132,7 +139,7 @@ agent-access init</code></pre>
           <pre><code>agent-access cancel [--json] &lt;request-id&gt;</code></pre>
           <p>Explicitly cancels an active request by ID.</p>
 
-          <h2 id="states">Request States &amp; CLI Errors</h2>
+          <h2 id="states">Request states &amp; CLI errors</h2>
           <div class="table-wrap">
             <table>
               <thead>
@@ -151,7 +158,7 @@ agent-access init</code></pre>
                 <tr>
                   <td>Terminal states</td>
                   <td><code>completed</code>, <code>denied</code>, <code>cancelled</code>, <code>expired</code></td>
-                  <td><code>completed</code> indicates command exit code <code>0</code> after Ready.</td>
+                  <td><code>completed</code> indicates command exit code <code>0</code> after you tap <strong>Start</strong>.</td>
                 </tr>
                 <tr>
                   <td>CLI errors (no request created)</td>
@@ -162,7 +169,7 @@ agent-access init</code></pre>
             </table>
           </div>
 
-          <h2>Worked CLI Examples</h2>
+          <h2>Worked CLI examples</h2>
           <p>
             Examples use each CLI's native login command.
           </p>
@@ -295,24 +302,33 @@ req_id=$(agent-access request \
   --reason "Authorize Muse MCP server via OAuth" \
   -- muse mcp login my-server)
 agent-access wait --timeout 60s "$req_id"</code></pre>
-        </article>
-      </div>
+        </div>
+      </article>
     </main>
 
     <footer class="site-footer">
-      <div class="container footer-inner">
-        <p class="footer-copy">
-          Agent Access by Conn Castle · Source-available under the
+      <div class="container">
+        <div class="footer-main">
+          <div class="footer-brand">
+            <a class="footer-studio-mark" aria-label="Conn Castle Studios" href="https://conncastlestudios.com" target="_blank" rel="noopener noreferrer">
+              <img src="/images/conn-castle-logo.svg" alt="Conn Castle Studios" width="916" height="572" />
+            </a>
+            <p>Brought to you by Conn Castle Studios. Where innovation meets creativity in every product.</p>
+          </div>
+          <nav class="footer-navigation" aria-label="Footer">
+            <a href="/#how-it-works">How it works</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/docs">Docs</a>
+          </nav>
+        </div>
+        <div class="footer-meta">
+          <p>© 2026 Conn Castle Studios. All rights reserved.</p>
           <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
-          (no external pull requests accepted).
-        </p>
-        <nav class="footer-nav" aria-label="Footer">
-          <a href="/">Home</a>
-          <a href="/docs">Docs</a>
-          <a href="/privacy">Privacy</a>
-          <a href="/terms">Terms</a>
-          <a href="https://github.com/conn-castle/agent-access">GitHub</a>
-        </nav>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="Agent Access on GitHub">
+            <img src="/images/github.svg" width="18" height="18" alt="" />
+            GitHub <span aria-hidden="true">↗</span>
+          </a>
+        </div>
       </div>
     </footer>
   </body>
