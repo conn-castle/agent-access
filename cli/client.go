@@ -26,12 +26,14 @@ const (
 	ErrCodeServiceUnreachable   = "service-unreachable"
 	ErrCodeSubscriptionInactive = "subscription-inactive"
 	ErrCodeNotFound             = "not-found"
+	ErrCodeUpgradeRequired      = "upgrade-required"
 	ErrCodeInvalidArguments     = "invalid-arguments"
 
 	ExitNotPaired            = 2
 	ExitServiceUnreachable   = 3
 	ExitSubscriptionInactive = 4
 	ExitNotFound             = 5
+	ExitUpgradeRequired      = 6
 	ExitInvalidArguments     = 64
 )
 
@@ -143,6 +145,7 @@ func (c *Client) doProto(ctx context.Context, method, path string, extraHeaders 
 	if c.hostToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.hostToken)
 	}
+	req.Header.Set(HeaderCLIVersion, Version)
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}
@@ -178,7 +181,7 @@ func (c *Client) doProto(ctx context.Context, method, path string, extraHeaders 
 		return fmt.Errorf("relay returned unexpected redirect (%d)", resp.StatusCode)
 	}
 	if resp.StatusCode >= 400 {
-		return mapHTTPError(resp.StatusCode, respBytes)
+		return mapHTTPError(resp.StatusCode, resp.Header, respBytes)
 	}
 	if respMsg != nil {
 		if err := protocol.UnmarshalStrict(respBytes, respMsg, nil); err != nil {
@@ -188,7 +191,7 @@ func (c *Client) doProto(ctx context.Context, method, path string, extraHeaders 
 	return nil
 }
 
-func mapHTTPError(status int, body []byte) error {
+func mapHTTPError(status int, headers http.Header, body []byte) error {
 	var errResp pb.ErrorResponse
 	if err := protocol.UnmarshalStrict(body, &errResp, protocol.ValidateErrorResponse); err != nil {
 		errResp = pb.ErrorResponse{}
@@ -199,6 +202,12 @@ func mapHTTPError(status int, body []byte) error {
 	}
 
 	switch {
+	case status == http.StatusUpgradeRequired:
+		return &upgradeRequiredError{
+			MinVersion:    strings.TrimSpace(headers.Get(HeaderMinCLIVersion)),
+			LatestVersion: strings.TrimSpace(headers.Get(HeaderLatestCLIVersion)),
+			Message:       msg,
+		}
 	case errResp.Code == pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE || status == http.StatusPaymentRequired:
 		return &CLIError{
 			Code:     ErrCodeSubscriptionInactive,

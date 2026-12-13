@@ -17,7 +17,9 @@ Install via Homebrew:
 brew install --cask conn-castle/tap/agent-access
 ```
 
-Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.txt` are also published on [GitHub Releases](https://github.com/conn-castle/agent-access/releases).
+Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.txt` are also published on [GitHub Releases](https://github.com/conn-castle/agent-access/releases). Install standalone binaries into a user-writable directory such as `~/.local/bin/agent-access` so automatic CLI updates work without `sudo`.
+
+The CLI automatically checks the relay for newer releases on `init` and `request` and updates itself seamlessly (set `AGENT_ACCESS_NO_AUTO_UPDATE=1` to disable).
 
 ### Apple App (macOS, iPhone & iPad)
 
@@ -79,6 +81,7 @@ Run `agent-access <command> --help` for full flag details.
 | `3` | Relay unreachable or transient network error (`service-unreachable`) |
 | `4` | Subscription inactive (`subscription-inactive`) |
 | `5` | Request not found (`not-found`) |
+| `6` | Mandatory CLI upgrade failed (`upgrade-required`) |
 | `64` | Invalid CLI arguments (`invalid-arguments`) |
 
 ## Security & Zero-Trust Architecture

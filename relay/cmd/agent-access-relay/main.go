@@ -180,6 +180,13 @@ func buildRelayRuntime(
 	if productID != "" {
 		cfg.ExpectedProductID = productID
 	}
+	cfg.MinCLIVersion = strings.TrimSpace(lookupEnv("MIN_CLI_VERSION"))
+	cfg.LatestCLIVersion = strings.TrimSpace(lookupEnv("LATEST_CLI_VERSION"))
+	if relURL := strings.TrimSpace(lookupEnv("CLI_RELEASES_LATEST_URL")); relURL != "" {
+		cfg.CLIReleasesLatestURL = relURL
+	} else if !devAuth {
+		cfg.CLIReleasesLatestURL = relay.DefaultCLIReleasesLatestURL
+	}
 
 	if bundleID != "" && (isProd || (teamID != "" && siwaKeyID != "" && len(siwaPrivateKey) > 0)) {
 		verifier, err := relay.NewRealAppleAuthVerifier(relay.AppleAuthConfig{

@@ -81,8 +81,12 @@ agent-access init</code></pre>
           </p>
           <pre><code>sha256sum -c checksums.txt --ignore-missing
 tar -xzf agent-access_&lt;version&gt;_linux_amd64.tar.gz
-sudo install -m 0755 ./agent-access /usr/local/bin/agent-access
+mkdir -p ~/.local/bin
+install -m 0755 ./agent-access ~/.local/bin/agent-access
 agent-access init</code></pre>
+          <p class="muted">
+            Installing to a user-writable directory like <code>~/.local/bin</code> (or using Homebrew on macOS) lets the CLI auto-update seamlessly on <code>init</code> and <code>request</code>. Set <code>AGENT_ACCESS_NO_AUTO_UPDATE=1</code> to opt out.
+          </p>
           <p>
             <code>agent-access init</code> prints an ~20-character pairing code and a
             terminal QR code. Approve it under <strong>Add Host</strong> in the macOS, iOS,
@@ -167,8 +171,8 @@ agent-access --version</code></pre>
                 </tr>
                 <tr>
                   <td>CLI errors (no request created)</td>
-                  <td><code>not-paired</code>, <code>subscription-inactive</code>, <code>service-unreachable</code></td>
-                  <td>Run <code>agent-access init</code> if unpaired; on <code>service-unreachable</code>, fall back to local execution if appropriate.</td>
+                  <td><code>not-paired</code>, <code>subscription-inactive</code>, <code>service-unreachable</code>, <code>upgrade-required</code></td>
+                  <td>Run <code>agent-access init</code> if unpaired; on <code>upgrade-required</code>, update the CLI manually if auto-update could not write the binary; on <code>service-unreachable</code>, fall back to local execution if appropriate.</td>
                 </tr>
               </tbody>
             </table>

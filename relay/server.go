@@ -72,18 +72,22 @@ type AppStoreVerifier interface {
 
 // Config controls relay timings and optional dev-only helpers.
 type Config struct {
-	MacLeaseTTL         time.Duration
-	MacAckTimeout       time.Duration
-	EscalateDelay       time.Duration
-	RequestLifetime     time.Duration
-	PairingLifetime     time.Duration
-	ReadyLeaseTTL       time.Duration
-	TickInterval        time.Duration
-	WSKeepaliveInterval time.Duration
-	EnableDevAuth       bool
-	ExpectedProductID   string
-	AppleAuthVerifier   AppleAuthVerifier
-	AppStoreVerifier    AppStoreVerifier
+	MacLeaseTTL          time.Duration
+	MacAckTimeout        time.Duration
+	EscalateDelay        time.Duration
+	RequestLifetime      time.Duration
+	PairingLifetime      time.Duration
+	ReadyLeaseTTL        time.Duration
+	TickInterval         time.Duration
+	WSKeepaliveInterval  time.Duration
+	EnableDevAuth        bool
+	ExpectedProductID    string
+	MinCLIVersion        string
+	LatestCLIVersion     string
+	CLIReleasesLatestURL string
+	CLIVersionCacheTTL   time.Duration
+	AppleAuthVerifier    AppleAuthVerifier
+	AppStoreVerifier     AppStoreVerifier
 }
 
 func DefaultConfig() Config {
@@ -116,6 +120,7 @@ type Server struct {
 	cfg              Config
 	appleVerifier    AppleAuthVerifier
 	appStoreVerifier AppStoreVerifier
+	cliVersions      *cliVersionTracker
 	hub              *sessionHub
 	scheduler        *Scheduler
 	mux              *http.ServeMux
@@ -191,6 +196,7 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		cfg:              cfg,
 		appleVerifier:    appleVerifier,
 		appStoreVerifier: appStoreVerifier,
+		cliVersions:      newCLIVersionTracker(cfg, clock),
 		mux:              http.NewServeMux(),
 		userWaiters:      make(map[string]map[chan struct{}]struct{}),
 		requeryInFlight:  make(map[string]*requeryCall),
@@ -217,7 +223,7 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.recoverMiddleware(s.mux)
+	return s.recoverMiddleware(s.cliVersionMiddleware(s.mux))
 }
 
 // Shutdown initiates graceful drain for ECS/rolling deploys: marks /healthz
@@ -384,6 +390,7 @@ func (s *Server) registerRoutes() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	s.mux.HandleFunc("GET /v1/cli/version", s.handleCLIVersion)
 
 	// Local dev-only session and un-revoked delete helpers (never enabled by default).
 	if s.cfg.EnableDevAuth {

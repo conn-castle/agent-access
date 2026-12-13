@@ -56,6 +56,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		printRootHelp(stderr)
 		return ExitInvalidArguments
 	}
+	if err != nil && args[0] != "_helper" {
+		err = handleUpgradeRequiredError(ctx, err, stderr)
+	}
 
 	if err == nil {
 		return 0
@@ -102,6 +105,16 @@ func defaultRelayURL() string {
 }
 
 func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if !containsHelpFlag(args) {
+		relayTarget := peekRelayFlag(args)
+		if relayTarget == "" {
+			relayTarget = defaultRelayURL()
+		}
+		if err := ensureCLIUpToDate(ctx, relayTarget, stderr); err != nil {
+			return err
+		}
+	}
+
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	relayURL := fs.String("relay", defaultRelayURL(), "relay base URL")
@@ -269,6 +282,14 @@ func newRequestID() (string, error) {
 }
 
 func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if !containsHelpFlag(args) {
+		if cfg, err := LoadConfig(); err == nil {
+			if err := ensureCLIUpToDate(ctx, cfg.RelayURL, stderr); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Split at "--" so flags belonging to the login command are never parsed by flag.FlagSet.
 	var flagArgs, cmdArgs []string
 	foundSep := false
