@@ -1181,8 +1181,7 @@ public final class AppCoordinator {
                 handleInboundSessionFrame(
                     sessionFrame,
                     requestID: requestID,
-                    sessionInstanceID: sessionInstanceID,
-                    socket: socket
+                    sessionInstanceID: sessionInstanceID
                 )
                 if activeSession == nil || activeSession?.isCompleted == true || activeSession?.isFailed == true || activeSessionInstanceID != sessionInstanceID {
                     return
@@ -1235,8 +1234,7 @@ public final class AppCoordinator {
     private func handleInboundSessionFrame(
         _ frame: Agentaccess_V1_SessionFrame,
         requestID: String,
-        sessionInstanceID: UUID,
-        socket: AppSessionSocket
+        sessionInstanceID: UUID
     ) {
         guard activeSessionInstanceID == sessionInstanceID else { return }
 
@@ -1286,8 +1284,11 @@ public final class AppCoordinator {
                 }
                 activeSession?.isCompleted = true
                 requests.removeAll { $0.id == requestID }
-                socket.close(code: 1000, reason: "completed")
-                cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false)
+                cleanupLiveTransport(
+                    expectedSessionInstanceID: sessionInstanceID,
+                    clearSessionInstanceID: false,
+                    closeReason: "completed"
+                )
                 scheduleCompletedAutoDismiss(for: sessionInstanceID)
             } else {
                 let msg = exited.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1338,7 +1339,8 @@ public final class AppCoordinator {
 
     private func cleanupLiveTransport(
         expectedSessionInstanceID: UUID,
-        clearSessionInstanceID: Bool
+        clearSessionInstanceID: Bool,
+        closeReason: String? = nil
     ) {
         guard activeSessionInstanceID == expectedSessionInstanceID else { return }
         let senderToClose = activeFrameSender
@@ -1348,7 +1350,7 @@ public final class AppCoordinator {
                 await senderToClose.close()
             }
         }
-        activeSocket?.close(code: 1000, reason: nil)
+        activeSocket?.close(code: 1000, reason: closeReason)
         activeSocket = nil
         activeCipher = nil
         activeScanner = nil

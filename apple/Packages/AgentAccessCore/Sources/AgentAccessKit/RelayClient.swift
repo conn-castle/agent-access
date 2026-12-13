@@ -382,7 +382,7 @@ private final class KeepalivePingGate: @unchecked Sendable {
 
 public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Sendable {
     public static let defaultKeepaliveInterval: Duration = .seconds(25)
-    public static let defaultPingTimeout: Duration = .seconds(10)
+    public static let defaultPingTimeout: Duration = .seconds(15)
     public static let defaultMaxConsecutivePingFailures = 3
 
     private enum PingOutcome: Sendable {
@@ -522,14 +522,20 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
             let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<PingOutcome, Never>) in
                 let gate = KeepalivePingGate()
                 let timeoutTask = Task {
-                    try? await Task.sleep(for: timeout)
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                     if gate.claim() {
                         continuation.resume(returning: .timeout)
                     }
                 }
                 wsTask.sendPing { error in
+                    let claimed = gate.claim()
                     timeoutTask.cancel()
-                    if gate.claim() {
+                    if claimed {
                         if let error {
                             let nsErr = error as NSError
                             continuation.resume(returning: .error(domain: nsErr.domain, code: nsErr.code))
@@ -539,6 +545,7 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
                     }
                 }
             }
+            guard !Task.isCancelled else { return }
 
             switch outcome {
             case .pong:
@@ -551,19 +558,17 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
                     "max": "\(maxConsecutiveFailures)",
                 ])
                 if failures >= maxConsecutiveFailures {
-                    if !Task.isCancelled {
-                        DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
-                            "reason": "timeout",
-                            "missed": "\(failures)",
-                        ])
-                        wsTask.cancel(
-                            with: .goingAway,
-                            reason: Data("keepalive ping failed".utf8)
-                        )
-                    }
+                    DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
+                        "reason": "timeout",
+                        "missed": "\(failures)",
+                    ])
+                    wsTask.cancel(
+                        with: .goingAway,
+                        reason: Data("keepalive ping failed".utf8)
+                    )
                     return
                 }
-                sleepDuration = min(interval, .seconds(2))
+                sleepDuration = min(interval, .seconds(5))
             case .error(let domain, let code):
                 let failures = recordPingFailure()
                 DiagnosticLog.warning("relay.ws", "ws_ping_error", fields: [
@@ -573,21 +578,19 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
                     "max": "\(maxConsecutiveFailures)",
                 ])
                 if failures >= maxConsecutiveFailures || wsTask.closeCode != .invalid {
-                    if !Task.isCancelled {
-                        DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
-                            "reason": "error",
-                            "domain": domain,
-                            "code": "\(code)",
-                            "missed": "\(failures)",
-                        ])
-                        wsTask.cancel(
-                            with: .goingAway,
-                            reason: Data("keepalive ping failed".utf8)
-                        )
-                    }
+                    DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
+                        "reason": "error",
+                        "domain": domain,
+                        "code": "\(code)",
+                        "missed": "\(failures)",
+                    ])
+                    wsTask.cancel(
+                        with: .goingAway,
+                        reason: Data("keepalive ping failed".utf8)
+                    )
                     return
                 }
-                sleepDuration = min(interval, .seconds(2))
+                sleepDuration = min(interval, .seconds(5))
             }
         }
     }

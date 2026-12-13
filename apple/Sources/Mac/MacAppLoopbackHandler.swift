@@ -110,7 +110,7 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
     private func scheduleIdleStop(expectedGeneration: UInt64) {
         idleStopTask?.cancel()
         idleStopTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(600))
+            try? await Task.sleep(for: .seconds(1800))
             guard !Task.isCancelled else { return }
             await self?.stopIfGenerationMatches(expectedGeneration)
         }

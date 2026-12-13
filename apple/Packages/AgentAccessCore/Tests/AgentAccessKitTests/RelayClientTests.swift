@@ -703,3 +703,192 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
     let elapsed = start.duration(to: .now)
     #expect(elapsed < .seconds(2))
 }
+
+@Test func urlSessionAppSessionSocketKeepaliveSurvivesRapidPongCancellation() async throws {
+    let listener = try NWListener(using: .tcp, on: .any)
+    let portQueue = DispatchQueue(label: "ws-keepalive-pong-test-listener")
+    final class PeerState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var conn: NWConnection?
+        private var buffer = Data()
+        private var pongsSent = 0
+
+        func hold(_ c: NWConnection) { lock.withLock { conn = c } }
+        func close() { lock.withLock { conn?.cancel(); conn = nil } }
+        func append(_ data: Data) { lock.withLock { buffer.append(data) } }
+        func currentPongs() -> Int { lock.withLock { pongsSent } }
+
+        /// Extracts complete WebSocket frames from the receive buffer.
+        func drainFrames() -> [(opcode: UInt8, payload: Data)] {
+            lock.withLock {
+                var frames: [(UInt8, Data)] = []
+                while buffer.count >= 2 {
+                    let start = buffer.startIndex
+                    let b0 = buffer[start]
+                    let b1 = buffer[start + 1]
+                    let opcode = b0 & 0x0F
+                    let masked = (b1 & 0x80) != 0
+                    var payloadLen = Int(b1 & 0x7F)
+                    var offset = 2
+                    if payloadLen == 126 {
+                        guard buffer.count >= 4 else { break }
+                        payloadLen = (Int(buffer[start + 2]) << 8) | Int(buffer[start + 3])
+                        offset = 4
+                    } else if payloadLen == 127 {
+                        break
+                    }
+                    let maskLen = masked ? 4 : 0
+                    let totalLen = offset + maskLen + payloadLen
+                    guard buffer.count >= totalLen else { break }
+                    let maskBytes: [UInt8] = masked
+                        ? Array(buffer[(start + offset)..<(start + offset + 4)])
+                        : []
+                    let payloadStart = start + offset + maskLen
+                    var payload = Data(buffer[payloadStart..<(payloadStart + payloadLen)])
+                    if masked {
+                        for i in 0..<payload.count {
+                            payload[i] ^= maskBytes[i % 4]
+                        }
+                    }
+                    buffer.removeFirst(totalLen)
+                    frames.append((opcode, payload))
+                }
+                return frames
+            }
+        }
+
+        func incrementPongs() -> Int {
+            lock.withLock {
+                pongsSent += 1
+                return pongsSent
+            }
+        }
+
+        func sendBinaryWireFrame(on conn: NWConnection) {
+            var env = Agentaccess_V1_EncryptedEnvelope()
+            env.version = 1
+            env.seq = 1
+            env.ciphertext = Data(repeating: 0xCC, count: 24)
+
+            var wf = Agentaccess_V1_WireFrame()
+            wf.requestID = "req-keepalive-ok"
+            wf.attempt = 1
+            wf.direction = .hostToApp
+            wf.envelope = env
+            wf.hostNonce = Data(repeating: 0x11, count: 32)
+            wf.appNonce = Data(repeating: 0x22, count: 32)
+
+            let payload = (try? wf.serializedData()) ?? Data()
+            var wsFrame = Data([0x82])
+            if payload.count < 126 {
+                wsFrame.append(UInt8(payload.count))
+            } else {
+                wsFrame.append(126)
+                var len = UInt16(payload.count).bigEndian
+                withUnsafeBytes(of: &len) { wsFrame.append(contentsOf: $0) }
+            }
+            wsFrame.append(payload)
+            conn.send(content: wsFrame, completion: .contentProcessed { _ in })
+        }
+
+        func readLoop(on conn: NWConnection, targetPongs: Int) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    self.append(data)
+                    for (opcode, payload) in self.drainFrames() {
+                        if opcode == 0x9 {
+                            // Reply with unmasked Pong frame containing the exact ping payload.
+                            var pong = Data([0x8A, UInt8(payload.count)])
+                            pong.append(payload)
+                            let count = self.incrementPongs()
+                            conn.send(content: pong, completion: .contentProcessed { _ in
+                                if count == targetPongs {
+                                    self.sendBinaryWireFrame(on: conn)
+                                }
+                            })
+                        } else if opcode == 0x8 {
+                            return
+                        }
+                    }
+                }
+                if !isComplete && error == nil {
+                    self.readLoop(on: conn, targetPongs: targetPongs)
+                }
+            }
+        }
+    }
+
+    let targetPongs = 40
+    let peer = PeerState()
+
+    let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+        nonisolated(unsafe) var resumed = false
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if !resumed, let port = listener.port?.rawValue {
+                    resumed = true
+                    continuation.resume(returning: port)
+                }
+            case .failed(let error):
+                if !resumed {
+                    resumed = true
+                    continuation.resume(throwing: error)
+                }
+            default:
+                break
+            }
+        }
+
+        listener.newConnectionHandler = { conn in
+            peer.hold(conn)
+            conn.start(queue: portQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                guard let data, let requestText = String(data: data, encoding: .utf8) else { return }
+                let lines = requestText.components(separatedBy: "\r\n")
+                var secKey = ""
+                for line in lines where line.lowercased().hasPrefix("sec-websocket-key:") {
+                    secKey = line.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                }
+                let magic = secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                let accept = Data(Insecure.SHA1.hash(data: Data(magic.utf8))).base64EncodedString()
+                let handshake = [
+                    "HTTP/1.1 101 Switching Protocols",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    "Sec-WebSocket-Accept: \(accept)",
+                    "",
+                    "",
+                ].joined(separator: "\r\n")
+                conn.send(content: Data(handshake.utf8), completion: .contentProcessed { _ in
+                    peer.readLoop(on: conn, targetPongs: targetPongs)
+                })
+            }
+        }
+        listener.start(queue: portQueue)
+    }
+    defer {
+        peer.close()
+        listener.cancel()
+    }
+
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let wsTask = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(boundPort)/v1/sessions/req-keepalive-ok/app")!)
+    wsTask.resume()
+
+    // Use maxConsecutivePingFailures = 1 so even a single false timeout from
+    // timeoutTask cancellation racing with a healthy pong fails the test.
+    let socket = URLSessionAppSessionSocket(
+        task: wsTask,
+        keepaliveInterval: .milliseconds(5),
+        pingTimeout: .seconds(5),
+        maxConsecutivePingFailures: 1
+    )
+    defer { socket.close(code: 1000, reason: nil) }
+
+    let frame = try await socket.receive()
+    #expect(frame.requestID == "req-keepalive-ok")
+    #expect(peer.currentPongs() >= targetPongs)
+}
