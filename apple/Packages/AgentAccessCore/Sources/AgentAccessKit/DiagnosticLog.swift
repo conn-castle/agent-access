@@ -25,7 +25,7 @@ public enum DiagnosticLog {
     }
 
     private final class FileSink: @unchecked Sendable {
-        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "dev.agentaccess.diagnostic-log", qos: .utility)
         private let fileURL: URL?
         private let rotatedURL: URL?
         private let maxBytes: Int
@@ -42,9 +42,21 @@ public enum DiagnosticLog {
         }
 
         func append(_ line: String) {
+            guard fileURL != nil else { return }
+            queue.async { [self] in
+                self.appendLocked(line)
+            }
+        }
+
+        func appendSync(_ line: String) {
+            guard fileURL != nil else { return }
+            queue.sync {
+                self.appendLocked(line)
+            }
+        }
+
+        private func appendLocked(_ line: String) {
             guard let fileURL, let data = (line + "\n").data(using: .utf8) else { return }
-            lock.lock()
-            defer { lock.unlock() }
 
             let fm = FileManager.default
             do {
@@ -72,43 +84,43 @@ public enum DiagnosticLog {
                 // Best-effort cache sink; never break app execution.
             }
         }
+
         func readRecent(maxBytes: Int) -> String {
             guard let fileURL else { return "" }
             let boundedMax = max(1024, maxBytes)
-            lock.lock()
-            defer { lock.unlock() }
-
-            var combined = Data()
-            if let rotatedURL, let rotatedData = try? Data(contentsOf: rotatedURL), !rotatedData.isEmpty {
-                combined.append(rotatedData)
-            }
-            if let currentData = try? Data(contentsOf: fileURL), !currentData.isEmpty {
-                combined.append(currentData)
-            }
-            guard !combined.isEmpty else { return "" }
-
-            if combined.count > boundedMax {
-                var slice = combined.suffix(boundedMax)
-                if let firstNewline = slice.firstIndex(of: 0x0A) {
-                    let next = slice.index(after: firstNewline)
-                    if next < slice.endIndex {
-                        slice = slice[next...]
-                    }
+            return queue.sync {
+                var combined = Data()
+                if let rotatedURL, let rotatedData = try? Data(contentsOf: rotatedURL), !rotatedData.isEmpty {
+                    combined.append(rotatedData)
                 }
-                combined = Data(slice)
+                if let currentData = try? Data(contentsOf: fileURL), !currentData.isEmpty {
+                    combined.append(currentData)
+                }
+                guard !combined.isEmpty else { return "" }
+
+                if combined.count > boundedMax {
+                    var slice = combined.suffix(boundedMax)
+                    if let firstNewline = slice.firstIndex(of: 0x0A) {
+                        let next = slice.index(after: firstNewline)
+                        if next < slice.endIndex {
+                            slice = slice[next...]
+                        }
+                    }
+                    combined = Data(slice)
+                }
+                return String(decoding: combined, as: UTF8.self)
             }
-            return String(decoding: combined, as: UTF8.self)
         }
 
         func clear() {
-            lock.lock()
-            defer { lock.unlock() }
-            let fm = FileManager.default
-            if let fileURL {
-                try? fm.removeItem(at: fileURL)
-            }
-            if let rotatedURL {
-                try? fm.removeItem(at: rotatedURL)
+            queue.sync {
+                let fm = FileManager.default
+                if let fileURL {
+                    try? fm.removeItem(at: fileURL)
+                }
+                if let rotatedURL {
+                    try? fm.removeItem(at: rotatedURL)
+                }
             }
         }
     }
@@ -190,7 +202,7 @@ public enum DiagnosticLog {
 
     static func writeLineForTesting(_ line: String, in directoryURL: URL, maxBytes: Int) {
         let sink = FileSink(directoryURL: directoryURL, maxBytes: maxBytes)
-        sink.append(line)
+        sink.appendSync(line)
     }
 
     static func readRecentForTesting(in directoryURL: URL, maxBytes: Int) -> String {

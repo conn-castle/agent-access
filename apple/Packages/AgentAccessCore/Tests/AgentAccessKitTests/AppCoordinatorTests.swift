@@ -611,6 +611,17 @@ private func makeCoordinator(
     #expect(E2EE.hashToken(opened.hostToken) == sentReq.hostTokenHash)
 }
 
+@MainActor
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    _ condition: () -> Bool
+) async {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+}
+
 @Test @MainActor func liveSessionSingleInProgressAttemptReplayGuardAndStreamingCompletion() async throws {
     let keychain = InMemoryKeychainStore()
     let relay = MockRelayClient()
@@ -694,7 +705,9 @@ private func makeCoordinator(
     outFrame.payload = .terminalOutput(termOut)
     socket.pushInbound(try hostCipher.seal(outFrame, outcome: .unspecified))
 
-    try await Task.sleep(for: .milliseconds(30))
+    await waitUntil {
+        coordinator.activeSession?.links.first != nil
+    }
     #expect(coordinator.activeSession?.terminalText.contains("https://auth.example.com/authorize") == true)
     let link = try #require(coordinator.activeSession?.links.first)
     #expect(link.domain == "auth.example.com")
@@ -722,7 +735,9 @@ private func makeCoordinator(
     exitFrame.payload = .commandExited(exited)
     socket.pushInbound(try hostCipher.seal(exitFrame, outcome: .completed))
 
-    try await Task.sleep(for: .milliseconds(30))
+    await waitUntil {
+        coordinator.activeSession?.isCompleted == true
+    }
     #expect(coordinator.activeSession?.isCompleted == true)
     #expect(coordinator.requests.contains(where: { $0.id == "req-1" }) == false)
     coordinator.dismissCompletedSession()
@@ -791,7 +806,9 @@ private func makeCoordinator(
     #expect(coordinator.activeSession?.attempt == 1)
 
     socket1.pushInboundError(RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: "host disconnected"))
-    try await Task.sleep(for: .milliseconds(30))
+    await waitUntil {
+        coordinator.activeSession?.isFailed == true
+    }
 
     #expect(coordinator.activeSession?.isFailed == true)
     #expect(coordinator.activeSession?.failureMessage != nil)
@@ -873,7 +890,9 @@ private func makeCoordinator(
     exitFrame.payload = .commandExited(exited)
     socket1.pushInbound(try hostCipher.seal(exitFrame, outcome: .failed))
 
-    try await Task.sleep(for: .milliseconds(30))
+    await waitUntil {
+        coordinator.activeSession?.isFailed == true
+    }
     #expect(coordinator.activeSession?.isFailed == true)
     #expect(coordinator.activeSession?.failedExitCode == 255)
     #expect(coordinator.activeSession?.terminalText.contains("SSO error: code expired") == true)
@@ -935,7 +954,9 @@ private func makeCoordinator(
     let testSession = try #require(coordinator.activeSession)
     #expect(testSession.isTestSession == true)
     #expect(testSession.links.first?.domain == "agent-access.dev")
-    try await Task.sleep(for: .milliseconds(30))
+    await waitUntil {
+        coordinator.activeSession?.isCompleted == true
+    }
     #expect(coordinator.activeSession?.isCompleted == true)
     coordinator.dismissCompletedSession()
     #expect(coordinator.activeSession == nil)
@@ -1542,7 +1563,9 @@ private func makeCoordinator(
     await #expect(throws: RelayClientError.self) {
         try await coordinator.sendStdin("hello\n")
     }
-    try await Task.sleep(for: .milliseconds(20))
+    await waitUntil {
+        coordinator.activeSession?.isFailed == true
+    }
     #expect(coordinator.activeSession?.isFailed == true)
     #expect(coordinator.activeSession?.failureMessage?.contains("broken pipe") == true)
     #expect(coordinator.requests.first?.state == .pending)
