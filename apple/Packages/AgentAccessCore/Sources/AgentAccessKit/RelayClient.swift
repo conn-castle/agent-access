@@ -519,6 +519,7 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
             guard !Task.isCancelled else { return }
 
             let wsTask = self.task
+            let pingStart = ContinuousClock.now
             let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<PingOutcome, Never>) in
                 let gate = KeepalivePingGate()
                 let timeoutTask = Task {
@@ -549,6 +550,11 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
 
             switch outcome {
             case .pong:
+                let elapsed = pingStart.duration(to: .now)
+                let rttMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded()))
+                DiagnosticLog.info("relay.ws", "ws_ping_ok", fields: [
+                    "rtt_ms": "\(rttMs)",
+                ])
                 resetPingFailures()
                 sleepDuration = interval
             case .timeout:
@@ -603,6 +609,8 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
 
     private let session: URLSession
     private let delegate: RedirectBlockingDelegate
+    private let wsKeepaliveInterval: Duration?
+    private let wsPingTimeout: Duration
 
     public var baseURL: URL {
         stateLock.lock()
@@ -623,10 +631,14 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
     public init(
         baseURL: URL = AgentAccessConstants.defaultRelayURL,
         deviceToken: String? = nil,
-        sessionConfiguration: URLSessionConfiguration = .ephemeral
+        sessionConfiguration: URLSessionConfiguration = .ephemeral,
+        keepaliveInterval: Duration? = URLSessionAppSessionSocket.defaultKeepaliveInterval,
+        pingTimeout: Duration = URLSessionAppSessionSocket.defaultPingTimeout
     ) throws {
         self._baseURL = try RelayURLValidator.validateHTTPBaseURL(baseURL)
         self._deviceToken = deviceToken
+        self.wsKeepaliveInterval = keepaliveInterval
+        self.wsPingTimeout = pingTimeout
         let delegate = RedirectBlockingDelegate()
         self.delegate = delegate
         self.session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
@@ -980,7 +992,14 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
             "attempt": "\(attempt)",
             "duration_ms": "\(durationMs)",
         ])
-        return (URLSessionAppSessionSocket(task: wsTask), hostNonce)
+        return (
+            URLSessionAppSessionSocket(
+                task: wsTask,
+                keepaliveInterval: wsKeepaliveInterval,
+                pingTimeout: wsPingTimeout
+            ),
+            hostNonce
+        )
     }
 
     // MARK: - Private HTTP Helpers

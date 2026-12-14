@@ -28,6 +28,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const (
+	EnvWSKeepaliveInterval = "AGENT_ACCESS_WS_KEEPALIVE_INTERVAL"
+	EnvWSKeepaliveTimeout  = "AGENT_ACCESS_WS_KEEPALIVE_TIMEOUT"
+)
+
 var (
 	completedConfirmTimeout       = 3 * time.Second
 	hostWSKeepaliveInterval       = 30 * time.Second
@@ -37,6 +42,32 @@ var (
 	helperLogMaxBytes       int64 = 512 * 1024
 	helperLogMu             sync.Mutex
 )
+
+func resolveHostWSKeepaliveConfig() (time.Duration, time.Duration, error) {
+	interval := hostWSKeepaliveInterval
+	if raw := strings.TrimSpace(os.Getenv(EnvWSKeepaliveInterval)); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid duration for %s: %w", EnvWSKeepaliveInterval, err)
+		}
+		if d <= 0 {
+			return 0, 0, fmt.Errorf("%s must be > 0, got %s", EnvWSKeepaliveInterval, d)
+		}
+		interval = d
+	}
+	timeout := hostWSPingTimeout
+	if raw := strings.TrimSpace(os.Getenv(EnvWSKeepaliveTimeout)); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid duration for %s: %w", EnvWSKeepaliveTimeout, err)
+		}
+		if d <= 0 {
+			return 0, 0, fmt.Errorf("%s must be > 0, got %s", EnvWSKeepaliveTimeout, d)
+		}
+		timeout = d
+	}
+	return interval, timeout, nil
+}
 
 func safeHelperErrorCode(err error) string {
 	if err == nil {
@@ -204,6 +235,11 @@ func SpawnDetachedHelper(requestID string) error {
 // inside a PTY with URL capture and loopback replay, and exits once the request
 // reaches any terminal state.
 func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
+	keepaliveInterval, keepaliveTimeout, err := resolveHostWSKeepaliveConfig()
+	if err != nil {
+		logHelperEvent(requestID, "ws_keepalive_config_invalid", err)
+		return err
+	}
 	hostKey, err := cfg.HostKey()
 	if err != nil {
 		logHelperEvent(requestID, "host_key_invalid", err)
@@ -339,7 +375,7 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		connStart := time.Now()
 		attemptBefore := highestAttempt
 		logHelperEventFields(requestID, "ws_connected", nil, fmt.Sprintf("highest_attempt=%d", highestAttempt))
-		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt)
+		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt, keepaliveInterval, keepaliveTimeout)
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 		connDurationMs := time.Since(connStart).Milliseconds()
 		if done {
@@ -583,11 +619,17 @@ func startHostWSKeepaliveWithLogging(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				pingStart := time.Now()
 				pCtx, pCancel := context.WithTimeout(ctx, pingTimeout)
 				err := conn.Ping(pCtx)
 				pCancel()
 				if err == nil {
 					missed = 0
+					if requestID != "" {
+						logHelperEventFields(requestID, "ws_ping_ok", nil,
+							fmt.Sprintf("rtt_ms=%d", time.Since(pingStart).Milliseconds()),
+						)
+					}
 					continue
 				}
 				if ctx.Err() != nil {
@@ -747,6 +789,8 @@ func serveHostConnection(
 	hostNonce []byte,
 	command []string,
 	highestAttempt *uint32,
+	keepaliveInterval time.Duration,
+	keepaliveTimeout time.Duration,
 ) (terminal bool, err error) {
 	if len(hostNonce) != protocol.SessionNonceSize {
 		return false, fmt.Errorf("host_nonce must be %d bytes, got %d", protocol.SessionNonceSize, len(hostNonce))
@@ -754,7 +798,7 @@ func serveHostConnection(
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
 
-	stopKeepalive := startHostWSKeepaliveWithLogging(connCtx, conn, requestID, hostWSKeepaliveInterval, hostWSPingTimeout, hostWSMaxMissedPings)
+	stopKeepalive := startHostWSKeepaliveWithLogging(connCtx, conn, requestID, keepaliveInterval, keepaliveTimeout, hostWSMaxMissedPings)
 	defer stopKeepalive()
 
 	// Single reader goroutine owns conn.Read so per-attempt cancellation never

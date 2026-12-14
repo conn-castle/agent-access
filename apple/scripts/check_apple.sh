@@ -123,7 +123,7 @@ echo "==> Running Swift package tests: protocol"
 swift test --package-path protocol --scratch-path "${HOME}/Library/Caches/agent-access-swift-protocol"
 
 echo "==> Running Swift package tests: AgentAccessCore"
-swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core"
+swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core" --skip AgentAccessCrossStackTests
 
 echo "==> Generating Xcode project via XcodeGen"
 xcodegen generate --spec apple/project.yml --project apple

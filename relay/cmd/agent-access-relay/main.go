@@ -79,6 +79,21 @@ func parseOptionalBoolEnv(key, raw string) (bool, error) {
 	return v, nil
 }
 
+func parseOptionalPositiveDurationEnv(key, raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration for %s: %w", key, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be > 0, got %s", key, d)
+	}
+	return d, nil
+}
+
 type storeFactory func(ctx context.Context, tableName string) (relay.Store, error)
 
 func defaultDynamoStoreFactory(ctx context.Context, tableName string) (relay.Store, error) {
@@ -177,6 +192,16 @@ func buildRelayRuntime(
 
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = devAuth
+	if wsKeepaliveInterval, err := parseOptionalPositiveDurationEnv("RELAY_WS_KEEPALIVE_INTERVAL", lookupEnv("RELAY_WS_KEEPALIVE_INTERVAL")); err != nil {
+		return nil, err
+	} else if wsKeepaliveInterval > 0 {
+		cfg.WSKeepaliveInterval = wsKeepaliveInterval
+	}
+	if wsKeepaliveTimeout, err := parseOptionalPositiveDurationEnv("RELAY_WS_KEEPALIVE_TIMEOUT", lookupEnv("RELAY_WS_KEEPALIVE_TIMEOUT")); err != nil {
+		return nil, err
+	} else if wsKeepaliveTimeout > 0 {
+		cfg.WSKeepaliveTimeout = wsKeepaliveTimeout
+	}
 	if productID != "" {
 		cfg.ExpectedProductID = productID
 	}

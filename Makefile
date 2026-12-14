@@ -8,12 +8,13 @@ PROTO_FILES := protocol/agentaccess.proto
 GO_DIRS := cli e2e internal protocol relay
 GO_PKGS := ./cli/... ./e2e/... ./internal/... ./protocol/... ./relay/...
 
-.PHONY: help check check-apple check-infra check-web fmt lint proto proto-check test build-cli build-relay run-relay clean
+.PHONY: help check check-apple check-e2e check-infra check-web fmt lint proto proto-check test build-cli build-relay run-relay clean
 
 help:
 	@echo "Targets:"
 	@echo "  make check        Run formatting, linting, proto drift check, and tests"
 	@echo "  make check-apple  Run Apple static checks, Swift package tests, and Xcode tests"
+	@echo "  make check-e2e    Run cross-stack E2E tests (Swift client <-> real Go relay <-> real CLI)"
 	@echo "  make check-infra  Run CDK TypeScript tests and synth verification"
 	@echo "  make check-web    Run static website and Cloudflare Pages Function tests"
 	@echo "  make fmt          Format Go source files"
@@ -30,6 +31,15 @@ check: lint test
 
 check-apple:
 	./apple/scripts/check_apple.sh
+
+check-e2e:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	go build -o "$$tmp/agent-access" ./cli/cmd/agent-access && \
+	go build -o "$$tmp/agent-access-relay" ./relay/cmd/agent-access-relay && \
+	AGENT_ACCESS_E2E_CLI="$$tmp/agent-access" AGENT_ACCESS_E2E_RELAY="$$tmp/agent-access-relay" \
+	swift test --package-path apple/Packages/AgentAccessCore \
+		--scratch-path "$$HOME/Library/Caches/agent-access-swift-core" \
+		--filter AgentAccessCrossStackTests
 
 check-infra:
 	cd infra && npm test && CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 npx cdk synth --quiet >/dev/null

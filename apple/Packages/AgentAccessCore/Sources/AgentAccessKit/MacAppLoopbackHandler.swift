@@ -1,4 +1,4 @@
-import AgentAccessKit
+#if os(macOS)
 import AgentAccessProtocol
 import AppKit
 import Foundation
@@ -121,3 +121,4 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
         cancelActiveListeners()
     }
 }
+#endif

@@ -350,6 +350,9 @@ func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return &CLIError{Code: ErrCodeInvalidArguments, ExitCode: ExitInvalidArguments, Message: err.Error()}
 	}
+	if _, _, err := resolveHostWSKeepaliveConfig(); err != nil {
+		return &CLIError{Code: ErrCodeInvalidArguments, ExitCode: ExitInvalidArguments, Message: err.Error()}
+	}
 
 	cfg, err := LoadConfig()
 	if err != nil {

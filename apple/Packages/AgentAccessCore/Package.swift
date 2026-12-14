@@ -53,5 +53,13 @@ let package = Package(
                 .product(name: "AgentAccessProtocol", package: "protocol"),
             ]
         ),
+        .testTarget(
+            name: "AgentAccessCrossStackTests",
+            dependencies: [
+                "AgentAccessKit",
+                "AgentAccessE2EE",
+                .product(name: "AgentAccessProtocol", package: "protocol"),
+            ]
+        ),
     ]
 )

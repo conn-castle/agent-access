@@ -1064,11 +1064,21 @@ func startWSKeepalive(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				pingStart := time.Now()
 				pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
 				err := conn.Ping(pingCtx)
 				pingCancel()
 				if err == nil {
 					missed = 0
+					if logger != nil {
+						logger.Info("ws keepalive ping ok",
+							slog.String("event", "ws_ping_ok"),
+							slog.String("role", role),
+							slog.String("request_id", requestID),
+							slog.Uint64("attempt", uint64(attempt)),
+							slog.Int64("rtt_ms", time.Since(pingStart).Milliseconds()),
+						)
+					}
 					continue
 				}
 				if ctx.Err() != nil {

@@ -2070,3 +2070,40 @@ func TestMachineFingerprintParityAndIOPlatformUUIDParsing(t *testing.T) {
 		t.Fatalf("expected empty fingerprint for blank UUID, got %q", got)
 	}
 }
+
+func TestResolveHostWSKeepaliveConfigValidation(t *testing.T) {
+	t.Setenv(EnvWSKeepaliveInterval, "")
+	t.Setenv(EnvWSKeepaliveTimeout, "")
+	interval, timeout, err := resolveHostWSKeepaliveConfig()
+	if err != nil {
+		t.Fatalf("defaults failed: %v", err)
+	}
+	if interval != hostWSKeepaliveInterval || timeout != hostWSPingTimeout {
+		t.Fatalf("got (%v, %v), want (%v, %v)", interval, timeout, hostWSKeepaliveInterval, hostWSPingTimeout)
+	}
+
+	t.Setenv(EnvWSKeepaliveInterval, "1s")
+	t.Setenv(EnvWSKeepaliveTimeout, "5s")
+	interval, timeout, err = resolveHostWSKeepaliveConfig()
+	if err != nil || interval != time.Second || timeout != 5*time.Second {
+		t.Fatalf("valid overrides failed: interval=%v timeout=%v err=%v", interval, timeout, err)
+	}
+
+	for _, tc := range []struct {
+		interval string
+		timeout  string
+	}{
+		{interval: "bogus"},
+		{interval: "0s"},
+		{interval: "-1s"},
+		{timeout: "nope"},
+		{timeout: "0"},
+		{timeout: "-200ms"},
+	} {
+		t.Setenv(EnvWSKeepaliveInterval, tc.interval)
+		t.Setenv(EnvWSKeepaliveTimeout, tc.timeout)
+		if _, _, err := resolveHostWSKeepaliveConfig(); err == nil {
+			t.Fatalf("expected error for invalid keepalive env %+v", tc)
+		}
+	}
+}
