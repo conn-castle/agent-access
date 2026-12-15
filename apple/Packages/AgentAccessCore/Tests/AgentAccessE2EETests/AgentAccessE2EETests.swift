@@ -105,7 +105,16 @@ private func makePubMAC(
         payload: payload
     )
     #expect(envelope.version == ProtocolConstants.envelopeVersionV1)
-    #expect(envelope.seq == 0)
+    #expect(envelope.salt.count == E2EE.keySize)
+
+    let envelope2 = try E2EE.sealRequestPayload(
+        hostKey: hostKey,
+        requestID: "req-1",
+        hostID: "host-1",
+        payload: payload
+    )
+    #expect(envelope.salt != envelope2.salt)
+    #expect(envelope.ciphertext != envelope2.ciphertext)
 
     let decoded = try E2EE.openRequestPayload(
         hostKey: hostKey,
@@ -115,7 +124,7 @@ private func makePubMAC(
     )
     #expect(decoded == payload)
 
-    // Wrong key, wrong requestID, wrong hostID all fail.
+    // Wrong key, wrong requestID, wrong hostID, wrong purpose, and tampered salt all fail.
     #expect(throws: Error.self) {
         _ = try E2EE.openRequestPayload(hostKey: otherHostKey, requestID: "req-1", hostID: "host-1", envelope: envelope)
     }
@@ -125,11 +134,14 @@ private func makePubMAC(
     #expect(throws: Error.self) {
         _ = try E2EE.openRequestPayload(hostKey: hostKey, requestID: "req-1", hostID: "host-2", envelope: envelope)
     }
-
-    var badSeqEnv = envelope
-    badSeqEnv.seq = 1
     #expect(throws: Error.self) {
-        _ = try E2EE.openRequestPayload(hostKey: hostKey, requestID: "req-1", hostID: "host-1", envelope: badSeqEnv)
+        _ = try E2EE.openStandalone(hostKey: hostKey, purpose: "other-purpose", requestID: "req-1", hostID: "host-1", envelope: envelope)
+    }
+
+    var tamperedSalt = envelope
+    tamperedSalt.salt[0] ^= 0xFF
+    #expect(throws: Error.self) {
+        _ = try E2EE.openRequestPayload(hostKey: hostKey, requestID: "req-1", hostID: "host-1", envelope: tamperedSalt)
     }
 }
 

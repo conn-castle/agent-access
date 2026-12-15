@@ -22,18 +22,17 @@ const (
 	MaxAccountRunes   = 120
 )
 
-// UnmarshalStrict unmarshals a Protobuf wire payload, rejects duplicate or
-// conflicting oneof arms in wire bytes, rejects any unknown fields
-// (recursively), and runs validate.
+// UnmarshalStrict unmarshals a Protobuf wire payload, rejects group wire types
+// and duplicate or conflicting oneof arms in wire bytes, discards unknown
+// optional fields for standard Protobuf forward compatibility, and runs
+// validate (which rejects missing required fields, unknown enum values, and
+// required oneofs with no known arm set).
 func UnmarshalStrict[T proto.Message](data []byte, msg T, validate func(T) error) error {
 	if err := validateWireOneofs(data, msg.ProtoReflect().Descriptor()); err != nil {
 		return err
 	}
-	if err := proto.Unmarshal(data, msg); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, msg); err != nil {
 		return fmt.Errorf("decode protobuf: %w", err)
-	}
-	if HasUnknownFields(msg.ProtoReflect()) {
-		return errors.New("unknown protobuf fields or variants are not permitted")
 	}
 	if validate != nil {
 		if err := validate(msg); err != nil {
@@ -72,7 +71,7 @@ func validateWireOneofsWithState(data []byte, md protoreflect.MessageDescriptor,
 
 		fd := md.Fields().ByNumber(num)
 		if fd == nil {
-			continue // proto.Unmarshal + HasUnknownFields rejects unknown fields
+			continue // Ignore unknown optional fields; required oneofs still fail validation if unset.
 		}
 		if od := fd.ContainingOneof(); od != nil && !od.IsSynthetic() {
 			if st.seenOneofs == nil {
@@ -109,52 +108,6 @@ func validateWireOneofsWithState(data []byte, md protoreflect.MessageDescriptor,
 	return nil
 }
 
-// HasUnknownFields reports whether m or any nested message contains unknown
-// wire fields.
-func HasUnknownFields(m protoreflect.Message) bool {
-	if m == nil || !m.IsValid() {
-		return false
-	}
-	if len(m.GetUnknown()) > 0 {
-		return true
-	}
-	found := false
-	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		switch {
-		case fd.IsList():
-			if fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind {
-				list := v.List()
-				for i := 0; i < list.Len(); i++ {
-					if HasUnknownFields(list.Get(i).Message()) {
-						found = true
-						return false
-					}
-				}
-			}
-		case fd.IsMap():
-			if fd.MapValue().Kind() == protoreflect.MessageKind || fd.MapValue().Kind() == protoreflect.GroupKind {
-				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
-					if HasUnknownFields(mv.Message()) {
-						found = true
-						return false
-					}
-					return true
-				})
-				if found {
-					return false
-				}
-			}
-		case fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind:
-			if HasUnknownFields(v.Message()) {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
-}
-
 func requireNonEmpty(name, val string) error {
 	if strings.TrimSpace(val) == "" {
 		return fmt.Errorf("%s is required", name)
@@ -162,20 +115,33 @@ func requireNonEmpty(name, val string) error {
 	return nil
 }
 
-// ValidateEncryptedEnvelope validates an opaque AES-256-GCM envelope.
-func ValidateEncryptedEnvelope(env *pb.EncryptedEnvelope, expectZeroSeq bool) error {
+// ValidateEncryptedEnvelope validates a sequenced live-session AES-256-GCM envelope.
+func ValidateEncryptedEnvelope(env *pb.EncryptedEnvelope) error {
 	if env == nil {
 		return errors.New("envelope is required")
 	}
 	if env.Version != EnvelopeVersionV1 {
 		return fmt.Errorf("unsupported envelope version %d", env.Version)
 	}
-	if expectZeroSeq {
-		if env.Seq != 0 {
-			return fmt.Errorf("expected envelope seq 0, got %d", env.Seq)
-		}
-	} else if env.Seq == 0 {
+	if env.Seq == 0 {
 		return errors.New("envelope seq must be >= 1")
+	}
+	if len(env.Ciphertext) < AESGCMTagSize {
+		return errors.New("envelope ciphertext is too short")
+	}
+	return nil
+}
+
+// ValidateSealedEnvelope validates a standalone salted AES-256-GCM envelope.
+func ValidateSealedEnvelope(env *pb.SealedEnvelope) error {
+	if env == nil {
+		return errors.New("envelope is required")
+	}
+	if env.Version != EnvelopeVersionV1 {
+		return fmt.Errorf("unsupported envelope version %d", env.Version)
+	}
+	if len(env.Salt) != KeySize {
+		return fmt.Errorf("envelope salt must be %d bytes", KeySize)
 	}
 	if len(env.Ciphertext) < AESGCMTagSize {
 		return errors.New("envelope ciphertext is too short")
@@ -346,7 +312,7 @@ func ValidateWireFrame(f *pb.WireFrame) error {
 	default:
 		return fmt.Errorf("invalid frame direction %v", f.Direction)
 	}
-	if err := ValidateEncryptedEnvelope(f.Envelope, false); err != nil {
+	if err := ValidateEncryptedEnvelope(f.Envelope); err != nil {
 		return err
 	}
 	switch f.TerminalOutcome {
@@ -506,7 +472,7 @@ func ValidateCreateRequest(r *pb.CreateRequestRequest) error {
 	if err := requireNonEmpty("id", r.Id); err != nil {
 		return err
 	}
-	return ValidateEncryptedEnvelope(r.Payload, true)
+	return ValidateSealedEnvelope(r.Payload)
 }
 
 // ValidateReadyRequest validates POST /v1/requests/{id}/ready.
@@ -652,7 +618,7 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 			return errors.New("snooze_until must be > 0 when state is SNOOZED")
 		}
 	}
-	return ValidateEncryptedEnvelope(r.Payload, true)
+	return ValidateSealedEnvelope(r.Payload)
 }
 
 // ValidateErrorResponse validates a relay ErrorResponse body.

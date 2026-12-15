@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/agent-access/internal/e2ee"
+	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
 	"google.golang.org/protobuf/proto"
 )
@@ -1205,9 +1206,9 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 		TriggerAt:  now.Unix(),
 		EscalateAt: now.Add(5 * time.Minute).Unix(),
 		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
-		Payload: &pb.EncryptedEnvelope{
+		Payload: &pb.SealedEnvelope{
 			Version:    1,
-			Seq:        0,
+			Salt:       bytes.Repeat([]byte{0x42}, protocol.KeySize),
 			Ciphertext: []byte("opaque-ciphertext"),
 		},
 	}
@@ -1216,6 +1217,9 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	}
 	if err := store.CreateRequest(ctx, rec); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on duplicate CreateRequest, got %v", err)
+	}
+	if gotRec, err := store.GetRequest(ctx, "req-1", now); err != nil || !proto.Equal(gotRec.Payload, rec.Payload) {
+		t.Fatalf("GetRequest payload mismatch: got=%+v err=%v", gotRec, err)
 	}
 
 	// Verify ttl attribute equals expires_at + 7 days grace on AuthRequestRecord.

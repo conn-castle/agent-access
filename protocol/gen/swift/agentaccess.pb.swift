@@ -336,7 +336,7 @@ public nonisolated struct Agentaccess_V1_ErrorResponse: Sendable {
   public init() {}
 }
 
-/// Opaque AES-256-GCM envelope stored or relayed without inspection.
+/// Opaque AES-256-GCM envelope for sequenced live session frames.
 public nonisolated struct Agentaccess_V1_EncryptedEnvelope: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -345,8 +345,28 @@ public nonisolated struct Agentaccess_V1_EncryptedEnvelope: Sendable {
   /// Required: 1.
   public var version: UInt32 = 0
 
-  /// 0 for RequestPayload; strictly increasing >= 1 for session frames.
+  /// Strictly increasing >= 1 for live session frames.
   public var seq: UInt64 = 0
+
+  /// AES-256-GCM ciphertext + 16-byte authentication tag.
+  public var ciphertext: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Opaque AES-256-GCM envelope for standalone E2EE payloads.
+public nonisolated struct Agentaccess_V1_SealedEnvelope: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Required: 1.
+  public var version: UInt32 = 0
+
+  /// Required: 32 random bytes, fresh per seal.
+  public var salt: Data = Data()
 
   /// AES-256-GCM ciphertext + 16-byte authentication tag.
   public var ciphertext: Data = Data()
@@ -905,8 +925,8 @@ public nonisolated struct Agentaccess_V1_AuthRequestRecord: Sendable {
 
   public var attempt: UInt32 = 0
 
-  public var payload: Agentaccess_V1_EncryptedEnvelope {
-    get {_payload ?? Agentaccess_V1_EncryptedEnvelope()}
+  public var payload: Agentaccess_V1_SealedEnvelope {
+    get {_payload ?? Agentaccess_V1_SealedEnvelope()}
     set {_payload = newValue}
   }
   /// Returns true if `payload` has been explicitly set.
@@ -928,7 +948,7 @@ public nonisolated struct Agentaccess_V1_AuthRequestRecord: Sendable {
   public init() {}
 
   fileprivate var _activeDeviceID: String? = nil
-  fileprivate var _payload: Agentaccess_V1_EncryptedEnvelope? = nil
+  fileprivate var _payload: Agentaccess_V1_SealedEnvelope? = nil
   fileprivate var _snoozeUntil: Int64? = nil
 }
 
@@ -941,8 +961,8 @@ public nonisolated struct Agentaccess_V1_CreateRequestRequest: Sendable {
   public var id: String = String()
 
   /// Encrypted RequestPayload.
-  public var payload: Agentaccess_V1_EncryptedEnvelope {
-    get {_payload ?? Agentaccess_V1_EncryptedEnvelope()}
+  public var payload: Agentaccess_V1_SealedEnvelope {
+    get {_payload ?? Agentaccess_V1_SealedEnvelope()}
     set {_payload = newValue}
   }
   /// Returns true if `payload` has been explicitly set.
@@ -954,7 +974,7 @@ public nonisolated struct Agentaccess_V1_CreateRequestRequest: Sendable {
 
   public init() {}
 
-  fileprivate var _payload: Agentaccess_V1_EncryptedEnvelope? = nil
+  fileprivate var _payload: Agentaccess_V1_SealedEnvelope? = nil
 }
 
 public nonisolated struct Agentaccess_V1_ListRequestsResponse: Sendable {
@@ -1505,6 +1525,46 @@ nonisolated extension Agentaccess_V1_EncryptedEnvelope: SwiftProtobuf.Message, S
   public static func ==(lhs: Agentaccess_V1_EncryptedEnvelope, rhs: Agentaccess_V1_EncryptedEnvelope) -> Bool {
     if lhs.version != rhs.version {return false}
     if lhs.seq != rhs.seq {return false}
+    if lhs.ciphertext != rhs.ciphertext {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_SealedEnvelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SealedEnvelope"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}salt\0\u{1}ciphertext\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.version) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.salt) }()
+      case 3: try { try decoder.decodeSingularBytesField(value: &self.ciphertext) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.version != 0 {
+      try visitor.visitSingularUInt32Field(value: self.version, fieldNumber: 1)
+    }
+    if !self.salt.isEmpty {
+      try visitor.visitSingularBytesField(value: self.salt, fieldNumber: 2)
+    }
+    if !self.ciphertext.isEmpty {
+      try visitor.visitSingularBytesField(value: self.ciphertext, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_SealedEnvelope, rhs: Agentaccess_V1_SealedEnvelope) -> Bool {
+    if lhs.version != rhs.version {return false}
+    if lhs.salt != rhs.salt {return false}
     if lhs.ciphertext != rhs.ciphertext {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true

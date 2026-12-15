@@ -207,7 +207,7 @@ func setupTestEnv(t *testing.T) (srv *Server, store *MemoryStore, clk *fakeClock
 	return
 }
 
-func dummyEnvelope(t *testing.T, hostKey []byte, reqID, hostID string) *pb.EncryptedEnvelope {
+func dummyEnvelope(t *testing.T, hostKey []byte, reqID, hostID string) *pb.SealedEnvelope {
 	t.Helper()
 	env, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
 		Command: []string{"gh", "auth", "login"},
@@ -1835,7 +1835,7 @@ func TestSchedulerSnoozeRaceDoesNotNotifyOrOverwriteSnooze(t *testing.T) {
 		TriggerAt:  now.Unix(),
 		EscalateAt: now.Add(5 * time.Minute).Unix(),
 		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
-		Payload:    &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Ciphertext: make([]byte, 16)},
+		Payload:    &pb.SealedEnvelope{Version: protocol.EnvelopeVersionV1, Salt: make([]byte, protocol.KeySize), Ciphertext: make([]byte, 16)},
 	}); err != nil {
 		t.Fatalf("CreateRequest: %v", err)
 	}

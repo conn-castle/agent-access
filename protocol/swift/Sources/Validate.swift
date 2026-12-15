@@ -23,80 +23,24 @@ public struct ProtocolValidationError: Error, LocalizedError, CustomStringConver
 }
 
 public enum StrictProtobuf {
-    /// Decodes a Protobuf wire payload, rejects duplicate or conflicting real
-    /// `oneof` arms in wire bytes, rejects any unknown fields recursively, and
-    /// runs an optional validator.
+    /// Decodes a Protobuf wire payload, rejects group wire types and duplicate
+    /// or conflicting real `oneof` arms in wire bytes, discards unknown optional
+    /// fields for standard Protobuf forward compatibility, and runs an optional
+    /// validator (which rejects missing required fields, unknown enum values,
+    /// and required `oneof`s with no known arm set).
     public static func decode<M: SwiftProtobuf.Message>(
         _ type: M.Type = M.self,
         from data: Data,
         validate: ((M) throws -> Void)? = nil
     ) throws -> M {
         try validateWireOneofs(data: data, messageName: M.protoMessageName)
-        let msg = try M(serializedBytes: data)
-        try checkNoUnknownFields(msg)
+        var options = BinaryDecodingOptions()
+        options.discardUnknownFields = true
+        let msg = try M(serializedBytes: data, options: options)
         if let validate {
             try validate(msg)
         }
         return msg
-    }
-
-    public static func checkNoUnknownFields<M: SwiftProtobuf.Message>(_ msg: M) throws {
-        var visitor = UnknownFieldsCheckingVisitor()
-        try msg.traverse(visitor: &visitor)
-    }
-}
-
-private struct UnknownFieldsCheckingVisitor: SwiftProtobuf.Visitor {
-    mutating func visitSingularDoubleField(value: Double, fieldNumber: Int) throws {}
-    mutating func visitSingularInt64Field(value: Int64, fieldNumber: Int) throws {}
-    mutating func visitSingularUInt64Field(value: UInt64, fieldNumber: Int) throws {}
-    mutating func visitSingularBoolField(value: Bool, fieldNumber: Int) throws {}
-    mutating func visitSingularStringField(value: String, fieldNumber: Int) throws {}
-    mutating func visitSingularBytesField(value: Data, fieldNumber: Int) throws {}
-    mutating func visitSingularEnumField<E: SwiftProtobuf.Enum>(value: E, fieldNumber: Int) throws {}
-
-    mutating func visitSingularMessageField<M: SwiftProtobuf.Message>(value: M, fieldNumber: Int) throws {
-        try value.traverse(visitor: &self)
-    }
-
-    mutating func visitMapField<KeyType, ValueType: SwiftProtobuf.MapValueType>(
-        fieldType: SwiftProtobuf._ProtobufMap<KeyType, ValueType>.Type,
-        value: SwiftProtobuf._ProtobufMap<KeyType, ValueType>.BaseType,
-        fieldNumber: Int
-    ) throws {}
-
-    mutating func visitMapField<KeyType, ValueType>(
-        fieldType: SwiftProtobuf._ProtobufEnumMap<KeyType, ValueType>.Type,
-        value: SwiftProtobuf._ProtobufEnumMap<KeyType, ValueType>.BaseType,
-        fieldNumber: Int
-    ) throws where ValueType.RawValue == Int {}
-
-    mutating func visitMapField<KeyType, ValueType>(
-        fieldType: SwiftProtobuf._ProtobufMessageMap<KeyType, ValueType>.Type,
-        value: SwiftProtobuf._ProtobufMessageMap<KeyType, ValueType>.BaseType,
-        fieldNumber: Int
-    ) throws {
-        for element in value.values {
-            try element.traverse(visitor: &self)
-        }
-    }
-
-    mutating func visitExtensionFields(fields: SwiftProtobuf.ExtensionFieldValueSet, start: Int, end: Int) throws {
-        throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
-    }
-
-    mutating func visitExtensionFieldsAsMessageSet(
-        fields: SwiftProtobuf.ExtensionFieldValueSet,
-        start: Int,
-        end: Int
-    ) throws {
-        throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
-    }
-
-    mutating func visitUnknown(bytes: Data) throws {
-        if !bytes.isEmpty {
-            throw ProtocolValidationError("unknown protobuf fields or variants are not permitted")
-        }
     }
 }
 
@@ -266,22 +210,24 @@ private func validateDevicePlatform(_ platform: Agentaccess_V1_DevicePlatform) t
 
 // MARK: - Validators (1:1 parity with protocol/validate.go)
 
-public func validateEncryptedEnvelope(
-    _ env: Agentaccess_V1_EncryptedEnvelope,
-    expectZeroSeq: Bool
-) throws {
-    try StrictProtobuf.checkNoUnknownFields(env)
+public func validateEncryptedEnvelope(_ env: Agentaccess_V1_EncryptedEnvelope) throws {
     guard env.version == ProtocolConstants.envelopeVersionV1 else {
         throw ProtocolValidationError("unsupported envelope version \(env.version)")
     }
-    if expectZeroSeq {
-        guard env.seq == 0 else {
-            throw ProtocolValidationError("expected envelope seq 0, got \(env.seq)")
-        }
-    } else {
-        guard env.seq >= 1 else {
-            throw ProtocolValidationError("envelope seq must be >= 1")
-        }
+    guard env.seq >= 1 else {
+        throw ProtocolValidationError("envelope seq must be >= 1")
+    }
+    guard env.ciphertext.count >= ProtocolConstants.aesGCMTagSize else {
+        throw ProtocolValidationError("envelope ciphertext is too short")
+    }
+}
+
+public func validateSealedEnvelope(_ env: Agentaccess_V1_SealedEnvelope) throws {
+    guard env.version == ProtocolConstants.envelopeVersionV1 else {
+        throw ProtocolValidationError("unsupported envelope version \(env.version)")
+    }
+    guard env.salt.count == ProtocolConstants.keySize else {
+        throw ProtocolValidationError("envelope salt must be \(ProtocolConstants.keySize) bytes")
     }
     guard env.ciphertext.count >= ProtocolConstants.aesGCMTagSize else {
         throw ProtocolValidationError("envelope ciphertext is too short")
@@ -289,7 +235,6 @@ public func validateEncryptedEnvelope(
 }
 
 public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
-    try StrictProtobuf.checkNoUnknownFields(p)
     guard !p.command.isEmpty else {
         throw ProtocolValidationError("command must contain at least one argument")
     }
@@ -342,7 +287,6 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
 }
 
 public func validatePairingSecretPayload(_ p: Agentaccess_V1_PairingSecretPayload) throws {
-    try StrictProtobuf.checkNoUnknownFields(p)
     try requireNonEmpty("host_id", p.hostID)
     guard p.hostKey.count == ProtocolConstants.keySize else {
         throw ProtocolValidationError("host_key must be \(ProtocolConstants.keySize) bytes, got \(p.hostKey.count)")
@@ -352,7 +296,6 @@ public func validatePairingSecretPayload(_ p: Agentaccess_V1_PairingSecretPayloa
 }
 
 public func validatePairingInitRequest(_ r: Agentaccess_V1_PairingInitRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("lookup_id", r.lookupID)
     guard r.hostEphemeralPub.count == ProtocolConstants.keySize else {
         throw ProtocolValidationError("host_ephemeral_pub must be \(ProtocolConstants.keySize) bytes")
@@ -364,7 +307,6 @@ public func validatePairingInitRequest(_ r: Agentaccess_V1_PairingInitRequest) t
 }
 
 public func validatePairingApproveRequest(_ r: Agentaccess_V1_PairingApproveRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("host_id", r.hostID)
     guard r.hpkeEnc.count == ProtocolConstants.keySize else {
         throw ProtocolValidationError("hpke_enc must be \(ProtocolConstants.keySize) bytes")
@@ -379,7 +321,6 @@ public func validatePairingApproveRequest(_ r: Agentaccess_V1_PairingApproveRequ
 }
 
 public func validateWireFrame(_ f: Agentaccess_V1_WireFrame) throws {
-    try StrictProtobuf.checkNoUnknownFields(f)
     try requireNonEmpty("request_id", f.requestID)
     guard f.attempt >= 1 else {
         throw ProtocolValidationError("attempt must be >= 1")
@@ -393,7 +334,7 @@ public func validateWireFrame(_ f: Agentaccess_V1_WireFrame) throws {
     guard f.hasEnvelope else {
         throw ProtocolValidationError("envelope is required")
     }
-    try validateEncryptedEnvelope(f.envelope, expectZeroSeq: false)
+    try validateEncryptedEnvelope(f.envelope)
     switch f.terminalOutcome {
     case .unspecified:
         break
@@ -416,7 +357,6 @@ public func validateSessionFrame(
     _ f: Agentaccess_V1_SessionFrame,
     dir: Agentaccess_V1_FrameDirection
 ) throws {
-    try StrictProtobuf.checkNoUnknownFields(f)
     switch dir {
     case .appToHost:
         switch f.payload {
@@ -481,7 +421,6 @@ public func validateFrameOutcome(
 }
 
 public func validateCapturedURL(_ u: Agentaccess_V1_CapturedURL) throws {
-    try StrictProtobuf.checkNoUnknownFields(u)
     guard let parsed = URL(string: u.url),
           let scheme = parsed.scheme?.lowercased(),
           (scheme == "http" || scheme == "https"),
@@ -495,7 +434,6 @@ public func validateCapturedURL(_ u: Agentaccess_V1_CapturedURL) throws {
 }
 
 public func validateLoopbackHTTPRequest(_ r: Agentaccess_V1_LoopbackHTTPRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("correlation_id", r.correlationID)
     guard r.port >= 1 && r.port <= 65535 else {
         throw ProtocolValidationError("loopback port must be 1..65535, got \(r.port)")
@@ -511,7 +449,6 @@ public func validateLoopbackHTTPRequest(_ r: Agentaccess_V1_LoopbackHTTPRequest)
 }
 
 public func validateLoopbackHTTPResponse(_ r: Agentaccess_V1_LoopbackHTTPResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("correlation_id", r.correlationID)
     if r.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (r.statusCode < 100 || r.statusCode > 599) {
         throw ProtocolValidationError("status_code must be 100..599 when error_message is empty, got \(r.statusCode)")
@@ -522,35 +459,30 @@ public func validateLoopbackHTTPResponse(_ r: Agentaccess_V1_LoopbackHTTPRespons
 }
 
 public func validateCreateRequest(_ r: Agentaccess_V1_CreateRequestRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("id", r.id)
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
-    try validateEncryptedEnvelope(r.payload, expectZeroSeq: true)
+    try validateSealedEnvelope(r.payload)
 }
 
 public func validateReadyRequest(_ r: Agentaccess_V1_ReadyRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("device_id", r.deviceID)
 }
 
 public func validateSnoozeRequest(_ r: Agentaccess_V1_SnoozeRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     guard r.durationSeconds >= 1 else {
         throw ProtocolValidationError("duration_seconds must be >= 1")
     }
 }
 
 public func validateRegisterAccountKeyRequest(_ r: Agentaccess_V1_RegisterAccountKeyRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     guard isLowerHex64(r.keyID) else {
         throw ProtocolValidationError("key_id must be 64 lowercase hex characters")
     }
 }
 
 public func validateRegisterDeviceRequest(_ r: Agentaccess_V1_RegisterDeviceRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("name", r.name)
     try validateDevicePlatform(r.platform)
     if r.hasApnsToken {
@@ -559,7 +491,6 @@ public func validateRegisterDeviceRequest(_ r: Agentaccess_V1_RegisterDeviceRequ
 }
 
 public func validateUpdatePresenceRequest(_ r: Agentaccess_V1_UpdatePresenceRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     switch r.status {
     case .onlineUnlocked, .locked, .sleeping, .offline:
         break
@@ -572,7 +503,6 @@ public func validateUpdatePresenceRequest(_ r: Agentaccess_V1_UpdatePresenceRequ
 }
 
 public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("id", r.id)
     try requireNonEmpty("user_id", r.userID)
     try requireNonEmpty("host_id", r.hostID)
@@ -607,11 +537,10 @@ public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) thr
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
-    try validateEncryptedEnvelope(r.payload, expectZeroSeq: true)
+    try validateSealedEnvelope(r.payload)
 }
 
 public func validateErrorResponse(_ r: Agentaccess_V1_ErrorResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     switch r.code {
     case .serviceUnreachable,
          .subscriptionInactive,
@@ -630,7 +559,6 @@ public func validateErrorResponse(_ r: Agentaccess_V1_ErrorResponse) throws {
 }
 
 public func validatePairingInitResponse(_ r: Agentaccess_V1_PairingInitResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("lookup_id", r.lookupID)
     try requireNonEmpty("poll_token", r.pollToken)
     guard r.expiresAt > 0 else {
@@ -639,7 +567,6 @@ public func validatePairingInitResponse(_ r: Agentaccess_V1_PairingInitResponse)
 }
 
 public func validatePairingSessionView(_ r: Agentaccess_V1_PairingSessionView) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("lookup_id", r.lookupID)
     guard r.hostEphemeralPub.count == ProtocolConstants.keySize else {
         throw ProtocolValidationError("host_ephemeral_pub must be \(ProtocolConstants.keySize) bytes")
@@ -654,7 +581,6 @@ public func validatePairingSessionView(_ r: Agentaccess_V1_PairingSessionView) t
 }
 
 public func validatePairingApproveResponse(_ r: Agentaccess_V1_PairingApproveResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     guard r.hasHost else {
         throw ProtocolValidationError("host record is required")
     }
@@ -662,7 +588,6 @@ public func validatePairingApproveResponse(_ r: Agentaccess_V1_PairingApproveRes
 }
 
 public func validatePairingPollResponse(_ r: Agentaccess_V1_PairingPollResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     if !r.approved {
         guard r.hostID.isEmpty && r.hpkeEnc.isEmpty && r.hpkeCiphertext.isEmpty else {
             throw ProtocolValidationError("unapproved pairing poll response must not contain approval credentials")
@@ -679,7 +604,6 @@ public func validatePairingPollResponse(_ r: Agentaccess_V1_PairingPollResponse)
 }
 
 public func validateListRequestsResponse(_ r: Agentaccess_V1_ListRequestsResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     for (i, req) in r.requests.enumerated() {
         do {
             try validateAuthRequestRecord(req)
@@ -690,7 +614,6 @@ public func validateListRequestsResponse(_ r: Agentaccess_V1_ListRequestsRespons
 }
 
 public func validateReadyResponse(_ r: Agentaccess_V1_ReadyResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     guard r.hasRequest else {
         throw ProtocolValidationError("auth request record is required")
     }
@@ -698,7 +621,6 @@ public func validateReadyResponse(_ r: Agentaccess_V1_ReadyResponse) throws {
 }
 
 public func validateDeviceRecord(_ d: Agentaccess_V1_DeviceRecord) throws {
-    try StrictProtobuf.checkNoUnknownFields(d)
     try requireNonEmpty("id", d.id)
     try requireNonEmpty("name", d.name)
     try validateDevicePlatform(d.platform)
@@ -708,7 +630,6 @@ public func validateDeviceRecord(_ d: Agentaccess_V1_DeviceRecord) throws {
 }
 
 public func validateHostRecord(_ h: Agentaccess_V1_HostRecord) throws {
-    try StrictProtobuf.checkNoUnknownFields(h)
     try requireNonEmpty("id", h.id)
     try requireNonEmpty("name", h.name)
     guard h.createdAt > 0 else {
@@ -717,7 +638,6 @@ public func validateHostRecord(_ h: Agentaccess_V1_HostRecord) throws {
 }
 
 public func validateRegisterDeviceResponse(_ r: Agentaccess_V1_RegisterDeviceResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     guard r.hasDevice else {
         throw ProtocolValidationError("device record is required")
     }
@@ -726,7 +646,6 @@ public func validateRegisterDeviceResponse(_ r: Agentaccess_V1_RegisterDeviceRes
 }
 
 public func validateListDevicesResponse(_ r: Agentaccess_V1_ListDevicesResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     for (i, d) in r.devices.enumerated() {
         do {
             try validateDeviceRecord(d)
@@ -744,7 +663,6 @@ public func validateListDevicesResponse(_ r: Agentaccess_V1_ListDevicesResponse)
 }
 
 public func validateEntitlementStatus(_ e: Agentaccess_V1_EntitlementStatus) throws {
-    try StrictProtobuf.checkNoUnknownFields(e)
     guard e.entitledUntil >= 0 else {
         throw ProtocolValidationError("entitled_until must be >= 0")
     }
@@ -756,14 +674,12 @@ public func validateEntitlementStatus(_ e: Agentaccess_V1_EntitlementStatus) thr
 }
 
 public func validateAppleAuthRequest(_ r: Agentaccess_V1_AppleAuthRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("identity_token", r.identityToken)
     try requireNonEmpty("device_name", r.deviceName)
     try validateDevicePlatform(r.platform)
 }
 
 public func validateAppleAuthResponse(_ r: Agentaccess_V1_AppleAuthResponse) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("user_id", r.userID)
     guard r.hasDevice else {
         throw ProtocolValidationError("device record is required")
@@ -777,17 +693,14 @@ public func validateAppleAuthResponse(_ r: Agentaccess_V1_AppleAuthResponse) thr
 }
 
 public func validateUpdateAPNsTokenRequest(_ r: Agentaccess_V1_UpdateAPNsTokenRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("apns_token", r.apnsToken)
 }
 
 public func validateVerifyAppStoreTransactionRequest(_ r: Agentaccess_V1_VerifyAppStoreTransactionRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("signed_transaction_jws", r.signedTransactionJws)
 }
 
 public func validateDeleteAccountRequest(_ r: Agentaccess_V1_DeleteAccountRequest) throws {
-    try StrictProtobuf.checkNoUnknownFields(r)
     try requireNonEmpty("authorization_code", r.authorizationCode)
 }
 

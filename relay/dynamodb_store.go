@@ -239,7 +239,7 @@ type ddbRequestItem struct {
 	ReadyAtNS         int64   `dynamodbav:"ready_at_ns,omitempty"`
 	PayloadPresent    bool    `dynamodbav:"payload_present,omitempty"`
 	PayloadVersion    uint32  `dynamodbav:"payload_version,omitempty"`
-	PayloadSeq        uint64  `dynamodbav:"payload_seq,omitempty"`
+	PayloadSalt       []byte  `dynamodbav:"payload_salt,omitempty"`
 	PayloadCiphertext []byte  `dynamodbav:"payload_ciphertext,omitempty"`
 }
 
@@ -462,7 +462,7 @@ func requestToDDBItem(rec *pb.AuthRequestRecord) *ddbRequestItem {
 	if rec.Payload != nil {
 		item.PayloadPresent = true
 		item.PayloadVersion = rec.Payload.Version
-		item.PayloadSeq = rec.Payload.Seq
+		item.PayloadSalt = bytes.Clone(rec.Payload.Salt)
 		item.PayloadCiphertext = bytes.Clone(rec.Payload.Ciphertext)
 	}
 	return item
@@ -489,9 +489,9 @@ func (item *ddbRequestItem) toAuthRequestRecord() *pb.AuthRequestRecord {
 		rec.SnoozeUntil = &v
 	}
 	if item.PayloadPresent {
-		rec.Payload = &pb.EncryptedEnvelope{
+		rec.Payload = &pb.SealedEnvelope{
 			Version:    item.PayloadVersion,
-			Seq:        item.PayloadSeq,
+			Salt:       bytes.Clone(item.PayloadSalt),
 			Ciphertext: bytes.Clone(item.PayloadCiphertext),
 		}
 	}

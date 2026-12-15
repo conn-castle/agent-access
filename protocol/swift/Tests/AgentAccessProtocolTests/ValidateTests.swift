@@ -3,10 +3,18 @@ import SwiftProtobuf
 import Testing
 @testable import AgentAccessProtocol
 
-private func makeZeroSeqEnvelope() -> Agentaccess_V1_EncryptedEnvelope {
+private func makeSessionEnvelope(seq: UInt64 = 1) -> Agentaccess_V1_EncryptedEnvelope {
     var env = Agentaccess_V1_EncryptedEnvelope()
     env.version = ProtocolConstants.envelopeVersionV1
-    env.seq = 0
+    env.seq = seq
+    env.ciphertext = Data(repeating: 0xCD, count: ProtocolConstants.aesGCMTagSize + 8)
+    return env
+}
+
+private func makeSealedEnvelope() -> Agentaccess_V1_SealedEnvelope {
+    var env = Agentaccess_V1_SealedEnvelope()
+    env.version = ProtocolConstants.envelopeVersionV1
+    env.salt = Data(repeating: 0x5A, count: ProtocolConstants.keySize)
     env.ciphertext = Data(repeating: 0xCD, count: ProtocolConstants.aesGCMTagSize + 8)
     return env
 }
@@ -97,27 +105,31 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     }
 }
 
-@Test func strictProtobufRejectsUnknownAndConflictingOneofs() throws {
+@Test func strictProtobufForwardCompatAndConflictingOneofs() throws {
     let valid = makeValidRequestPayload()
     let raw = try valid.serializedData()
     let decoded = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: raw, validate: validateRequestPayload)
     #expect(decoded == valid)
 
-    // Top-level unknown field
+    // Top-level and nested unknown optional fields are discarded on decode.
     var unknownField = Data()
-    appendLengthDelimited(fieldNumber: 99, payload: Data("unexpected".utf8), to: &unknownField)
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: raw + unknownField, validate: validateRequestPayload)
-    }
+    appendLengthDelimited(fieldNumber: 99, payload: Data("future-optional".utf8), to: &unknownField)
+    let decodedTop = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: raw + unknownField, validate: validateRequestPayload)
+    #expect(decodedTop == valid)
 
-    // Nested unknown field inside Project
     var baseNoProj = valid
     baseNoProj.clearProject()
     var nestedRaw = try baseNoProj.serializedData()
     let projRaw = try valid.project.serializedData()
     appendLengthDelimited(fieldNumber: 3, payload: projRaw + unknownField, to: &nestedRaw)
+    let decodedNested = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: nestedRaw, validate: validateRequestPayload)
+    #expect(decodedNested == valid)
+
+    // Unknown-only SessionFrame (no known oneof arm) is still rejected.
     #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: nestedRaw, validate: validateRequestPayload)
+        _ = try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: unknownField) {
+            try validateSessionFrame($0, dir: .hostToApp)
+        }
     }
 
     // Duplicate/conflicting oneof on SessionFrame
@@ -203,8 +215,14 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     let hostNonce = Data(repeating: 0xAA, count: 32)
     let appNonce = Data(repeating: 0xBB, count: 32)
 
-    var env = makeZeroSeqEnvelope()
-    env.seq = 1
+    let sealed = makeSealedEnvelope()
+    try validateSealedEnvelope(sealed)
+    var badSalt = sealed
+    badSalt.salt = Data(repeating: 0x01, count: ProtocolConstants.keySize - 1)
+    #expect(throws: Error.self) { try validateSealedEnvelope(badSalt) }
+    #expect(throws: Error.self) { try validateEncryptedEnvelope(makeSessionEnvelope(seq: 0)) }
+
+    let env = makeSessionEnvelope(seq: 1)
 
     var wf = Agentaccess_V1_WireFrame()
     wf.requestID = "req-1"
@@ -297,13 +315,12 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     inactiveNegative.entitledUntil = -10
     #expect(throws: Error.self) { try validateEntitlementStatus(inactiveNegative) }
 
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_EntitlementStatus.self,
-            from: activeRaw + unknownField,
-            validate: validateEntitlementStatus
-        )
-    }
+    let fwdEnt = try StrictProtobuf.decode(
+        Agentaccess_V1_EntitlementStatus.self,
+        from: activeRaw + unknownField,
+        validate: validateEntitlementStatus
+    )
+    #expect(fwdEnt.active == active.active && fwdEnt.entitledUntil == active.entitledUntil)
 
     // 2. AppleAuthRequest
     for platform in [Agentaccess_V1_DevicePlatform.macos, .ios, .ipados] {
@@ -348,19 +365,6 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
         _ = try StrictProtobuf.decode(
             Agentaccess_V1_AppleAuthRequest.self,
             from: unknownEnumRaw,
-            validate: validateAppleAuthRequest
-        )
-    }
-
-    var validAppleReq = Agentaccess_V1_AppleAuthRequest()
-    validAppleReq.identityToken = "tok"
-    validAppleReq.deviceName = "Mac"
-    validAppleReq.platform = .macos
-    let validAppleReqRaw = try validAppleReq.serializedData()
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_AppleAuthRequest.self,
-            from: validAppleReqRaw + unknownField,
             validate: validateAppleAuthRequest
         )
     }
@@ -418,14 +422,6 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     badEntitlementResp.entitlement = activeZero
     #expect(throws: Error.self) { try validateAppleAuthResponse(badEntitlementResp) }
 
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_AppleAuthResponse.self,
-            from: respRaw + unknownField,
-            validate: validateAppleAuthResponse
-        )
-    }
-
     // 4. UpdateAPNsTokenRequest
     var apnsReq = Agentaccess_V1_UpdateAPNsTokenRequest()
     apnsReq.apnsToken = "deadbeef"
@@ -440,13 +436,6 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     var emptyAPNs = Agentaccess_V1_UpdateAPNsTokenRequest()
     emptyAPNs.apnsToken = "  "
     #expect(throws: Error.self) { try validateUpdateAPNsTokenRequest(emptyAPNs) }
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_UpdateAPNsTokenRequest.self,
-            from: apnsRaw + unknownField,
-            validate: validateUpdateAPNsTokenRequest
-        )
-    }
 
     // 5. VerifyAppStoreTransactionRequest
     var verifyReq = Agentaccess_V1_VerifyAppStoreTransactionRequest()
@@ -462,13 +451,6 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     var emptyVerify = Agentaccess_V1_VerifyAppStoreTransactionRequest()
     emptyVerify.signedTransactionJws = ""
     #expect(throws: Error.self) { try validateVerifyAppStoreTransactionRequest(emptyVerify) }
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_VerifyAppStoreTransactionRequest.self,
-            from: verifyRaw + unknownField,
-            validate: validateVerifyAppStoreTransactionRequest
-        )
-    }
 
     // 6. DeleteAccountRequest
     var delReq = Agentaccess_V1_DeleteAccountRequest()
@@ -484,11 +466,4 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     var emptyDel = Agentaccess_V1_DeleteAccountRequest()
     emptyDel.authorizationCode = "\n"
     #expect(throws: Error.self) { try validateDeleteAccountRequest(emptyDel) }
-    #expect(throws: Error.self) {
-        _ = try StrictProtobuf.decode(
-            Agentaccess_V1_DeleteAccountRequest.self,
-            from: delRaw + unknownField,
-            validate: validateDeleteAccountRequest
-        )
-    }
 }

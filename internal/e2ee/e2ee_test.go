@@ -209,8 +209,20 @@ func TestRequestPayloadSealOpenAndAADBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SealRequestPayload: %v", err)
 	}
+	if len(env.Salt) != KeySize {
+		t.Fatalf("expected %d-byte salt, got %d", KeySize, len(env.Salt))
+	}
 	if bytes.Contains(env.Ciphertext, []byte("gh")) || bytes.Contains(env.Ciphertext, []byte("Push branch")) {
 		t.Fatal("ciphertext leaked plaintext")
+	}
+
+	// Re-sealing the same request uses a fresh salt and produces distinct ciphertext.
+	env2, err := SealRequestPayload(hostKey, "req-1", "host-1", payload)
+	if err != nil {
+		t.Fatalf("second SealRequestPayload: %v", err)
+	}
+	if bytes.Equal(env.Salt, env2.Salt) || bytes.Equal(env.Ciphertext, env2.Ciphertext) {
+		t.Fatal("expected distinct salt and ciphertext on repeated seal")
 	}
 
 	decoded, err := OpenRequestPayload(hostKey, "req-1", "host-1", env)
@@ -221,7 +233,7 @@ func TestRequestPayloadSealOpenAndAADBinding(t *testing.T) {
 		t.Fatalf("decoded payload mismatch:\ngot:  %v\nwant: %v", decoded, payload)
 	}
 
-	// Wrong host key, wrong request_id, wrong host_id must all fail.
+	// Wrong host key, wrong request_id, wrong host_id, wrong purpose, and tampered salt must all fail.
 	if _, err := OpenRequestPayload(otherHostKey, "req-1", "host-1", env); err == nil {
 		t.Fatal("expected wrong host key to fail")
 	}
@@ -231,6 +243,15 @@ func TestRequestPayloadSealOpenAndAADBinding(t *testing.T) {
 	if _, err := OpenRequestPayload(hostKey, "req-1", "host-2", env); err == nil {
 		t.Fatal("expected wrong host_id AAD to fail")
 	}
+	if _, err := OpenStandalone(hostKey, "other-purpose", "req-1", "host-1", env); err == nil {
+		t.Fatal("expected wrong purpose to fail")
+	}
+	tampered := proto.Clone(env).(*pb.SealedEnvelope)
+	tampered.Salt[0] ^= 0xff
+	if _, err := OpenRequestPayload(hostKey, "req-1", "host-1", tampered); err == nil {
+		t.Fatal("expected tampered salt to fail")
+	}
+
 }
 
 func TestSessionCipherMonotonicNoncesDirectionsAndAttempts(t *testing.T) {

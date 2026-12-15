@@ -176,16 +176,16 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 	}
 	secretBytes := mustMarshal(secret)
 
-	// 4. Construct shared negative wire fixtures and assert BOTH Go and Swift reject every one.
+	// 4. Construct shared forward-compat and negative wire fixtures for Go/Swift parity.
 	var unkField []byte
 	unkField = protowire.AppendTag(unkField, 99, protowire.BytesType)
-	unkField = protowire.AppendString(unkField, "unexpected-field")
+	unkField = protowire.AppendString(unkField, "future-optional-field")
 
-	badReqUnknown := append(append([]byte{}, reqPlain...), unkField...)
+	fwdReqUnknown := append(append([]byte{}, reqPlain...), unkField...)
 
 	reqNested := proto.Clone(reqPayload).(*pb.RequestPayload)
 	reqNested.Project.ProtoReflect().SetUnknown(unkField)
-	badReqNestedUnknown := mustMarshal(reqNested)
+	fwdReqNestedUnknown := mustMarshal(reqNested)
 
 	reqMissingProj := proto.Clone(reqPayload).(*pb.RequestPayload)
 	reqMissingProj.Project = nil
@@ -216,8 +216,8 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 	badReqConflictingProjectOneof = protowire.AppendTag(badReqConflictingProjectOneof, 3, protowire.BytesType)
 	badReqConflictingProjectOneof = protowire.AppendBytes(badReqConflictingProjectOneof, projArm2)
 
-	// SessionFrame negative fixtures
-	badFrameUnknown := append(append([]byte{}, hostPlain1...), unkField...)
+	// SessionFrame negative fixtures (unknown oneof variant only, with no known payload arm)
+	badFrameUnknownVariant := append([]byte{}, unkField...)
 	badFrameEmpty := mustMarshal(&pb.SessionFrame{})
 	badFrameConflictingOneof := append(append([]byte{}, appPlain1...), appPlain2...)
 	badFrameDuplicateOneof := append(append([]byte{}, appPlain2...), appPlain2...)
@@ -278,20 +278,29 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 		AppNonce:  []byte{1},
 	})
 
+	// Verify Go accepts forward-compatible additive optional fields.
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"fwd_req_unknown", fwdReqUnknown},
+		{"fwd_req_nested_unknown", fwdReqNestedUnknown},
+	} {
+		var decoded pb.RequestPayload
+		if err := protocol.UnmarshalStrict(tc.raw, &decoded, protocol.ValidateRequestPayload); err != nil {
+			t.Fatalf("Go rejected forward-compat fixture %s: %v", tc.name, err)
+		}
+		if decoded.Reason != reqPayload.Reason || decoded.HostName != reqPayload.HostName {
+			t.Fatalf("Go forward-compat fixture %s decoded mismatch", tc.name)
+		}
+	}
+
 	// Verify Go rejects every single shared negative wire fixture before running Swift.
 	for _, tc := range []struct {
 		name string
 		raw  []byte
 		fn   func([]byte) error
 	}{
-		{"bad_req_unknown", badReqUnknown, func(b []byte) error {
-			var m pb.RequestPayload
-			return protocol.UnmarshalStrict(b, &m, protocol.ValidateRequestPayload)
-		}},
-		{"bad_req_nested_unknown", badReqNestedUnknown, func(b []byte) error {
-			var m pb.RequestPayload
-			return protocol.UnmarshalStrict(b, &m, protocol.ValidateRequestPayload)
-		}},
 		{"bad_req_missing_project", badReqMissingProject, func(b []byte) error {
 			var m pb.RequestPayload
 			return protocol.UnmarshalStrict(b, &m, protocol.ValidateRequestPayload)
@@ -312,7 +321,7 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 			var m pb.RequestPayload
 			return protocol.UnmarshalStrict(b, &m, protocol.ValidateRequestPayload)
 		}},
-		{"bad_frame_unknown", badFrameUnknown, func(b []byte) error {
+		{"bad_frame_unknown_variant", badFrameUnknownVariant, func(b []byte) error {
 			var m pb.SessionFrame
 			return protocol.UnmarshalStrict(b, &m, func(f *pb.SessionFrame) error {
 				return protocol.ValidateSessionFrame(f, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP)
@@ -408,14 +417,14 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 		"pub_mac_2":                         hex.EncodeToString(hostSession2.PubMAC),
 		"enc_2":                             hex.EncodeToString(enc2),
 		"ct_2":                              hex.EncodeToString(ct2),
-		"bad_req_unknown":                   hex.EncodeToString(badReqUnknown),
-		"bad_req_nested_unknown":            hex.EncodeToString(badReqNestedUnknown),
+		"fwd_req_unknown":                   hex.EncodeToString(fwdReqUnknown),
+		"fwd_req_nested_unknown":            hex.EncodeToString(fwdReqNestedUnknown),
 		"bad_req_missing_project":           hex.EncodeToString(badReqMissingProject),
 		"bad_req_reason_500_graphemes":      hex.EncodeToString(badReqReason500Graphemes),
 		"bad_req_reason_251_graphemes":      hex.EncodeToString(badReqReason251Graphemes),
 		"bad_req_account_61_graphemes":      hex.EncodeToString(badReqAccount61Graphemes),
 		"bad_req_conflicting_project_oneof": hex.EncodeToString(badReqConflictingProjectOneof),
-		"bad_frame_unknown":                 hex.EncodeToString(badFrameUnknown),
+		"bad_frame_unknown_variant":         hex.EncodeToString(badFrameUnknownVariant),
 		"bad_frame_empty":                   hex.EncodeToString(badFrameEmpty),
 		"bad_frame_conflicting_oneof":       hex.EncodeToString(badFrameConflictingOneof),
 		"bad_frame_duplicate_oneof":         hex.EncodeToString(badFrameDuplicateOneof),
@@ -477,10 +486,8 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode swift_req_env: %v", err)
 	}
-	var swiftReqEnv pb.EncryptedEnvelope
-	if err := protocol.UnmarshalStrict(swiftReqEnvBytes, &swiftReqEnv, func(e *pb.EncryptedEnvelope) error {
-		return protocol.ValidateEncryptedEnvelope(e, true)
-	}); err != nil {
+	var swiftReqEnv pb.SealedEnvelope
+	if err := protocol.UnmarshalStrict(swiftReqEnvBytes, &swiftReqEnv, protocol.ValidateSealedEnvelope); err != nil {
 		t.Fatalf("unmarshal swift_req_env: %v", err)
 	}
 	openedSwiftReq, err := OpenRequestPayload(expectedHostKey, reqID, hostID, &swiftReqEnv)

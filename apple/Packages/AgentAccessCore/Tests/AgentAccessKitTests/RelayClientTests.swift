@@ -182,39 +182,34 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
     #expect(await tracker.targetCalled == false)
 }
 
-@Test func relayClientRejectsUnknownProtobufFieldsAndInvalidPayloads() async throws {
+@Test func relayClientAllowsUnknownOptionalFieldsAndRejectsInvalidPayloads() async throws {
     let host = "strict-proto.agent-access.invalid"
-    defer { MockURLProtocol.unregister(host: host) }
-
-    MockURLProtocol.register(host: host) { request in
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer dev-tok")
-        #expect(request.value(forHTTPHeaderField: "Accept") == ProtocolConstants.contentTypeProtobuf)
-
-        var listResp = Agentaccess_V1_ListDevicesResponse()
-        var dev = Agentaccess_V1_DeviceRecord()
-        dev.id = "dev-1"
-        dev.name = "MacBook"
-        dev.platform = .macos
-        dev.createdAt = 100
-        listResp.devices = [dev]
-
-        var bytes = try listResp.serializedData()
-        // Append unknown field tag 99 (wire type 2, length 3, "foo")
-        bytes.append(contentsOf: [0x9A, 0x06, 0x03, 0x66, 0x6F, 0x6F])
-
-        let resp = HTTPURLResponse(
-            url: request.url!,
-            statusCode: 200,
-            httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": ProtocolConstants.contentTypeProtobuf]
-        )!
-        return (resp, bytes)
+    let badHost = "bad-enum.agent-access.invalid"
+    defer {
+        MockURLProtocol.unregister(host: host)
+        MockURLProtocol.unregister(host: badHost)
     }
 
-    let client = try makeMockClient(host: host)
+    for (targetHost, platform) in [(host, Agentaccess_V1_DevicePlatform.macos), (badHost, .UNRECOGNIZED(99))] {
+        MockURLProtocol.register(host: targetHost) { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer dev-tok")
+            #expect(request.value(forHTTPHeaderField: "Accept") == ProtocolConstants.contentTypeProtobuf)
+            var dev = Agentaccess_V1_DeviceRecord()
+            dev.id = "dev-1"; dev.name = "MacBook"; dev.platform = platform; dev.createdAt = 100
+            var listResp = Agentaccess_V1_ListDevicesResponse(); listResp.devices = [dev]
+            var bytes = try listResp.serializedData()
+            bytes.append(contentsOf: [0x9A, 0x06, 0x03, 0x66, 0x6F, 0x6F]) // unknown optional field #99
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": ProtocolConstants.contentTypeProtobuf])!
+            return (resp, bytes)
+        }
+    }
+
+    let list = try await makeMockClient(host: host).listDevices()
+    #expect(list.devices.map(\.id) == ["dev-1"])
+
     do {
-        _ = try await client.listDevices()
-        Issue.record("Expected unknown protobuf field to be rejected")
+        _ = try await makeMockClient(host: badHost).listDevices()
+        Issue.record("Expected unknown enum value to be rejected")
     } catch let error as RelayClientError {
         if case .protobufDecodeError = error {
             // Expected

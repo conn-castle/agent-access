@@ -69,10 +69,17 @@ message ErrorResponse {
   string message = 2;
 }
 
-// Opaque AES-256-GCM envelope stored or relayed without inspection.
+// Opaque AES-256-GCM envelope for sequenced live session frames.
 message EncryptedEnvelope {
   uint32 version = 1;   // Required: 1.
-  uint64 seq = 2;       // 0 for RequestPayload; strictly increasing >= 1 for session frames.
+  uint64 seq = 2;       // Strictly increasing >= 1 for live session frames.
+  bytes ciphertext = 3; // AES-256-GCM ciphertext + 16-byte authentication tag.
+}
+
+// Opaque AES-256-GCM envelope for standalone E2EE payloads.
+message SealedEnvelope {
+  uint32 version = 1;   // Required: 1.
+  bytes salt = 2;       // Required: 32 random bytes, fresh per seal.
   bytes ciphertext = 3; // AES-256-GCM ciphertext + 16-byte authentication tag.
 }
 
@@ -237,13 +244,13 @@ message AuthRequestRecord {
   int64 expires_at = 8;
   optional string active_device_id = 9;
   uint32 attempt = 10;
-  EncryptedEnvelope payload = 11;
+  SealedEnvelope payload = 11;
   optional int64 snooze_until = 12;
 }
 
 message CreateRequestRequest {
-  string id = 1;                  // Client-generated request UUID bound into payload AAD.
-  EncryptedEnvelope payload = 2;  // Encrypted RequestPayload.
+  string id = 1;               // Client-generated request UUID bound into payload AAD.
+  SealedEnvelope payload = 2;  // Encrypted RequestPayload.
 }
 
 message ListRequestsResponse {

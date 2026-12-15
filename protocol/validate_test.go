@@ -14,10 +14,10 @@ func strPtr(s string) *string { return &s }
 func u32Ptr(v uint32) *uint32 { return &v }
 func i64Ptr(v int64) *int64   { return &v }
 
-func validZeroSeqEnvelope() *pb.EncryptedEnvelope {
-	return &pb.EncryptedEnvelope{
+func validSealedEnvelope() *pb.SealedEnvelope {
+	return &pb.SealedEnvelope{
 		Version:    EnvelopeVersionV1,
-		Seq:        0,
+		Salt:       bytes.Repeat([]byte{0x5a}, KeySize),
 		Ciphertext: bytes.Repeat([]byte{0xcd}, AESGCMTagSize+8),
 	}
 }
@@ -32,7 +32,7 @@ func validAuthRequestRecord() *pb.AuthRequestRecord {
 		TriggerAt:  1000,
 		EscalateAt: 1300,
 		ExpiresAt:  87400,
-		Payload:    validZeroSeqEnvelope(),
+		Payload:    validSealedEnvelope(),
 	}
 }
 func validRequestPayload() *pb.RequestPayload {
@@ -125,43 +125,58 @@ func TestValidateRequestPayload(t *testing.T) {
 	}
 }
 
-func TestUnmarshalStrictRejectsUnknownFieldsAndVariants(t *testing.T) {
+func TestUnmarshalStrictForwardCompatAndUnknownVariants(t *testing.T) {
 	valid := validRequestPayload()
 	raw, err := proto.Marshal(valid)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 
-	// Clean round-trip succeeds.
-	var decoded pb.RequestPayload
-	if err := UnmarshalStrict(raw, &decoded, ValidateRequestPayload); err != nil {
-		t.Fatalf("expected strict unmarshal success, got %v", err)
+	var unk []byte
+	unk = protowire.AppendTag(unk, 99, protowire.BytesType)
+	unk = protowire.AppendString(unk, "future-optional-field")
+
+	// Top-level and nested unknown optional fields are discarded on decode (standard forward compat).
+	var decodedTop pb.RequestPayload
+	if err := UnmarshalStrict(append(append([]byte{}, raw...), unk...), &decodedTop, ValidateRequestPayload); err != nil {
+		t.Fatalf("expected unknown optional field to be ignored, got %v", err)
+	}
+	if !proto.Equal(&decodedTop, valid) {
+		t.Fatalf("expected discarded unknown field to match valid payload: got %+v", &decodedTop)
 	}
 
-	// Append unknown field tag 99 (simulates unknown variant or unexpected field).
-	var tampered []byte
-	tampered = append(tampered, raw...)
-	tampered = protowire.AppendTag(tampered, 99, protowire.BytesType)
-	tampered = protowire.AppendString(tampered, "unexpected-variant")
-
-	var bad pb.RequestPayload
-	if err := UnmarshalStrict(tampered, &bad, ValidateRequestPayload); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field/variant")
-	}
-
-	// Nested unknown field inside Project also rejected.
-	var nestedRaw []byte
-	nestedRaw = protowire.AppendTag(nestedRaw, 99, protowire.VarintType)
-	nestedRaw = protowire.AppendVarint(nestedRaw, 42)
 	p := validRequestPayload()
-	p.Project.ProtoReflect().SetUnknown(nestedRaw)
+	p.Project.ProtoReflect().SetUnknown(unk)
 	withNestedUnknown, err := proto.Marshal(p)
 	if err != nil {
 		t.Fatalf("marshal nested unknown: %v", err)
 	}
-	var badNested pb.RequestPayload
-	if err := UnmarshalStrict(withNestedUnknown, &badNested, ValidateRequestPayload); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject nested unknown field")
+	var decodedNested pb.RequestPayload
+	if err := UnmarshalStrict(withNestedUnknown, &decodedNested, ValidateRequestPayload); err != nil {
+		t.Fatalf("expected nested unknown optional field to be ignored, got %v", err)
+	}
+	if !proto.Equal(&decodedNested, valid) {
+		t.Fatalf("expected discarded nested unknown field to match valid payload")
+	}
+
+	// SessionFrame with a known arm plus an unknown optional field succeeds, while unknown-only fails.
+	knownFrameRaw, err := proto.Marshal(&pb.SessionFrame{
+		Payload: &pb.SessionFrame_TerminalOutput{TerminalOutput: &pb.TerminalOutput{Data: []byte("ok")}},
+	})
+	if err != nil {
+		t.Fatalf("marshal known frame: %v", err)
+	}
+	var okFrame pb.SessionFrame
+	if err := UnmarshalStrict(append(knownFrameRaw, unk...), &okFrame, func(f *pb.SessionFrame) error {
+		return ValidateSessionFrame(f, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP)
+	}); err != nil {
+		t.Fatalf("expected known SessionFrame + unknown optional field to succeed, got %v", err)
+	}
+	var badFrame pb.SessionFrame
+	if err := UnmarshalStrict(unk, &badFrame, func(f *pb.SessionFrame) error {
+		return ValidateSessionFrame(f, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP)
+	}); err == nil {
+		t.Fatal("expected UnmarshalStrict to reject SessionFrame with no known variant")
 	}
 }
 
@@ -702,7 +717,10 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 			r.SnoozeUntil = i64Ptr(0)
 		}},
 		{"nil payload", func(r *pb.AuthRequestRecord) { r.Payload = nil }},
-		{"non-zero payload seq", func(r *pb.AuthRequestRecord) { r.Payload.Seq = 1 }},
+		{"bad payload version", func(r *pb.AuthRequestRecord) { r.Payload.Version = 2 }},
+		{"short payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize-1) }},
+		{"long payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize+1) }},
+		{"short payload ciphertext", func(r *pb.AuthRequestRecord) { r.Payload.Ciphertext = make([]byte, AESGCMTagSize-1) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1200,40 +1218,13 @@ func TestValidatePhase2And3Messages(t *testing.T) {
 		}
 	}
 
-	// Strict unknown field rejection across new messages
+	// Unknown optional fields are ignored on wire decode (standard Protobuf forward compatibility).
 	var unk []byte
 	unk = protowire.AppendTag(unk, 99, protowire.BytesType)
 	unk = protowire.AppendString(unk, "unknown")
 
-	entRaw, _ := proto.Marshal(validEnt)
-	var badEnt pb.EntitlementStatus
-	if err := UnmarshalStrict(append(entRaw, unk...), &badEnt, ValidateEntitlementStatus); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in EntitlementStatus")
-	}
-
-	appleReqRaw, _ := proto.Marshal(&pb.AppleAuthRequest{IdentityToken: "t", DeviceName: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS})
-	var badAppleReq pb.AppleAuthRequest
-	if err := UnmarshalStrict(append(appleReqRaw, unk...), &badAppleReq, ValidateAppleAuthRequest); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in AppleAuthRequest")
-	}
-
-	var badAuthResp pb.AppleAuthResponse
-	if err := UnmarshalStrict(append(authRespRaw, unk...), &badAuthResp, ValidateAppleAuthResponse); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in AppleAuthResponse")
-	}
-
-	var badAPNs pb.UpdateAPNsTokenRequest
-	if err := UnmarshalStrict(append(apnsRaw, unk...), &badAPNs, ValidateUpdateAPNsTokenRequest); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in UpdateAPNsTokenRequest")
-	}
-
-	var badVerify pb.VerifyAppStoreTransactionRequest
-	if err := UnmarshalStrict(append(verifyRaw, unk...), &badVerify, ValidateVerifyAppStoreTransactionRequest); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in VerifyAppStoreTransactionRequest")
-	}
-
-	var badDel pb.DeleteAccountRequest
-	if err := UnmarshalStrict(append(delRaw, unk...), &badDel, ValidateDeleteAccountRequest); err == nil {
-		t.Fatal("expected UnmarshalStrict to reject unknown field in DeleteAccountRequest")
+	var fwdResp pb.AppleAuthResponse
+	if err := UnmarshalStrict(append(append([]byte{}, authRespRaw...), unk...), &fwdResp, ValidateAppleAuthResponse); err != nil {
+		t.Fatalf("expected unknown optional field on AppleAuthResponse to be ignored, got %v", err)
 	}
 }
