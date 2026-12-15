@@ -31,14 +31,9 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
-# Sign and notarize macOS CLI binaries when release credentials are present so
-# Gatekeeper never blocks released Darwin binaries.
-# Required release secrets:
-#   APPLE_DEVELOPER_ID_CERT, APPLE_DEVELOPER_ID_PASSWORD,
-#   APPLE_NOTARY_ISSUER_ID, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_KEY
 notarize:
   macos:
-    - enabled: '{{ isEnvSet "APPLE_DEVELOPER_ID_CERT" }}'
+    - enabled: '{{ not .IsSnapshot }}'
       ids:
         - agent-access
       sign:
@@ -49,17 +44,3 @@ notarize:
         key_id: "{{ .Env.APPLE_NOTARY_KEY_ID }}"
         key: "{{ .Env.APPLE_NOTARY_KEY }}"
         wait: true
-
-homebrew_casks:
-  - name: agent-access
-    repository:
-      owner: conn-castle
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    commit_author:
-      name: github-actions[bot]
-      email: 41898282+github-actions[bot]@users.noreply.github.com
-    homepage: "https://agent-access.dev"
-    description: "Hosted cross-device authentication relay CLI for AI agents"
-    binaries:
-      - agent-access

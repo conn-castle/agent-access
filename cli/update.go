@@ -77,7 +77,7 @@ var (
 	runtimeGOOS            = runtime.GOOS
 	runtimeGOARCH          = runtime.GOARCH
 	verifyDarwinCodeSignFn = verifyDarwinCodeSign
-	brewUpgradeCaskFn      = runBrewUpgradeCask
+	brewUpgradeFormulaFn   = runBrewUpgradeFormula
 	probeBinaryVersionFn   = probeBinaryVersion
 	reexecSelfFn           = reexecSelf
 )
@@ -247,7 +247,7 @@ func resolveUpgradeTarget(current semver.Version, latestRaw, minRaw string) (tar
 }
 
 func upgradeRequiredCLIError(targetVersion, detail string) *CLIError {
-	hint := "run `brew upgrade --cask conn-castle/tap/agent-access` (macOS) or download the latest release from https://github.com/conn-castle/agent-access/releases/latest"
+	hint := "run `brew upgrade --formula conn-castle/tap/agent-access` or download the latest release from https://github.com/conn-castle/agent-access/releases/latest"
 	if targetVersion != "" {
 		return &CLIError{
 			Code:     ErrCodeUpgradeRequired,
@@ -307,16 +307,12 @@ func acquireUpdateLock() (func(), error) {
 	}, nil
 }
 
+// Homebrew owns the versioned keg. Always probe and restart via its stable link.
 func homebrewLinkedBinaryPath(realPath string) (string, bool) {
-	if runtimeGOOS != "darwin" {
+	prefix, keg, ok := strings.Cut(realPath, "/Cellar/agent-access/")
+	if !ok || prefix == "" || !strings.HasSuffix(keg, "/bin/agent-access") {
 		return "", false
 	}
-	const marker = "/Caskroom/agent-access/"
-	idx := strings.Index(realPath, marker)
-	if idx <= 0 {
-		return "", false
-	}
-	prefix := realPath[:idx]
 	return filepath.Join(prefix, "bin", "agent-access"), true
 }
 
@@ -337,7 +333,7 @@ func performSelfUpdate(ctx context.Context, target semver.Version) (string, erro
 		if onDisk, err := probeBinaryVersionFn(ctx, linkedBin); err == nil && onDisk.Compare(target) >= 0 {
 			return linkedBin, nil
 		}
-		if err := brewUpgradeCaskFn(ctx); err != nil {
+		if err := brewUpgradeFormulaFn(ctx, filepath.Join(filepath.Dir(linkedBin), "brew")); err != nil {
 			return "", err
 		}
 		onDisk, err := probeBinaryVersionFn(ctx, linkedBin)
@@ -345,7 +341,7 @@ func performSelfUpdate(ctx context.Context, target semver.Version) (string, erro
 			return "", fmt.Errorf("verify Homebrew upgrade: %w", err)
 		}
 		if onDisk.Compare(target) < 0 {
-			return "", fmt.Errorf("Homebrew cask still at v%s (expected >= v%s)", onDisk.String(), target.String())
+			return "", fmt.Errorf("Homebrew formula still at v%s (expected >= v%s)", onDisk.String(), target.String())
 		}
 		return linkedBin, nil
 	}
@@ -361,11 +357,7 @@ func performSelfUpdate(ctx context.Context, target semver.Version) (string, erro
 	return exePath, nil
 }
 
-func runBrewUpgradeCask(ctx context.Context) error {
-	brewPath, err := exec.LookPath("brew")
-	if err != nil {
-		return fmt.Errorf("brew not found on PATH: %w", err)
-	}
+func runBrewUpgradeFormula(ctx context.Context, brewPath string) error {
 	env := append(os.Environ(), "HOMEBREW_NO_ENV_HINTS=1")
 
 	updCtx, cancelUpd := context.WithTimeout(ctx, 45*time.Second)
@@ -378,7 +370,7 @@ func runBrewUpgradeCask(ctx context.Context) error {
 
 	upgCtx, cancelUpg := context.WithTimeout(ctx, 60*time.Second)
 	defer cancelUpg()
-	upg := exec.CommandContext(upgCtx, brewPath, "upgrade", "--cask", "conn-castle/tap/agent-access")
+	upg := exec.CommandContext(upgCtx, brewPath, "upgrade", "--formula", "conn-castle/tap/agent-access")
 	upg.Env = env
 	if out, err := upg.CombinedOutput(); err != nil {
 		return fmt.Errorf("brew upgrade failed: %w (%s)", err, summarizeCommandOutput(out))

@@ -54,7 +54,7 @@ func saveUpdateHooks(t *testing.T) {
 	origGOOS := runtimeGOOS
 	origGOARCH := runtimeGOARCH
 	origCodeSign := verifyDarwinCodeSignFn
-	origBrew := brewUpgradeCaskFn
+	origBrew := brewUpgradeFormulaFn
 	origProbe := probeBinaryVersionFn
 	origReexec := reexecSelfFn
 	t.Cleanup(func() {
@@ -64,7 +64,7 @@ func saveUpdateHooks(t *testing.T) {
 		runtimeGOOS = origGOOS
 		runtimeGOARCH = origGOARCH
 		verifyDarwinCodeSignFn = origCodeSign
-		brewUpgradeCaskFn = origBrew
+		brewUpgradeFormulaFn = origBrew
 		probeBinaryVersionFn = origProbe
 		reexecSelfFn = origReexec
 	})
@@ -195,7 +195,29 @@ func TestStandaloneSelfUpdateRejectsChecksumMismatch(t *testing.T) {
 	}
 }
 
-func TestHomebrewCaskUpgradeUsesLinkedBinPath(t *testing.T) {
+func TestLinuxHomebrewUpgrade(t *testing.T) {
+	prefix := t.TempDir()
+	bin := filepath.Join(prefix, "bin")
+	if err := os.Mkdir(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	brew := filepath.Join(bin, "brew")
+	if err := os.WriteFile(brew, []byte("#!/bin/sh\necho \"$@\" >> \"$0.log\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	linked, ok := homebrewLinkedBinaryPath(filepath.Join(prefix, "Cellar/agent-access/1.0.0/bin/agent-access"))
+	if !ok || linked != filepath.Join(bin, "agent-access") {
+		t.Fatalf("unexpected link %q", linked)
+	}
+	if err := runBrewUpgradeFormula(t.Context(), brew); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(brew + ".log"); err != nil || string(got) != "update\nupgrade --formula conn-castle/tap/agent-access\n" {
+		t.Fatalf("unexpected brew commands %q: %v", got, err)
+	}
+}
+
+func TestHomebrewFormulaUpgradeUsesLinkedBinPath(t *testing.T) {
 	saveUpdateHooks(t)
 	t.Setenv(EnvConfigDir, t.TempDir())
 	t.Setenv(EnvNoAutoUpdate, "")
@@ -205,10 +227,14 @@ func TestHomebrewCaskUpgradeUsesLinkedBinPath(t *testing.T) {
 	runtimeGOOS = "darwin"
 	runtimeGOARCH = "arm64"
 	executablePathFn = func() (string, error) {
-		return "/opt/homebrew/Caskroom/agent-access/0.1.0/agent-access", nil
+		return "/opt/homebrew/Cellar/agent-access/0.1.0/bin/agent-access", nil
 	}
 	brewCalled := false
-	brewUpgradeCaskFn = func(context.Context) error {
+	brewUpgradeFormulaFn = func(_ context.Context, brewPath string) error {
+		// SSH and agent launches may not have brew on PATH.
+		if brewPath != "/opt/homebrew/bin/brew" {
+			t.Fatalf("expected the prefix's own brew, got %q", brewPath)
+		}
 		brewCalled = true
 		return nil
 	}
@@ -238,7 +264,7 @@ func TestHomebrewCaskUpgradeUsesLinkedBinPath(t *testing.T) {
 		t.Fatalf("ensureCLIUpToDate failed: %v", err)
 	}
 	if !brewCalled {
-		t.Fatalf("expected brewUpgradeCaskFn to be called")
+		t.Fatalf("expected brewUpgradeFormulaFn to be called")
 	}
 	if reexecPath != "/opt/homebrew/bin/agent-access" {
 		t.Fatalf("reexecPath = %q, want /opt/homebrew/bin/agent-access", reexecPath)
@@ -255,12 +281,12 @@ func TestReactive426TriggersUpgradeAndOptionalUpdateFailsOpen(t *testing.T) {
 	Version = "0.1.0"
 	runtimeGOOS = "darwin"
 	executablePathFn = func() (string, error) {
-		return "/opt/homebrew/Caskroom/agent-access/0.1.0/agent-access", nil
+		return "/opt/homebrew/Cellar/agent-access/0.1.0/bin/agent-access", nil
 	}
 	probeBinaryVersionFn = func(context.Context, string) (semver.Version, error) {
 		return semver.Version{Major: 0, Minor: 1, Patch: 0}, nil
 	}
-	brewUpgradeCaskFn = func(context.Context) error { return errors.New("tap lagging") }
+	brewUpgradeFormulaFn = func(context.Context, string) error { return errors.New("tap lagging") }
 
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"latest":"0.1.1","min":"0.1.0"}`))

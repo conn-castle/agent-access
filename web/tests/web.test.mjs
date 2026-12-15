@@ -490,7 +490,7 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
   const normalizedIndex = indexHtml.replace(/\s+/g, " ");
   for (const snippet of [
     "Apple silicon Mac",
-    "brew install --cask conn-castle/tap/agent-access",
+    "brew install conn-castle/tap/agent-access",
     "agent-access init",
     'href="/docs#install"',
     "$12/year",
@@ -507,10 +507,7 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
   ]) {
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
   }
-  assert.ok(
-    !normalizedIndex.includes("macOS Apple Silicon &amp; Linux"),
-    "index.html must not claim Homebrew Cask supports Linux",
-  );
+  assert.ok(!normalizedIndex.includes("brew install --cask"));
 
   const notFoundHtml = readWebFile("404.html");
   assert.ok(notFoundHtml.includes("Page Not Found"), "404.html missing Page Not Found heading");
@@ -522,7 +519,7 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
   for (const snippet of [
     "https://relay.agent-access.dev",
     "darwin/arm64",
-    "brew install --cask conn-castle/tap/agent-access",
+    "brew install conn-castle/tap/agent-access",
     "https://github.com/conn-castle/agent-access/releases/latest",
     "checksums.txt",
     "sha256sum -c checksums.txt --ignore-missing",
