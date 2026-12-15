@@ -484,7 +484,11 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                 Spacer()
 
                 Button("Stop", role: .destructive, action: onAbort)
+                    #if os(macOS)
+                    .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                    #else
                     .buttonStyle(.bordered)
+                    #endif
             }
         }
     }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// High-contrast primary button style that retains its accent fill even inside
+/// High-contrast primary button style that retains its fill even inside
 /// non-activating macOS floating panels where `.borderedProminent` desaturates to gray.
 public struct PrimaryActionButtonStyle: ButtonStyle {
     public var fullWidth: Bool
@@ -29,7 +29,7 @@ public struct PrimaryActionButtonStyle: ButtonStyle {
             .padding(.horizontal, compact ? 14 : 16)
             .padding(.vertical, compact ? 7 : 10)
             .frame(maxWidth: fullWidth ? .infinity : nil)
-            .background(shape.fill(Color.accentColor))
+            .background(shape.fill(configuration.role == .destructive ? Color.red : Color.accentColor))
             .opacity(!isEnabled ? 0.40 : (configuration.isPressed ? 0.85 : 1.0))
             .contentShape(shape)
     }
