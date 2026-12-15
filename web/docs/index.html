@@ -71,7 +71,10 @@
           </p>
           <h3>macOS (<code>darwin/arm64</code>)</h3>
           <p>Use Homebrew on an Apple silicon Mac.</p>
-          <pre><code>brew install --cask conn-castle/tap/agent-access
+          <p>Upgrading from the Cask? Run <code>brew update</code>, then
+            <code>brew uninstall --cask agent-access</code>, then install below.
+            Keep your pairing by omitting <code>--zap</code>.</p>
+          <pre><code>brew install conn-castle/tap/agent-access
 agent-access init</code></pre>
           <h3>Linux (<code>amd64</code> / <code>arm64</code>)</h3>
           <p>

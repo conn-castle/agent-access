@@ -14,8 +14,12 @@ Agent Access solves a recurring problem when running coding agents: short-lived 
 Install via Homebrew:
 
 ```bash
-brew install --cask conn-castle/tap/agent-access
+brew install conn-castle/tap/agent-access
 ```
+
+To move an existing Cask install, run `brew update`, then
+`brew uninstall --cask agent-access`, then the install command above. Keep
+your configuration and credentials by omitting `--zap`.
 
 Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.txt` are also published on [GitHub Releases](https://github.com/conn-castle/agent-access/releases). Install standalone binaries into a user-writable directory such as `~/.local/bin/agent-access` so automatic CLI updates work without `sudo`.
 
