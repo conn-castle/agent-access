@@ -366,6 +366,73 @@ private func findFreeLoopbackPort() throws -> UInt16 {
 }
 
 @MainActor
+@Test(arguments: [false, true])
+func floatingPanelKeepsDraggedPositionUntilDisplayedRequestChanges(startExpanded: Bool) throws {
+    let visibleFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
+    let controller = FloatingPanelController(coordinator: makeTestCoordinator(), visibleFrameProvider: { visibleFrame })
+    let panel = controller.panel
+    defer { controller.hide() }
+
+    let first = makeSampleRequest()
+    let inProgress = makeSampleRequest(state: .inProgress)
+    let queued = makeSampleRequest(id: "req-2")
+    controller.update(requests: [first], activeSession: nil)
+    if startExpanded { controller.expand() }
+    let initialFrame = panel.frame
+
+    func sendMouse(_ type: NSEvent.EventType, at point: NSPoint) throws {
+        let event = try #require(NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        panel.sendEvent(event)
+    }
+
+    controller.hostingController.view.layoutSubtreeIfNeeded()
+    let grab = NSPoint(x: 240, y: initialFrame.height - 20)
+    let dy: CGFloat = startExpanded ? -40 : -300
+    try sendMouse(.leftMouseDown, at: grab)
+    try sendMouse(.leftMouseDragged, at: NSPoint(x: grab.x - 180, y: grab.y + dy))
+    try sendMouse(.leftMouseUp, at: grab)
+    #expect(controller.isExpanded == startExpanded)
+    #expect(panel.frame == initialFrame.offsetBy(dx: -180, dy: dy))
+    let draggedFrame = panel.frame
+
+    let queuedRequests = startExpanded ? [queued, first] : [first, queued]
+    for requests in [[first], queuedRequests, [inProgress, queued]] {
+        controller.update(requests: requests, activeSession: nil)
+        #expect(panel.frame == draggedFrame)
+    }
+
+    if !startExpanded {
+        // A separate click on the same surface still opens the panel.
+        try sendMouse(.leftMouseDown, at: grab)
+        try sendMouse(.leftMouseUp, at: grab)
+        #expect(controller.isExpanded)
+    }
+    #expect(panel.frame.minX == draggedFrame.minX)
+    #expect(panel.frame.maxY == (startExpanded ? draggedFrame.maxY : 480))
+    #expect(controller.viewModel.scopedRequestID == first.id)
+    controller.collapse()
+    let collapsedFrame = NSRect(x: draggedFrame.minX, y: draggedFrame.maxY - 60, width: 320, height: 60)
+    #expect(panel.frame == collapsedFrame)
+
+    if startExpanded {
+        let activeSession = ActiveLiveSession(request: inProgress, attempt: 1)
+        controller.update(requests: [queued], activeSession: activeSession)
+        #expect(panel.frame == collapsedFrame)
+        controller.expand()
+        #expect(panel.frame.maxY == draggedFrame.maxY)
+    }
+
+    // The queued request takes over while this same window is still visible.
+    controller.update(requests: [queued], activeSession: nil)
+    #expect(controller.isVisible)
+    #expect(!controller.isExpanded)
+    #expect(panel.frame == NSRect(x: 464, y: 524, width: 320, height: 60))
+}
+
+@MainActor
 @Test func macPresenceMonitorTransitionsLeaseRenewalAndShownAck() async throws {
     let workspaceCenter = NotificationCenter()
     let distributedCenter = NotificationCenter()

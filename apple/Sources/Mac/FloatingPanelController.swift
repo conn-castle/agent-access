@@ -5,6 +5,9 @@ import Observation
 import SwiftUI
 
 public final class NonActivatingFloatingPanel: NSPanel {
+    fileprivate var displayedRequestID: String?
+    fileprivate var onDrag: ((NSPoint, NSPoint) -> Void)?
+
     public override var canBecomeKey: Bool {
         true
     }
@@ -39,18 +42,18 @@ public final class FloatingPanelController {
     public let panel: NonActivatingFloatingPanel
     public let viewModel = FloatingPanelViewModel()
 
-    private let coordinator: AppCoordinator
-    private let visibleFrameProvider: @MainActor () -> NSRect?
+    private let visibleFrameProvider: (@MainActor () -> NSRect?)?
     private let onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)?
     private var previousHadActiveSession: Bool = false
+    private var frontRequestID: String?
+    private var draggedTopLeft: NSPoint?
     public let hostingController: NSHostingController<FloatingPanelRootView>
 
     public init(
         coordinator: AppCoordinator,
-        visibleFrameProvider: @escaping @MainActor () -> NSRect? = { NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame },
+        visibleFrameProvider: (@MainActor () -> NSRect?)? = nil,
         onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil
     ) {
-        self.coordinator = coordinator
         self.visibleFrameProvider = visibleFrameProvider
         self.onDisplayedUnlockedRequests = onDisplayedUnlockedRequests
 
@@ -89,6 +92,9 @@ public final class FloatingPanelController {
         self.hostingController = hostingController
         panel.contentViewController = hostingController
         weakSelf = self
+        panel.onDrag = { [weak self] origin, pointer in
+            self?.movePanel(to: origin, pointer: pointer)
+        }
 
         applyExplicitFrame(size: Self.collapsedSize)
     }
@@ -162,11 +168,11 @@ public final class FloatingPanelController {
         }
         previousHadActiveSession = (activeSession != nil)
 
+        frontRequestID = activeSession?.request.id ?? visibleRequests.first?.id
+        setDisplayedRequest(activeSession?.request.id ?? viewModel.scopedRequestID ?? frontRequestID)
+        applyExplicitFrame(size: viewModel.isExpanded ? Self.expandedSize : Self.collapsedSize)
         if !panel.isVisible {
-            applyExplicitFrame(size: viewModel.isExpanded ? Self.expandedSize : Self.collapsedSize)
             panel.orderFrontRegardless()
-        } else {
-            applyExplicitFrame(size: viewModel.isExpanded ? Self.expandedSize : Self.collapsedSize)
         }
 
         if !visibleRequests.isEmpty {
@@ -176,10 +182,7 @@ public final class FloatingPanelController {
 
     public func expand() {
         viewModel.isExpanded = true
-        if coordinator.activeSession == nil {
-            let visible = Self.visiblePanelRequests(from: coordinator.requests)
-            viewModel.scopedRequestID = visible.first?.id
-        }
+        viewModel.scopedRequestID = panel.displayedRequestID
         applyExplicitFrame(size: Self.expandedSize)
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -189,6 +192,7 @@ public final class FloatingPanelController {
     public func collapse() {
         viewModel.isExpanded = false
         viewModel.scopedRequestID = nil
+        setDisplayedRequest(frontRequestID)
         applyExplicitFrame(size: Self.collapsedSize)
     }
 
@@ -203,13 +207,25 @@ public final class FloatingPanelController {
     public func hide() {
         viewModel.isExpanded = false
         viewModel.scopedRequestID = nil
+        frontRequestID = nil
+        setDisplayedRequest(nil)
         applyExplicitFrame(size: Self.collapsedSize)
         panel.orderOut(nil)
     }
 
+    private func setDisplayedRequest(_ requestID: String?) {
+        if panel.displayedRequestID != requestID {
+            panel.displayedRequestID = requestID
+            draggedTopLeft = nil
+        }
+    }
+
     private func applyExplicitFrame(size: NSSize) {
         let target: NSRect
-        if let visibleFrame = visibleFrameProvider() {
+        if let draggedTopLeft {
+            let origin = NSPoint(x: draggedTopLeft.x, y: draggedTopLeft.y - size.height)
+            target = reachableFrame(NSRect(origin: origin, size: size), in: visibleFrame(on: panel.screen))
+        } else if let visibleFrame = visibleFrame(on: nil) {
             target = Self.topRightFrame(for: size, in: visibleFrame)
         } else {
             target = NSRect(origin: panel.frame.origin, size: size)
@@ -219,6 +235,29 @@ public final class FloatingPanelController {
         }
         panel.setContentSize(size)
         panel.setFrame(target, display: true)
+    }
+
+    private func movePanel(to origin: NSPoint, pointer: NSPoint) {
+        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? panel.screen
+        let target = reachableFrame(NSRect(origin: origin, size: panel.frame.size), in: visibleFrame(on: screen))
+        if target.origin != panel.frame.origin {
+            draggedTopLeft = NSPoint(x: target.minX, y: target.maxY)
+            panel.setFrameOrigin(target.origin)
+        }
+    }
+
+    private func visibleFrame(on screen: NSScreen?) -> NSRect? {
+        if let visibleFrameProvider {
+            return visibleFrameProvider()
+        }
+        return (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+    }
+
+    private func reachableFrame(_ frame: NSRect, in visibleFrame: NSRect?) -> NSRect {
+        guard let visibleFrame else { return frame }
+        let x = max(visibleFrame.minX, min(frame.minX, visibleFrame.maxX - frame.width))
+        let y = min(visibleFrame.maxY - frame.height, max(frame.minY, visibleFrame.minY))
+        return NSRect(origin: NSPoint(x: x, y: y), size: frame.size)
     }
 }
 
@@ -292,28 +331,34 @@ public struct FloatingPanelRootView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("floatingPanel.collapsed")
+        // Keep the SwiftUI button for keyboard and accessibility activation.
+        .overlay { PanelDragSurface(onClick: onExpand) }
     }
 
     private var expandedContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.tint)
-
-                Text("Agent Access")
-                    .font(.headline)
-
-                if viewModel.pendingCount > 0 && coordinator.activeSession == nil {
-                    Text("\(viewModel.pendingCount) pending")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.subheadline)
                         .foregroundStyle(.tint)
-                }
 
-                Spacer()
+                    Text("Agent Access")
+                        .font(.headline)
+
+                    if viewModel.pendingCount > 0 && !viewModel.hasActiveSession {
+                        Text("\(viewModel.pendingCount) pending")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.tint)
+                    }
+
+                    Spacer()
+                }
+                .padding(.vertical, 10)
+                .overlay { PanelDragSurface() }
 
                 Button(action: onCollapse) {
                     Image(systemName: "chevron.up")
@@ -327,7 +372,6 @@ public struct FloatingPanelRootView: View {
                 .accessibilityLabel("Collapse panel")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
 
             Divider()
 
@@ -336,6 +380,47 @@ public struct FloatingPanelRootView: View {
                 includeSnoozed: false,
                 scopedRequestID: viewModel.scopedRequestID
             )
+        }
+    }
+}
+
+private struct PanelDragSurface: NSViewRepresentable {
+    var onClick: (() -> Void)?
+
+    func makeNSView(context: Context) -> DragView { DragView() }
+
+    func updateNSView(_ view: DragView, context: Context) {
+        view.onClick = onClick
+    }
+
+    final class DragView: NSView {
+        var onClick: (() -> Void)?
+        private var press: (requestID: String, grabPoint: NSPoint, dragged: Bool)?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let requestID = (window as? NonActivatingFloatingPanel)?.displayedRequestID else { return }
+            press = (requestID, event.locationInWindow, false)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let panel = window as? NonActivatingFloatingPanel,
+                  let press, press.requestID == panel.displayedRequestID else { return }
+            let point = event.locationInWindow
+            let grab = press.grabPoint
+            guard press.dragged || hypot(point.x - grab.x, point.y - grab.y) >= 4 else { return }
+            self.press?.dragged = true
+            let pointer = panel.convertPoint(toScreen: point)
+            panel.onDrag?(NSPoint(x: pointer.x - grab.x, y: pointer.y - grab.y), pointer)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            defer { press = nil }
+            guard let press, !press.dragged,
+                  press.requestID == (window as? NonActivatingFloatingPanel)?.displayedRequestID,
+                  bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+            onClick?()
         }
     }
 }
