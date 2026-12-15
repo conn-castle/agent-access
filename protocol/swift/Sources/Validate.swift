@@ -33,7 +33,7 @@ public enum StrictProtobuf {
         from data: Data,
         validate: ((M) throws -> Void)? = nil
     ) throws -> M {
-        try validateWireOneofs(data: data, messageName: M.protoMessageName)
+        try validateWire(data: data, messageName: M.protoMessageName)
         var options = BinaryDecodingOptions()
         options.discardUnknownFields = true
         let msg = try M(serializedBytes: data, options: options)
@@ -44,39 +44,81 @@ public enum StrictProtobuf {
     }
 }
 
-private struct WireOneofSchema {
+private enum WireSchema {
     struct ChildSpec {
         let messageName: String
         let isRepeated: Bool
+        let oneofIndex: Int?
+
+        init(_ type: any SwiftProtobuf.Message.Type, isRepeated: Bool = false, oneofIndex: Int? = nil) {
+            messageName = type.protoMessageName
+            self.isRepeated = isRepeated
+            self.oneofIndex = oneofIndex
+        }
     }
 
-    // Maps field number -> real oneof index (excluding synthetic proto3 optional oneofs).
-    let oneofByField: [Int: Int]
-    let childrenByField: [Int: ChildSpec]
-
-    static let byMessageName: [String: WireOneofSchema] = [
-        "agentaccess.v1.Project": WireOneofSchema(
-            oneofByField: [1: 0, 2: 0],
-            childrenByField: [:]
-        ),
-        "agentaccess.v1.Requester": WireOneofSchema(
-            oneofByField: [1: 0, 2: 0],
-            childrenByField: [:]
-        ),
-        "agentaccess.v1.RequestPayload": WireOneofSchema(
-            oneofByField: [:],
-            childrenByField: [
-                3: ChildSpec(messageName: "agentaccess.v1.Project", isRepeated: false),
-                5: ChildSpec(messageName: "agentaccess.v1.Requester", isRepeated: false),
-            ]
-        ),
-        "agentaccess.v1.SessionFrame": WireOneofSchema(
-            oneofByField: [
-                1: 0, 2: 0, 3: 0, 4: 0, 5: 0,
-                10: 0, 11: 0, 12: 0, 13: 0,
-            ],
-            childrenByField: [:]
-        ),
+    // Mirror every message field in agentaccess.proto. Only known submessages
+    // contain wire tags to inspect. Strings, bytes, and unknown fields stay opaque.
+    // All real oneof arms in this protocol are message fields.
+    static let children: [String: [Int: ChildSpec]] = [
+        Agentaccess_V1_Project.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_GitRepo.self, oneofIndex: 0),
+            2: ChildSpec(Agentaccess_V1_Directory.self, oneofIndex: 0),
+        ],
+        Agentaccess_V1_Requester.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_AgentCaller.self, oneofIndex: 0),
+            2: ChildSpec(Agentaccess_V1_UnidentifiedCaller.self, oneofIndex: 0),
+        ],
+        Agentaccess_V1_RequestPayload.protoMessageName: [
+            3: ChildSpec(Agentaccess_V1_Project.self),
+            5: ChildSpec(Agentaccess_V1_Requester.self),
+        ],
+        Agentaccess_V1_LoopbackHTTPRequest.protoMessageName: [
+            6: ChildSpec(Agentaccess_V1_HTTPHeader.self, isRepeated: true),
+        ],
+        Agentaccess_V1_LoopbackHTTPResponse.protoMessageName: [
+            3: ChildSpec(Agentaccess_V1_HTTPHeader.self, isRepeated: true),
+        ],
+        Agentaccess_V1_SessionFrame.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_StartCommand.self, oneofIndex: 0),
+            2: ChildSpec(Agentaccess_V1_TerminalResize.self, oneofIndex: 0),
+            3: ChildSpec(Agentaccess_V1_StdinInput.self, oneofIndex: 0),
+            4: ChildSpec(Agentaccess_V1_LoopbackHTTPRequest.self, oneofIndex: 0),
+            5: ChildSpec(Agentaccess_V1_AbortAttempt.self, oneofIndex: 0),
+            10: ChildSpec(Agentaccess_V1_TerminalOutput.self, oneofIndex: 0),
+            11: ChildSpec(Agentaccess_V1_CapturedURL.self, oneofIndex: 0),
+            12: ChildSpec(Agentaccess_V1_LoopbackHTTPResponse.self, oneofIndex: 0),
+            13: ChildSpec(Agentaccess_V1_CommandExited.self, oneofIndex: 0),
+        ],
+        Agentaccess_V1_WireFrame.protoMessageName: [
+            4: ChildSpec(Agentaccess_V1_EncryptedEnvelope.self),
+        ],
+        Agentaccess_V1_AuthRequestRecord.protoMessageName: [
+            11: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
+        ],
+        Agentaccess_V1_CreateRequestRequest.protoMessageName: [
+            2: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
+        ],
+        Agentaccess_V1_ListRequestsResponse.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_AuthRequestRecord.self, isRepeated: true),
+        ],
+        Agentaccess_V1_ReadyResponse.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_AuthRequestRecord.self),
+        ],
+        Agentaccess_V1_RegisterDeviceResponse.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_DeviceRecord.self),
+        ],
+        Agentaccess_V1_ListDevicesResponse.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_DeviceRecord.self, isRepeated: true),
+            2: ChildSpec(Agentaccess_V1_HostRecord.self, isRepeated: true),
+        ],
+        Agentaccess_V1_PairingApproveResponse.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_HostRecord.self),
+        ],
+        Agentaccess_V1_AppleAuthResponse.protoMessageName: [
+            2: ChildSpec(Agentaccess_V1_DeviceRecord.self),
+            4: ChildSpec(Agentaccess_V1_EntitlementStatus.self),
+        ],
     ]
 }
 
@@ -85,18 +127,18 @@ private final class WireOneofState {
     var children: [Int: WireOneofState] = [:]
 }
 
-private func validateWireOneofs(data: Data, messageName: String) throws {
+private func validateWire(data: Data, messageName: String) throws {
     let bytes = [UInt8](data)
     let state = WireOneofState()
-    try validateWireOneofs(bytes: bytes[...], messageName: messageName, state: state)
+    try validateWire(bytes: bytes[...], messageName: messageName, state: state)
 }
 
-private func validateWireOneofs(
+private func validateWire(
     bytes: ArraySlice<UInt8>,
     messageName: String,
     state: WireOneofState
 ) throws {
-    let schema = WireOneofSchema.byMessageName[messageName]
+    let children = WireSchema.children[messageName]
     var idx = bytes.startIndex
     let end = bytes.endIndex
 
@@ -113,7 +155,8 @@ private func validateWireOneofs(
             throw ProtocolValidationError("decode protobuf: group wire type \(wireType) is not permitted")
         }
 
-        if let oneofIndex = schema?.oneofByField[fieldNumber] {
+        let child = children?[fieldNumber]
+        if let oneofIndex = child?.oneofIndex {
             if state.seenOneofs.contains(oneofIndex) {
                 throw ProtocolValidationError("duplicate or conflicting oneof in \(messageName)")
             }
@@ -136,7 +179,7 @@ private func validateWireOneofs(
             let len = Int(len64)
             let subSlice = bytes[idx..<(idx + len)]
             idx += len
-            if let child = schema?.childrenByField[fieldNumber] {
+            if let child {
                 let childState: WireOneofState
                 if child.isRepeated {
                     childState = WireOneofState()
@@ -147,7 +190,7 @@ private func validateWireOneofs(
                     state.children[fieldNumber] = created
                     childState = created
                 }
-                try validateWireOneofs(bytes: subSlice, messageName: child.messageName, state: childState)
+                try validateWire(bytes: subSlice, messageName: child.messageName, state: childState)
             }
         case 5:
             guard end - idx >= 4 else {

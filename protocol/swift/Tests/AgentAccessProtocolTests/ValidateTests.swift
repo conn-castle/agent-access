@@ -180,6 +180,38 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     }
 }
 
+@Test func strictProtobufRejectsBalancedGroupsInNestedMessages() throws {
+    let group = makeVarintTag(fieldNumber: 99, wireType: 3) + makeVarintTag(fieldNumber: 99, wireType: 4)
+
+    func field(_ number: Int, _ payload: Data) -> Data {
+        var raw = Data()
+        appendLengthDelimited(fieldNumber: number, payload: payload, to: &raw)
+        return raw
+    }
+
+    // Group tags are valid as opaque terminal bytes, but not as fields of TerminalOutput.
+    let output = field(1, group)
+    let frame = try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: field(10, output))
+    #expect(frame.terminalOutput.data == group)
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: field(10, output + group))
+    }
+
+    let envelope = try makeSessionEnvelope().serializedData()
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_WireFrame.self, from: field(4, envelope + group))
+    }
+
+    let sealed = try makeSealedEnvelope().serializedData()
+    let record = field(11, sealed + group)
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_AuthRequestRecord.self, from: record)
+    }
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_ListRequestsResponse.self, from: field(1, Data()) + field(1, record))
+    }
+}
+
 @Test func strictProtobufRejectsWireGroupTags() throws {
     let deepStartGroup = Data(repeating: 0x0B, count: 5000)
     let singleStartGroup = Data([0x0B])
