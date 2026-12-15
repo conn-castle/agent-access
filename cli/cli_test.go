@@ -667,9 +667,9 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 	const reason = "Wrong AWS account; retry with --profile prod."
 	hostKey := make([]byte, e2ee.KeySize) // Matches saveTestConfig's host key.
-	seal := func(key []byte, plaintext []byte) *pb.SealedEnvelope {
+	sealFor := func(reqID string, key []byte, plaintext []byte) *pb.SealedEnvelope {
 		t.Helper()
-		env, err := e2ee.SealStandalone(key, e2ee.PurposeDenyReason, "req-denied", "host-test", plaintext)
+		env, err := e2ee.SealStandalone(key, e2ee.PurposeDenyReason, reqID, "host-test", plaintext)
 		if err != nil {
 			t.Fatalf("SealStandalone: %v", err)
 		}
@@ -683,11 +683,17 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 		}
 		return raw
 	}
-	const unreadable = "deny reason could not be read"
+	seal := func(key []byte, plaintext []byte) *pb.SealedEnvelope {
+		t.Helper()
+		return sealFor("req-denied", key, plaintext)
+	}
+	const unreadable = "req-denied was denied, but its deny reason could not be read"
+	const wrongRecord = `relay returned request "req-other", expected "req-denied"`
 
 	cases := []struct {
 		name       string
 		args       []string
+		recordID   string // Record ID the relay returns; defaults to the requested "req-denied".
 		denyReason *pb.SealedEnvelope
 		wantExit   int
 		wantStdout string // Exact trimmed stdout for text output.
@@ -736,6 +742,29 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 			wantStderr: unreadable,
 		},
 		{
+			name:       "another request's reason replayed onto this record fails",
+			args:       []string{"wait", "--timeout", "0", "req-denied"},
+			denyReason: sealFor("req-other", hostKey, marshal(reason)),
+			wantExit:   1,
+			wantStderr: unreadable,
+		},
+		{
+			name:       "wait rejects another request's denied record and reason",
+			args:       []string{"wait", "--timeout", "0", "req-denied"},
+			recordID:   "req-other",
+			denyReason: sealFor("req-other", hostKey, marshal(reason)),
+			wantExit:   1,
+			wantStderr: wrongRecord,
+		},
+		{
+			name:       "terminal cancel rejects another request's denied record and reason",
+			args:       []string{"cancel", "--json", "req-denied"},
+			recordID:   "req-other",
+			denyReason: sealFor("req-other", hostKey, marshal(reason)),
+			wantExit:   1,
+			wantStderr: wrongRecord,
+		},
+		{
 			name:       "blank decrypted reason fails validation",
 			args:       []string{"wait", "--timeout", "0", "--json", "req-denied"},
 			denyReason: seal(hostKey, marshal("   ")),
@@ -754,7 +783,11 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 					_, _ = w.Write(raw)
 					return
 				}
-				rec := validTestRecord("req-denied", pb.RequestState_REQUEST_STATE_DENIED)
+				recordID := tc.recordID
+				if recordID == "" {
+					recordID = "req-denied"
+				}
+				rec := validTestRecord(recordID, pb.RequestState_REQUEST_STATE_DENIED)
 				rec.DenyReason = tc.denyReason
 				raw, _ := proto.Marshal(rec)
 				_, _ = w.Write(raw)
@@ -769,8 +802,8 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 			}
 			switch {
 			case tc.wantExit != 0:
-				if out.Len() != 0 || !strings.Contains(errBuf.String(), tc.wantStderr) || !strings.Contains(errBuf.String(), "req-denied was denied") {
-					t.Fatalf("expected explicit deny reason failure, got stdout=%q stderr=%q", out.String(), errBuf.String())
+				if out.Len() != 0 || !strings.Contains(errBuf.String(), tc.wantStderr) {
+					t.Fatalf("expected explicit failure %q with empty stdout, got stdout=%q stderr=%q", tc.wantStderr, out.String(), errBuf.String())
 				}
 			case tc.wantJSON != nil:
 				var got map[string]any

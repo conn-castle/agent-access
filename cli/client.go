@@ -252,12 +252,25 @@ func (c *Client) PollPairing(ctx context.Context, lookupID, pollToken string) (*
 	return &resp, nil
 }
 
+// validateRequestRecord validates a relay AuthRequestRecord response and
+// rejects a record for any request other than the one asked for, so the relay
+// cannot substitute another request's state or encrypted deny reason.
+func validateRequestRecord(rec *pb.AuthRequestRecord, reqID string) error {
+	if err := protocol.ValidateAuthRequestRecord(rec); err != nil {
+		return err
+	}
+	if rec.Id != reqID {
+		return fmt.Errorf("relay returned request %q, expected %q", rec.Id, reqID)
+	}
+	return nil
+}
+
 func (c *Client) CreateRequest(ctx context.Context, req *pb.CreateRequestRequest) (*pb.AuthRequestRecord, error) {
 	var resp pb.AuthRequestRecord
 	if err := c.doProto(ctx, http.MethodPost, "/v1/requests", nil, req, &resp); err != nil {
 		return nil, err
 	}
-	if err := protocol.ValidateAuthRequestRecord(&resp); err != nil {
+	if err := validateRequestRecord(&resp, req.Id); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -272,7 +285,7 @@ func (c *Client) GetRequest(ctx context.Context, reqID string, waitSeconds int) 
 	if err := c.doProto(ctx, http.MethodGet, path, nil, nil, &resp); err != nil {
 		return nil, err
 	}
-	if err := protocol.ValidateAuthRequestRecord(&resp); err != nil {
+	if err := validateRequestRecord(&resp, reqID); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -283,7 +296,7 @@ func (c *Client) CancelRequest(ctx context.Context, reqID string) (*pb.AuthReque
 	if err := c.doProto(ctx, http.MethodPost, "/v1/requests/"+url.PathEscape(reqID)+"/cancel", nil, nil, &resp); err != nil {
 		return nil, err
 	}
-	if err := protocol.ValidateAuthRequestRecord(&resp); err != nil {
+	if err := validateRequestRecord(&resp, reqID); err != nil {
 		return nil, err
 	}
 	return &resp, nil
