@@ -270,9 +270,9 @@ func validTestRecord(id string, state pb.RequestState) *pb.AuthRequestRecord {
 		TriggerAt:  100,
 		EscalateAt: 400,
 		ExpiresAt:  1000,
-		Payload: &pb.EncryptedEnvelope{
+		Payload: &pb.SealedEnvelope{
 			Version:    1,
-			Seq:        0,
+			Salt:       make([]byte, protocol.KeySize),
 			Ciphertext: make([]byte, 16),
 		},
 	}

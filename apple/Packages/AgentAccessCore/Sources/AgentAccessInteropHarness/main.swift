@@ -138,9 +138,9 @@ func run() throws {
 
     // 4. RequestPayload: Go -> Swift OpenRequestPayload & Swift -> Go SealRequestPayload
     let reqEnv = try StrictProtobuf.decode(
-        Agentaccess_V1_EncryptedEnvelope.self,
+        Agentaccess_V1_SealedEnvelope.self,
         from: reqEnvBytes,
-        validate: { try validateEncryptedEnvelope($0, expectZeroSeq: true) }
+        validate: validateSealedEnvelope
     )
     let decodedReq = try E2EE.openRequestPayload(
         hostKey: hostKeyData,
@@ -225,10 +225,16 @@ func run() throws {
     let appWF1 = try appCipher.seal(appFrame1)
     let appWF2 = try appCipher.seal(appFrame2)
 
-    // 6. Shared negative wire fixture parity checks via StrictProtobuf
+    // 6. Shared forward-compat and negative wire fixture parity checks via StrictProtobuf
+    for key in ["fwd_req_unknown", "fwd_req_nested_unknown"] {
+        let raw = try hexToData(require(key))
+        let fwdDecoded = try StrictProtobuf.decode(Agentaccess_V1_RequestPayload.self, from: raw, validate: validateRequestPayload)
+        guard fwdDecoded.reason == decodedReq.reason, fwdDecoded.hostName == decodedReq.hostName else {
+            throw InteropError("Swift forward-compat fixture \(key) decoded mismatch")
+        }
+    }
+
     for key in [
-        "bad_req_unknown",
-        "bad_req_nested_unknown",
         "bad_req_missing_project",
         "bad_req_reason_500_graphemes",
         "bad_req_reason_251_graphemes",
@@ -242,7 +248,7 @@ func run() throws {
     }
 
     for (key, dir) in [
-        ("bad_frame_unknown", Agentaccess_V1_FrameDirection.hostToApp),
+        ("bad_frame_unknown_variant", Agentaccess_V1_FrameDirection.hostToApp),
         ("bad_frame_empty", .hostToApp),
         ("bad_frame_conflicting_oneof", .appToHost),
         ("bad_frame_duplicate_oneof", .appToHost),

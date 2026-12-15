@@ -4,20 +4,22 @@ Read `NORTH_STAR.md` before changing product behavior or wire contracts.
 
 - **Public repository hygiene:** Never commit personal emails, hostnames,
   account IDs, secrets, or machine-specific paths.
-- **Keep it minimal:** No speculative features, no built-in per-provider CLI
-  adapters, and no legacy compatibility shims.
+- **Keep it minimal:** No speculative features, built-in per-provider CLI
+  adapters, or legacy compatibility shims. Prefer clean breaking changes over
+  parallel formats or workarounds.
 - **Single source of truth:** Keep code, Protobuf schemas, CLI `--help`, and
   tests canonical. Do not commit speculative specs, roadmaps, or pre-build
   architecture docs that will drift from code; keep active build notes in
   `.agent-layer/working/`.
 - **Single wire contract:** Define shared payloads and frames once in
-  `protocol/` (Protobuf) and generate Go and Swift types; reject missing
-  required fields, empty strings, and unknown variants at decode time.
+  `protocol/` (Protobuf) and generate Go and Swift types; strictly validate
+  required fields, enums, and `oneof`s at decode time, and discard unknown
+  optional fields.
 - **Confidentiality boundary:** Never log or store plaintext E2EE payloads,
   OAuth URLs, authorization codes, or tokens on the relay.
-- **Zero-trust E2EE invariants:** Maintain per-host HKDF-derived keys,
-  per-request/per-direction counter nonces with AAD, and MITM-resistant
-  pairing; never regress to plaintext relay payloads.
+- **Zero-trust E2EE invariants:** Maintain per-host HKDF keys, random-salted
+  standalone envelopes, per-direction counter-nonce live sessions, AAD binding,
+  and MITM-resistant pairing; never regress to plaintext relay payloads.
 - **Apple hardware invariants:**
   - iOS loopback forwarding requires `NSLocalNetworkUsageDescription` in
     `Info.plist` so `SFSafariViewController` can connect to the in-app

@@ -99,22 +99,81 @@ func newAESGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func requestPayloadAAD(requestID, hostID string) []byte {
-	out := []byte("agent-access/v1/request-payload|")
+const (
+	// PurposeRequestPayload domain-separates sealed RequestPayload envelopes.
+	PurposeRequestPayload = "request-payload"
+)
+
+func sealedInfoBytes(purpose, requestID, hostID string) []byte {
+	out := []byte("agent-access/v1/sealed|")
+	out = appendLenPrefixed(out, []byte(purpose))
 	out = appendLenPrefixed(out, []byte(requestID))
 	out = appendLenPrefixed(out, []byte(hostID))
 	return out
 }
 
-// SealRequestPayload validates and encrypts a RequestPayload using a per-request
-// HKDF subkey derived from hostKey.
-func SealRequestPayload(hostKey []byte, requestID, hostID string, payload *pb.RequestPayload) (*pb.EncryptedEnvelope, error) {
+func sealedAAD(purpose, requestID, hostID string, salt []byte) []byte {
+	return appendLenPrefixed(sealedInfoBytes(purpose, requestID, hostID), salt)
+}
+
+// SealStandalone encrypts plaintext into a self-contained SealedEnvelope using
+// a fresh 32-byte random salt, per-seal HKDF-SHA256 subkey, and domain-separated AAD.
+func SealStandalone(hostKey []byte, purpose, requestID, hostID string, plaintext []byte) (*pb.SealedEnvelope, error) {
 	if len(hostKey) != KeySize {
 		return nil, fmt.Errorf("host key must be %d bytes, got %d", KeySize, len(hostKey))
 	}
-	if requestID == "" || hostID == "" {
-		return nil, errors.New("request_id and host_id are required")
+	if purpose == "" || requestID == "" || hostID == "" {
+		return nil, errors.New("purpose, request_id, and host_id are required")
 	}
+	salt := make([]byte, KeySize)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("generate envelope salt: %w", err)
+	}
+	subkey, err := hkdf.Key(sha256.New, hostKey, salt, string(sealedInfoBytes(purpose, requestID, hostID)), KeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive sealed payload key: %w", err)
+	}
+	aead, err := newAESGCM(subkey)
+	if err != nil {
+		return nil, err
+	}
+	// Fresh per-seal salt makes subkey single-use, so fixed nonce 0 is never reused under the same key.
+	ct := aead.Seal(nil, counterNonce(0), plaintext, sealedAAD(purpose, requestID, hostID, salt))
+	return &pb.SealedEnvelope{
+		Version:    protocol.EnvelopeVersionV1,
+		Salt:       salt,
+		Ciphertext: ct,
+	}, nil
+}
+
+// OpenStandalone validates and decrypts a standalone SealedEnvelope.
+func OpenStandalone(hostKey []byte, purpose, requestID, hostID string, env *pb.SealedEnvelope) ([]byte, error) {
+	if len(hostKey) != KeySize {
+		return nil, fmt.Errorf("host key must be %d bytes, got %d", KeySize, len(hostKey))
+	}
+	if purpose == "" || requestID == "" || hostID == "" {
+		return nil, errors.New("purpose, request_id, and host_id are required")
+	}
+	if err := protocol.ValidateSealedEnvelope(env); err != nil {
+		return nil, err
+	}
+	subkey, err := hkdf.Key(sha256.New, hostKey, env.Salt, string(sealedInfoBytes(purpose, requestID, hostID)), KeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive sealed payload key: %w", err)
+	}
+	aead, err := newAESGCM(subkey)
+	if err != nil {
+		return nil, err
+	}
+	plaintext, err := aead.Open(nil, counterNonce(0), env.Ciphertext, sealedAAD(purpose, requestID, hostID, env.Salt))
+	if err != nil {
+		return nil, fmt.Errorf("decrypt %s: %w", purpose, err)
+	}
+	return plaintext, nil
+}
+
+// SealRequestPayload validates and encrypts a RequestPayload into a SealedEnvelope.
+func SealRequestPayload(hostKey []byte, requestID, hostID string, payload *pb.RequestPayload) (*pb.SealedEnvelope, error) {
 	if err := protocol.ValidateRequestPayload(payload); err != nil {
 		return nil, fmt.Errorf("invalid request payload: %w", err)
 	}
@@ -122,44 +181,14 @@ func SealRequestPayload(hostKey []byte, requestID, hostID string, payload *pb.Re
 	if err != nil {
 		return nil, fmt.Errorf("marshal request payload: %w", err)
 	}
-	subkey, err := hkdf.Key(sha256.New, hostKey, nil, "agent-access/v1/request-payload/"+requestID, KeySize)
-	if err != nil {
-		return nil, fmt.Errorf("derive request payload key: %w", err)
-	}
-	aead, err := newAESGCM(subkey)
-	if err != nil {
-		return nil, err
-	}
-	ct := aead.Seal(nil, counterNonce(0), plaintext, requestPayloadAAD(requestID, hostID))
-	return &pb.EncryptedEnvelope{
-		Version:    protocol.EnvelopeVersionV1,
-		Seq:        0,
-		Ciphertext: ct,
-	}, nil
+	return SealStandalone(hostKey, PurposeRequestPayload, requestID, hostID, plaintext)
 }
 
 // OpenRequestPayload decrypts and strictly validates a RequestPayload envelope.
-func OpenRequestPayload(hostKey []byte, requestID, hostID string, env *pb.EncryptedEnvelope) (*pb.RequestPayload, error) {
-	if len(hostKey) != KeySize {
-		return nil, fmt.Errorf("host key must be %d bytes, got %d", KeySize, len(hostKey))
-	}
-	if requestID == "" || hostID == "" {
-		return nil, errors.New("request_id and host_id are required")
-	}
-	if err := protocol.ValidateEncryptedEnvelope(env, true); err != nil {
-		return nil, err
-	}
-	subkey, err := hkdf.Key(sha256.New, hostKey, nil, "agent-access/v1/request-payload/"+requestID, KeySize)
-	if err != nil {
-		return nil, fmt.Errorf("derive request payload key: %w", err)
-	}
-	aead, err := newAESGCM(subkey)
+func OpenRequestPayload(hostKey []byte, requestID, hostID string, env *pb.SealedEnvelope) (*pb.RequestPayload, error) {
+	plaintext, err := OpenStandalone(hostKey, PurposeRequestPayload, requestID, hostID, env)
 	if err != nil {
 		return nil, err
-	}
-	plaintext, err := aead.Open(nil, counterNonce(0), env.Ciphertext, requestPayloadAAD(requestID, hostID))
-	if err != nil {
-		return nil, fmt.Errorf("decrypt request payload: %w", err)
 	}
 	var payload pb.RequestPayload
 	if err := protocol.UnmarshalStrict(plaintext, &payload, protocol.ValidateRequestPayload); err != nil {

@@ -14,8 +14,10 @@ upstream tools change or new CLIs appear, they should work immediately without
 code changes in Agent Access.
 
 Simplicity is the hard constraint. Use the minimum code, tools, and moving
-parts required. Agent Access is not a credential vault, a cross-machine token
-syncer, a password manager, or a general notification hub. When there is
+parts required. Prefer clean breaking changes over legacy compatibility shims
+or parallel formats—evolve the protocol and design cleanly rather than working
+around existing code. Agent Access is not a credential vault, a cross-machine
+token syncer, a password manager, or a general notification hub. When there is
 ambiguity, choose the simplest design that gets a human from notification to
 authenticated with minimal friction.
 

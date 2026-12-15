@@ -46,63 +46,99 @@ public enum E2EE {
         return derived.withUnsafeBytes { Data($0) }
     }
 
+    public static let purposeRequestPayload = "request-payload"
+
+    public static func sealStandalone(
+        hostKey: Data,
+        purpose: String,
+        requestID: String,
+        hostID: String,
+        plaintext: Data
+    ) throws -> Agentaccess_V1_SealedEnvelope {
+        guard hostKey.count == keySize else {
+            throw AgentAccessE2EEError.invalidKeyLength(expected: keySize, actual: hostKey.count)
+        }
+        guard !purpose.isEmpty, !requestID.isEmpty, !hostID.isEmpty else {
+            throw AgentAccessE2EEError.missingRequiredField("purpose, request_id, and host_id")
+        }
+        let salt = try randomBytes(count: keySize)
+        let subkey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: hostKey),
+            salt: salt,
+            info: sealedInfo(purpose: purpose, requestID: requestID, hostID: hostID),
+            outputByteCount: keySize
+        )
+        // Fresh per-seal salt makes subkey single-use, so fixed nonce 0 is never reused under the same key.
+        let ct = try sealGCM(
+            plaintext,
+            key: subkey,
+            seq: 0,
+            aad: sealedAAD(purpose: purpose, requestID: requestID, hostID: hostID, salt: salt)
+        )
+        var envelope = Agentaccess_V1_SealedEnvelope()
+        envelope.version = ProtocolConstants.envelopeVersionV1
+        envelope.salt = salt
+        envelope.ciphertext = ct
+        return envelope
+    }
+
+    public static func openStandalone(
+        hostKey: Data,
+        purpose: String,
+        requestID: String,
+        hostID: String,
+        envelope: Agentaccess_V1_SealedEnvelope
+    ) throws -> Data {
+        guard hostKey.count == keySize else {
+            throw AgentAccessE2EEError.invalidKeyLength(expected: keySize, actual: hostKey.count)
+        }
+        guard !purpose.isEmpty, !requestID.isEmpty, !hostID.isEmpty else {
+            throw AgentAccessE2EEError.missingRequiredField("purpose, request_id, and host_id")
+        }
+        try validateSealedEnvelope(envelope)
+        let subkey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: hostKey),
+            salt: envelope.salt,
+            info: sealedInfo(purpose: purpose, requestID: requestID, hostID: hostID),
+            outputByteCount: keySize
+        )
+        return try openGCM(
+            envelope.ciphertext,
+            key: subkey,
+            seq: 0,
+            aad: sealedAAD(purpose: purpose, requestID: requestID, hostID: hostID, salt: envelope.salt)
+        )
+    }
+
     public static func sealRequestPayload(
         hostKey: Data,
         requestID: String,
         hostID: String,
         payload: Agentaccess_V1_RequestPayload
-    ) throws -> Agentaccess_V1_EncryptedEnvelope {
-        guard hostKey.count == keySize else {
-            throw AgentAccessE2EEError.invalidKeyLength(expected: keySize, actual: hostKey.count)
-        }
-        guard !requestID.isEmpty, !hostID.isEmpty else {
-            throw AgentAccessE2EEError.missingRequiredField("request_id and host_id")
-        }
+    ) throws -> Agentaccess_V1_SealedEnvelope {
         try validateRequestPayload(payload)
         let plaintext = try payload.serializedData()
-        let subkey = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: hostKey),
-            salt: Data(),
-            info: Data("agent-access/v1/request-payload/\(requestID)".utf8),
-            outputByteCount: keySize
+        return try sealStandalone(
+            hostKey: hostKey,
+            purpose: purposeRequestPayload,
+            requestID: requestID,
+            hostID: hostID,
+            plaintext: plaintext
         )
-        let ct = try sealGCM(
-            plaintext,
-            key: subkey,
-            seq: 0,
-            aad: requestPayloadAAD(requestID: requestID, hostID: hostID)
-        )
-        var envelope = Agentaccess_V1_EncryptedEnvelope()
-        envelope.version = ProtocolConstants.envelopeVersionV1
-        envelope.seq = 0
-        envelope.ciphertext = ct
-        return envelope
     }
 
     public static func openRequestPayload(
         hostKey: Data,
         requestID: String,
         hostID: String,
-        envelope: Agentaccess_V1_EncryptedEnvelope
+        envelope: Agentaccess_V1_SealedEnvelope
     ) throws -> Agentaccess_V1_RequestPayload {
-        guard hostKey.count == keySize else {
-            throw AgentAccessE2EEError.invalidKeyLength(expected: keySize, actual: hostKey.count)
-        }
-        guard !requestID.isEmpty, !hostID.isEmpty else {
-            throw AgentAccessE2EEError.missingRequiredField("request_id and host_id")
-        }
-        try validateEncryptedEnvelope(envelope, expectZeroSeq: true)
-        let subkey = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: hostKey),
-            salt: Data(),
-            info: Data("agent-access/v1/request-payload/\(requestID)".utf8),
-            outputByteCount: keySize
-        )
-        let plaintext = try openGCM(
-            envelope.ciphertext,
-            key: subkey,
-            seq: 0,
-            aad: requestPayloadAAD(requestID: requestID, hostID: hostID)
+        let plaintext = try openStandalone(
+            hostKey: hostKey,
+            purpose: purposeRequestPayload,
+            requestID: requestID,
+            hostID: hostID,
+            envelope: envelope
         )
         return try StrictProtobuf.decode(
             Agentaccess_V1_RequestPayload.self,
@@ -182,9 +218,16 @@ func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
     return diff == 0
 }
 
-private func requestPayloadAAD(requestID: String, hostID: String) -> Data {
-    var out = Data("agent-access/v1/request-payload|".utf8)
+private func sealedInfo(purpose: String, requestID: String, hostID: String) -> Data {
+    var out = Data("agent-access/v1/sealed|".utf8)
+    appendLenPrefixed(&out, Data(purpose.utf8))
     appendLenPrefixed(&out, Data(requestID.utf8))
     appendLenPrefixed(&out, Data(hostID.utf8))
+    return out
+}
+
+private func sealedAAD(purpose: String, requestID: String, hostID: String, salt: Data) -> Data {
+    var out = sealedInfo(purpose: purpose, requestID: requestID, hostID: hostID)
+    appendLenPrefixed(&out, salt)
     return out
 }
