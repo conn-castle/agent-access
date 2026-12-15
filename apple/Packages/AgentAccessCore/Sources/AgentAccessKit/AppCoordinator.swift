@@ -564,10 +564,37 @@ public final class AppCoordinator {
         }
     }
 
-    public func deny(requestID: String) async throws {
+    /// Denies a request. A non-blank `reason` is end-to-end encrypted for the
+    /// requesting host; a blank reason sends a bare denial.
+    public func deny(requestID: String, reason: String = "") async throws {
         lastError = nil
-        _ = try await relayClient.denyRequest(id: requestID)
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        var denyReason: Agentaccess_V1_SealedEnvelope?
+        if !trimmedReason.isEmpty {
+            denyReason = try sealDenyReason(trimmedReason, requestID: requestID)
+        }
+        _ = try await relayClient.denyRequest(id: requestID, denyReason: denyReason)
         requests.removeAll { $0.id == requestID }
+    }
+
+    private func sealDenyReason(_ reason: String, requestID: String) throws -> Agentaccess_V1_SealedEnvelope {
+        guard let userID, !userID.isEmpty else {
+            throw AppCoordinatorError.notSignedIn
+        }
+        guard let accountKey = try keychain.loadAccountKey(userID: userID) else {
+            throw AppCoordinatorError.accountKeyMissing
+        }
+        guard let request = requests.first(where: { $0.id == requestID }) else {
+            throw AppCoordinatorError.requestNotFound(requestID)
+        }
+        var payload = Agentaccess_V1_DenyReasonPayload()
+        payload.reason = reason
+        return try E2EE.sealDenyReason(
+            hostKey: try E2EE.deriveHostKey(accountKey: accountKey, hostID: request.hostID),
+            requestID: requestID,
+            hostID: request.hostID,
+            payload: payload
+        )
     }
 
     // MARK: - Live Session (Ready / Stdin / Loopback / Abort)

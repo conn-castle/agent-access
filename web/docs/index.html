@@ -131,16 +131,23 @@ agent-access init</code></pre>
           <p class="muted">
             During pairing, the host display name is sent as plaintext metadata so you can
             identify paired hosts. Encrypted payloads cover commands, reasons, project paths
-            (Git repository name or working directory path), account hints, terminal output,
-            OAuth URLs, callbacks, and stdin.
+            (Git repository name or working directory path), account hints, deny reasons,
+            terminal output, OAuth URLs, callbacks, and stdin.
           </p>
 
           <h3><code>agent-access wait</code></h3>
           <pre><code>agent-access wait [--timeout &lt;duration&gt;] [--json] &lt;request-id&gt;</code></pre>
           <ul>
             <li><code>--timeout</code> — Maximum wait duration (default <code>60s</code>; <code>0</code> checks the current state immediately). Timing out returns the current non-terminal state with exit code <code>0</code> without cancelling the request.</li>
-            <li><code>--json</code> — Emit JSON output including <code>resume_at</code> when snoozed.</li>
+            <li><code>--json</code> — Emit JSON output including <code>resume_at</code> when snoozed and <code>deny_reason</code> when denied with a reason.</li>
           </ul>
+          <p>
+            When you deny a request in the Apple app you can optionally type a short reason.
+            It is end-to-end encrypted and returned to the agent: <code>wait</code> prints
+            <code>denied (reason=&lt;text&gt;)</code>, or <code>"deny_reason": "&lt;text&gt;"</code>
+            with <code>--json</code>. A denial without a reason prints plain <code>denied</code>
+            and omits <code>deny_reason</code>.
+          </p>
 
           <h3><code>agent-access cancel</code></h3>
           <pre><code>agent-access cancel [--json] &lt;request-id&gt;</code></pre>

@@ -1099,7 +1099,7 @@ func (s *MemoryStore) ResumeSnoozedRequest(_ context.Context, requestID string, 
 	return cloneRecord(r), nil
 }
 
-func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
+func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, denyReason *pb.SealedEnvelope, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.requests[requestID]
@@ -1116,6 +1116,9 @@ func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, n
 	r.State = pb.RequestState_REQUEST_STATE_DENIED
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
+	if denyReason != nil {
+		r.DenyReason = proto.Clone(denyReason).(*pb.SealedEnvelope)
+	}
 	delete(s.readyAt, requestID)
 	return cloneRecord(r), nil
 }

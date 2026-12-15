@@ -233,6 +233,20 @@ func ValidateRequestPayload(p *pb.RequestPayload) error {
 	return nil
 }
 
+// ValidateDenyReasonPayload validates a decrypted E2EE DenyReasonPayload.
+func ValidateDenyReasonPayload(p *pb.DenyReasonPayload) error {
+	if p == nil {
+		return errors.New("deny reason payload is required")
+	}
+	if err := requireNonEmpty("reason", p.Reason); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(p.Reason); n > MaxReasonRunes {
+		return fmt.Errorf("reason exceeds %d characters (got %d)", MaxReasonRunes, n)
+	}
+	return nil
+}
+
 // ValidatePairingSecretPayload validates decrypted HPKE pairing credentials.
 func ValidatePairingSecretPayload(p *pb.PairingSecretPayload) error {
 	if p == nil {
@@ -494,6 +508,20 @@ func ValidateSnoozeRequest(r *pb.SnoozeRequest) error {
 	return nil
 }
 
+// ValidateDenyRequestRequest validates POST /v1/requests/{id}/deny. An empty
+// request (no deny_reason) is a valid denial without a reason.
+func ValidateDenyRequestRequest(r *pb.DenyRequestRequest) error {
+	if r == nil {
+		return errors.New("deny request is required")
+	}
+	if r.DenyReason != nil {
+		if err := ValidateSealedEnvelope(r.DenyReason); err != nil {
+			return fmt.Errorf("deny_reason: %w", err)
+		}
+	}
+	return nil
+}
+
 func isLowerHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -616,6 +644,14 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 	if r.State == pb.RequestState_REQUEST_STATE_SNOOZED {
 		if r.SnoozeUntil == nil || *r.SnoozeUntil <= 0 {
 			return errors.New("snooze_until must be > 0 when state is SNOOZED")
+		}
+	}
+	if r.DenyReason != nil {
+		if r.State != pb.RequestState_REQUEST_STATE_DENIED {
+			return errors.New("deny_reason is only valid when state is DENIED")
+		}
+		if err := ValidateSealedEnvelope(r.DenyReason); err != nil {
+			return fmt.Errorf("deny_reason: %w", err)
 		}
 	}
 	return ValidateSealedEnvelope(r.Payload)

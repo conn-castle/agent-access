@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -657,6 +659,131 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 			}
 			if tc.wantStderr != "" && !strings.Contains(errBuf.String(), tc.wantStderr) {
 				t.Fatalf("got stderr=%q want substring %q", errBuf.String(), tc.wantStderr)
+			}
+		})
+	}
+}
+
+func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
+	const reason = "Wrong AWS account; retry with --profile prod."
+	hostKey := make([]byte, e2ee.KeySize) // Matches saveTestConfig's host key.
+	seal := func(key []byte, plaintext []byte) *pb.SealedEnvelope {
+		t.Helper()
+		env, err := e2ee.SealStandalone(key, e2ee.PurposeDenyReason, "req-denied", "host-test", plaintext)
+		if err != nil {
+			t.Fatalf("SealStandalone: %v", err)
+		}
+		return env
+	}
+	marshal := func(text string) []byte {
+		t.Helper()
+		raw, err := proto.Marshal(&pb.DenyReasonPayload{Reason: text})
+		if err != nil {
+			t.Fatalf("marshal deny reason: %v", err)
+		}
+		return raw
+	}
+	const unreadable = "deny reason could not be read"
+
+	cases := []struct {
+		name       string
+		args       []string
+		denyReason *pb.SealedEnvelope
+		wantExit   int
+		wantStdout string // Exact trimmed stdout for text output.
+		wantJSON   map[string]any
+		wantStderr string
+	}{
+		{
+			name:       "wait text with reason",
+			args:       []string{"wait", "--timeout", "0", "req-denied"},
+			denyReason: seal(hostKey, marshal(reason)),
+			wantStdout: "denied (reason=" + reason + ")",
+		},
+		{
+			name:       "wait json with reason",
+			args:       []string{"wait", "--timeout", "0", "--json", "req-denied"},
+			denyReason: seal(hostKey, marshal(reason)),
+			wantJSON:   map[string]any{"id": "req-denied", "state": "denied", "deny_reason": reason},
+		},
+		{
+			name:       "long-poll wait with reason",
+			args:       []string{"wait", "--timeout", "5s", "req-denied"},
+			denyReason: seal(hostKey, marshal(reason)),
+			wantStdout: "denied (reason=" + reason + ")",
+		},
+		{
+			name:       "wait text without reason",
+			args:       []string{"wait", "--timeout", "0", "req-denied"},
+			wantStdout: "denied",
+		},
+		{
+			name:     "wait json without reason omits deny_reason",
+			args:     []string{"wait", "--timeout", "0", "--json", "req-denied"},
+			wantJSON: map[string]any{"id": "req-denied", "state": "denied"},
+		},
+		{
+			name:       "cancel of an already denied request with reason",
+			args:       []string{"cancel", "req-denied"},
+			denyReason: seal(hostKey, marshal(reason)),
+			wantStdout: "denied (reason=" + reason + ")",
+		},
+		{
+			name:       "reason sealed with another host key fails",
+			args:       []string{"wait", "--timeout", "0", "req-denied"},
+			denyReason: seal(bytes.Repeat([]byte{0x01}, e2ee.KeySize), marshal(reason)),
+			wantExit:   1,
+			wantStderr: unreadable,
+		},
+		{
+			name:       "blank decrypted reason fails validation",
+			args:       []string{"wait", "--timeout", "0", "--json", "req-denied"},
+			denyReason: seal(hostKey, marshal("   ")),
+			wantExit:   1,
+			wantStderr: unreadable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+				if r.Method == http.MethodPost {
+					raw, _ := proto.Marshal(&pb.ErrorResponse{Code: pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, Message: "invalid state"})
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write(raw)
+					return
+				}
+				rec := validTestRecord("req-denied", pb.RequestState_REQUEST_STATE_DENIED)
+				rec.DenyReason = tc.denyReason
+				raw, _ := proto.Marshal(rec)
+				_, _ = w.Write(raw)
+			}))
+			defer srv.Close()
+
+			saveTestConfig(t, srv.URL)
+			var out, errBuf bytes.Buffer
+			code := Run(context.Background(), tc.args, &out, &errBuf)
+			if code != tc.wantExit {
+				t.Fatalf("got exit=%d want=%d (stdout=%q stderr=%q)", code, tc.wantExit, out.String(), errBuf.String())
+			}
+			switch {
+			case tc.wantExit != 0:
+				if out.Len() != 0 || !strings.Contains(errBuf.String(), tc.wantStderr) || !strings.Contains(errBuf.String(), "req-denied was denied") {
+					t.Fatalf("expected explicit deny reason failure, got stdout=%q stderr=%q", out.String(), errBuf.String())
+				}
+			case tc.wantJSON != nil:
+				var got map[string]any
+				if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+					t.Fatalf("unmarshal stdout %q: %v", out.String(), err)
+				}
+				if !reflect.DeepEqual(got, tc.wantJSON) {
+					t.Fatalf("got JSON=%v want=%v", got, tc.wantJSON)
+				}
+			default:
+				if strings.TrimSpace(out.String()) != tc.wantStdout {
+					t.Fatalf("got stdout=%q want=%q", out.String(), tc.wantStdout)
+				}
 			}
 		})
 	}

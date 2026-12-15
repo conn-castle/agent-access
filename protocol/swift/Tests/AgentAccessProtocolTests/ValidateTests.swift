@@ -210,6 +210,71 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     #expect(throws: ProtocolValidationError.self) {
         try StrictProtobuf.decode(Agentaccess_V1_ListRequestsResponse.self, from: field(1, Data()) + field(1, record))
     }
+
+    // deny_reason envelopes are inspected recursively on both the deny request and the record.
+    _ = try StrictProtobuf.decode(Agentaccess_V1_DenyRequestRequest.self, from: field(1, sealed))
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_DenyRequestRequest.self, from: field(1, sealed + group))
+    }
+    let deniedRecord = field(13, sealed + group)
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_AuthRequestRecord.self, from: deniedRecord)
+    }
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_ListRequestsResponse.self, from: field(1, deniedRecord))
+    }
+}
+
+@Test func denyReasonPayloadRequestAndRecordValidation() throws {
+    // DenyReasonPayload: non-blank, bounded by Unicode scalars (parity with Go runes).
+    var payload = Agentaccess_V1_DenyReasonPayload()
+    for reason in ["Wrong AWS account; retry with the prod profile.", String(repeating: "é", count: ProtocolConstants.maxReasonRunes)] {
+        payload.reason = reason
+        try validateDenyReasonPayload(payload)
+    }
+    for reason in ["", " \n\t ", String(repeating: "é", count: ProtocolConstants.maxReasonRunes + 1)] {
+        payload.reason = reason
+        #expect(throws: ProtocolValidationError.self) { try validateDenyReasonPayload(payload) }
+    }
+
+    // DenyRequestRequest: an empty body is a bare denial; a present envelope must be well formed.
+    let bare = try StrictProtobuf.decode(Agentaccess_V1_DenyRequestRequest.self, from: Data(), validate: validateDenyRequestRequest)
+    #expect(!bare.hasDenyReason)
+    var badSalt = makeSealedEnvelope()
+    badSalt.salt = Data(repeating: 0x01, count: ProtocolConstants.keySize - 1)
+    var denyRequest = Agentaccess_V1_DenyRequestRequest()
+    denyRequest.denyReason = makeSealedEnvelope()
+    try validateDenyRequestRequest(denyRequest)
+    for bad in [Agentaccess_V1_SealedEnvelope(), badSalt] {
+        denyRequest.denyReason = bad
+        #expect(throws: ProtocolValidationError.self) { try validateDenyRequestRequest(denyRequest) }
+    }
+
+    // AuthRequestRecord: deny_reason is valid only on DENIED records.
+    var record = Agentaccess_V1_AuthRequestRecord()
+    record.id = "req-1"
+    record.userID = "user-1"
+    record.hostID = "host-1"
+    record.state = .denied
+    record.createdAt = 1000
+    record.triggerAt = 1000
+    record.escalateAt = 1300
+    record.expiresAt = 87400
+    record.payload = makeSealedEnvelope()
+    try validateAuthRequestRecord(record)
+    record.denyReason = makeSealedEnvelope()
+    try validateAuthRequestRecord(record)
+
+    var malformed = record
+    malformed.denyReason = badSalt
+    #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(malformed) }
+    for state in [Agentaccess_V1_RequestState.pending, .completed, .cancelled, .expired] {
+        var wrongState = record
+        wrongState.state = state
+        #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(wrongState) }
+        wrongState.clearDenyReason()
+        try validateAuthRequestRecord(wrongState)
+    }
 }
 
 @Test func strictProtobufRejectsWireGroupTags() throws {

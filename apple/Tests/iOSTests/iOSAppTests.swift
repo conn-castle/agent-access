@@ -129,7 +129,10 @@ private final class TestRelayClient: RelayClientProtocol, @unchecked Sendable {
         throw RelayClientError.notFound("unused")
     }
 
-    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
+    func denyRequest(
+        id: String,
+        denyReason: Agentaccess_V1_SealedEnvelope?
+    ) async throws -> Agentaccess_V1_AuthRequestRecord {
         throw RelayClientError.notFound("unused")
     }
 

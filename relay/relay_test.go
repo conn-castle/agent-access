@@ -1285,6 +1285,88 @@ func TestExpiryAfterGetRequestStillRunsSchedulerCleanupAndWaiters(t *testing.T) 
 	}
 }
 
+func TestDenyRequestStoresAndReturnsOpaqueDenyReason(t *testing.T) {
+	srv, _, _, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	const reason = "Wrong AWS account; retry with the prod profile."
+
+	create := func(reqID string) {
+		t.Helper()
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create %s status %d", reqID, code)
+		}
+	}
+	sealReason := func(reqID, text string) *pb.SealedEnvelope {
+		t.Helper()
+		env, err := e2ee.SealDenyReason(hostKey, reqID, hostID, &pb.DenyReasonPayload{Reason: text})
+		if err != nil {
+			t.Fatalf("SealDenyReason: %v", err)
+		}
+		return env
+	}
+	hostGet := func(reqID string) *pb.AuthRequestRecord {
+		t.Helper()
+		var rec pb.AuthRequestRecord
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK {
+			t.Fatalf("get %s status %d", reqID, code)
+		}
+		if err := protocol.ValidateAuthRequestRecord(&rec); err != nil {
+			t.Fatalf("get %s returned invalid record: %v", reqID, err)
+		}
+		return &rec
+	}
+
+	// With a reason: the envelope round-trips untouched and only the host key opens it.
+	create("req-deny-reason")
+	sent := sealReason("req-deny-reason", reason)
+	var denied pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-deny-reason/deny", macToken, &pb.DenyRequestRequest{DenyReason: sent}, &denied); code != http.StatusOK {
+		t.Fatalf("deny with reason status %d", code)
+	}
+	if denied.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(denied.DenyReason, sent) {
+		t.Fatalf("deny response: state=%v deny_reason=%v", denied.State, denied.DenyReason)
+	}
+	got := hostGet("req-deny-reason")
+	opened, err := e2ee.OpenDenyReason(hostKey, got.Id, hostID, got.DenyReason)
+	if err != nil || opened.Reason != reason {
+		t.Fatalf("host OpenDenyReason: payload=%v err=%v", opened, err)
+	}
+
+	// A second denial conflicts and cannot replace the stored reason.
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-deny-reason/deny", macToken, &pb.DenyRequestRequest{
+		DenyReason: sealReason("req-deny-reason", "a different reason"),
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("expected 409 for repeated deny, got %d", code)
+	}
+	if got := hostGet("req-deny-reason"); !proto.Equal(got.DenyReason, sent) {
+		t.Fatalf("repeated deny replaced stored deny reason: %v", got.DenyReason)
+	}
+
+	// Empty body: bare denial without a reason.
+	create("req-deny-bare")
+	denied.Reset()
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-deny-bare/deny", macToken, nil, &denied); code != http.StatusOK {
+		t.Fatalf("bare deny status %d", code)
+	}
+	if denied.State != pb.RequestState_REQUEST_STATE_DENIED || denied.DenyReason != nil || hostGet("req-deny-bare").DenyReason != nil {
+		t.Fatalf("bare deny must not carry a deny reason: %+v", &denied)
+	}
+
+	// Malformed envelope: rejected before any state change.
+	create("req-deny-malformed")
+	malformed := sealReason("req-deny-malformed", reason)
+	malformed.Salt = malformed.Salt[:protocol.KeySize-1]
+	var errResp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-deny-malformed/deny", macToken, &pb.DenyRequestRequest{DenyReason: malformed}, &errResp); code != http.StatusBadRequest || errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+		t.Fatalf("expected 400 INVALID_REQUEST for malformed deny reason, got %d %+v", code, &errResp)
+	}
+	if got := hostGet("req-deny-malformed"); got.State != pb.RequestState_REQUEST_STATE_PENDING || got.DenyReason != nil {
+		t.Fatalf("malformed deny changed request: state=%v deny_reason=%v", got.State, got.DenyReason)
+	}
+}
+
 func TestMutatingEndpointsOnExpiredRequestCloseWSAndNotifyWaiters(t *testing.T) {
 	for _, tc := range []struct {
 		name string

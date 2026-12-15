@@ -1355,7 +1355,7 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 			_, err := store.SnoozeRequest(ctx, "user-req", id, afterExp.Add(time.Minute), afterExp.Add(5*time.Minute), afterExp)
 			return err
 		}},
-		{"DenyRequest", func(id string) error { _, err := store.DenyRequest(ctx, "user-req", id, afterExp); return err }},
+		{"DenyRequest", func(id string) error { _, err := store.DenyRequest(ctx, "user-req", id, nil, afterExp); return err }},
 		{"CancelRequest", func(id string) error {
 			_, err := store.CancelRequest(ctx, "user-req", "host-req", id, afterExp)
 			return err

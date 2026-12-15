@@ -128,7 +128,10 @@ public protocol RelayClientProtocol: Sendable {
 
     func snoozeRequest(id: String, durationSeconds: UInt32) async throws -> Agentaccess_V1_AuthRequestRecord
 
-    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord
+    func denyRequest(
+        id: String,
+        denyReason: Agentaccess_V1_SealedEnvelope?
+    ) async throws -> Agentaccess_V1_AuthRequestRecord
 
     func verifyAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus
 
@@ -897,12 +900,23 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         )
     }
 
-    public func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
+    public func denyRequest(
+        id: String,
+        denyReason: Agentaccess_V1_SealedEnvelope?
+    ) async throws -> Agentaccess_V1_AuthRequestRecord {
+        // Without a reason this serializes to an empty body: a bare denial.
+        var req = Agentaccess_V1_DenyRequestRequest()
+        if let denyReason {
+            req.denyReason = denyReason
+        }
+        try validateDenyRequestRequest(req)
+
         let escapedID = try escapePathComponent(id)
         return try await performProto(
             method: "POST",
             path: "/v1/requests/\(escapedID)/deny",
             requiresAuth: true,
+            body: req,
             responseType: Agentaccess_V1_AuthRequestRecord.self,
             validate: validateAuthRequestRecord
         )

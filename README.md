@@ -67,6 +67,8 @@ agent-access wait --timeout 0 "$REQ_ID"
 agent-access wait --timeout 60s --json "$REQ_ID"
 ```
 
+When you deny a request in the Apple app you can optionally type a short reason (for example, "wrong AWS account, retry with the prod profile"). The reason is end-to-end encrypted and returned to the agent: `wait` prints `denied (reason=<text>)`, or `"deny_reason": "<text>"` with `--json`. A denial without a reason prints plain `denied` and omits `deny_reason`.
+
 ### 4. Cancel an active request
 
 ```bash

@@ -241,6 +241,11 @@ type ddbRequestItem struct {
 	PayloadVersion    uint32  `dynamodbav:"payload_version,omitempty"`
 	PayloadSalt       []byte  `dynamodbav:"payload_salt,omitempty"`
 	PayloadCiphertext []byte  `dynamodbav:"payload_ciphertext,omitempty"`
+
+	DenyReasonPresent    bool   `dynamodbav:"deny_reason_present,omitempty"`
+	DenyReasonVersion    uint32 `dynamodbav:"deny_reason_version,omitempty"`
+	DenyReasonSalt       []byte `dynamodbav:"deny_reason_salt,omitempty"`
+	DenyReasonCiphertext []byte `dynamodbav:"deny_reason_ciphertext,omitempty"`
 }
 
 func userPK(userID string) string         { return "USER#" + userID }
@@ -465,6 +470,12 @@ func requestToDDBItem(rec *pb.AuthRequestRecord) *ddbRequestItem {
 		item.PayloadSalt = bytes.Clone(rec.Payload.Salt)
 		item.PayloadCiphertext = bytes.Clone(rec.Payload.Ciphertext)
 	}
+	if rec.DenyReason != nil {
+		item.DenyReasonPresent = true
+		item.DenyReasonVersion = rec.DenyReason.Version
+		item.DenyReasonSalt = bytes.Clone(rec.DenyReason.Salt)
+		item.DenyReasonCiphertext = bytes.Clone(rec.DenyReason.Ciphertext)
+	}
 	return item
 }
 
@@ -493,6 +504,13 @@ func (item *ddbRequestItem) toAuthRequestRecord() *pb.AuthRequestRecord {
 			Version:    item.PayloadVersion,
 			Salt:       bytes.Clone(item.PayloadSalt),
 			Ciphertext: bytes.Clone(item.PayloadCiphertext),
+		}
+	}
+	if item.DenyReasonPresent {
+		rec.DenyReason = &pb.SealedEnvelope{
+			Version:    item.DenyReasonVersion,
+			Salt:       bytes.Clone(item.DenyReasonSalt),
+			Ciphertext: bytes.Clone(item.DenyReasonCiphertext),
 		}
 	}
 	return rec
@@ -3058,7 +3076,7 @@ func (s *DynamoDBStore) ResumeSnoozedRequest(ctx context.Context, requestID stri
 	return nil, ErrInvalidState
 }
 
-func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
+func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID string, denyReason *pb.SealedEnvelope, now time.Time) (*pb.AuthRequestRecord, error) {
 	nowSec := now.Unix()
 	item, err := s.getRequestItem(ctx, requestID)
 	if err != nil {
@@ -3067,27 +3085,38 @@ func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID strin
 	if item.UserID != userID {
 		return nil, ErrNotFound
 	}
+	setExpr := "SET #state = :denied"
+	values := map[string]types.AttributeValue{
+		":denied":     &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_DENIED))},
+		":pending":    &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
+		":snoozed":    &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_SNOOZED))},
+		":inProgress": &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_IN_PROGRESS))},
+		":uid":        &types.AttributeValueMemberS{Value: userID},
+		":nowSec":     &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
+	}
+	if denyReason != nil {
+		// Written in the same conditional update as the state transition so the
+		// opaque envelope is stored if and only if this denial wins.
+		setExpr += ", deny_reason_present = :drPresent, deny_reason_version = :drVersion, deny_reason_salt = :drSalt, deny_reason_ciphertext = :drCiphertext"
+		values[":drPresent"] = &types.AttributeValueMemberBOOL{Value: true}
+		values[":drVersion"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(denyReason.Version), 10)}
+		values[":drSalt"] = &types.AttributeValueMemberB{Value: bytes.Clone(denyReason.Salt)}
+		values[":drCiphertext"] = &types.AttributeValueMemberB{Value: bytes.Clone(denyReason.Ciphertext)}
+	}
 	_, err = s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{
 				Update: &types.Update{
 					TableName:        &s.tableName,
 					Key:              ddbKey(requestPK(requestID), metaSK()),
-					UpdateExpression: aws.String("SET #state = :denied REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
+					UpdateExpression: aws.String(setExpr + " REMOVE active_device_id, snooze_until, ready_at_ns, gsi1_pk, gsi1_sk"),
 					ConditionExpression: aws.String(
 						"attribute_exists(pk) AND user_id = :uid AND (#state = :pending OR #state = :snoozed OR #state = :inProgress) AND expires_at > :nowSec",
 					),
 					ExpressionAttributeNames: map[string]string{
 						"#state": "state",
 					},
-					ExpressionAttributeValues: map[string]types.AttributeValue{
-						":denied":     &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_DENIED))},
-						":pending":    &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-						":snoozed":    &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_SNOOZED))},
-						":inProgress": &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_IN_PROGRESS))},
-						":uid":        &types.AttributeValueMemberS{Value: userID},
-						":nowSec":     &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
-					},
+					ExpressionAttributeValues: values,
 				},
 			},
 			{
@@ -3103,6 +3132,13 @@ func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID strin
 		rec.State = pb.RequestState_REQUEST_STATE_DENIED
 		rec.ActiveDeviceId = nil
 		rec.SnoozeUntil = nil
+		if denyReason != nil {
+			rec.DenyReason = &pb.SealedEnvelope{
+				Version:    denyReason.Version,
+				Salt:       bytes.Clone(denyReason.Salt),
+				Ciphertext: bytes.Clone(denyReason.Ciphertext),
+			}
+		}
 		return rec, nil
 	}
 	tce, ok := isTransactionCanceled(err)

@@ -129,6 +129,11 @@ message RequestPayload {
   optional string machine_id = 8;  // Optional, 64 lowercase hex SHA-256 of local host hardware UUID (E2EE only).
 }
 
+// Encrypted explanation the Apple app attaches when denying a request.
+message DenyReasonPayload {
+  string reason = 1; // Required, non-blank, 1..500 characters.
+}
+
 // HPKE-sealed credentials delivered from the Apple app to a newly paired host.
 message PairingSecretPayload {
   string host_id = 1;
@@ -246,6 +251,7 @@ message AuthRequestRecord {
   uint32 attempt = 10;
   SealedEnvelope payload = 11;
   optional int64 snooze_until = 12;
+  SealedEnvelope deny_reason = 13; // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
 }
 
 message CreateRequestRequest {
@@ -267,6 +273,11 @@ message ReadyResponse {
 
 message SnoozeRequest {
   uint32 duration_seconds = 1;
+}
+
+// POST /v1/requests/{id}/deny (an empty body is a denial without a reason).
+message DenyRequestRequest {
+  SealedEnvelope deny_reason = 1; // Optional encrypted DenyReasonPayload.
 }
 
 // Account Key race-guard registration.

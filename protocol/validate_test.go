@@ -259,6 +259,11 @@ func TestUnmarshalStrictRejectsDuplicateOrConflictingOneofs(t *testing.T) {
 	}
 }
 
+// nestedGroupField encodes a submessage field whose body is a lone StartGroup tag.
+func nestedGroupField(num protowire.Number) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), []byte{0x0B})
+}
+
 func TestUnmarshalStrictRejectsWireGroupTags(t *testing.T) {
 	deepStartGroup := bytes.Repeat([]byte{0x0B}, 5000)
 	singleStartGroup := []byte{0x0B}
@@ -314,6 +319,14 @@ func TestUnmarshalStrictRejectsWireGroupTags(t *testing.T) {
 		{"deep 5000 StartGroup on WireFrame", deepStartGroup, func(b []byte) error {
 			var m pb.WireFrame
 			return UnmarshalStrict(b, &m, ValidateWireFrame)
+		}},
+		{"nested StartGroup inside DenyRequestRequest.deny_reason", nestedGroupField(1), func(b []byte) error {
+			var m pb.DenyRequestRequest
+			return UnmarshalStrict(b, &m, nil)
+		}},
+		{"nested StartGroup inside AuthRequestRecord.deny_reason", nestedGroupField(13), func(b []byte) error {
+			var m pb.AuthRequestRecord
+			return UnmarshalStrict(b, &m, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -674,6 +687,14 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		}
 	}
 
+	// Valid denied with an encrypted deny reason.
+	deniedWithReason := validAuthRequestRecord()
+	deniedWithReason.State = pb.RequestState_REQUEST_STATE_DENIED
+	deniedWithReason.DenyReason = validSealedEnvelope()
+	if err := ValidateAuthRequestRecord(deniedWithReason); err != nil {
+		t.Fatalf("expected valid denied record with deny_reason, got %v", err)
+	}
+
 	if err := ValidateAuthRequestRecord(nil); err == nil {
 		t.Fatal("expected error for nil AuthRequestRecord")
 	}
@@ -721,6 +742,16 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		{"short payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize-1) }},
 		{"long payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize+1) }},
 		{"short payload ciphertext", func(r *pb.AuthRequestRecord) { r.Payload.Ciphertext = make([]byte, AESGCMTagSize-1) }},
+		{"deny_reason on pending", func(r *pb.AuthRequestRecord) { r.DenyReason = validSealedEnvelope() }},
+		{"deny_reason on cancelled", func(r *pb.AuthRequestRecord) {
+			r.State = pb.RequestState_REQUEST_STATE_CANCELLED
+			r.DenyReason = validSealedEnvelope()
+		}},
+		{"denied with malformed deny_reason", func(r *pb.AuthRequestRecord) {
+			r.State = pb.RequestState_REQUEST_STATE_DENIED
+			r.DenyReason = validSealedEnvelope()
+			r.DenyReason.Salt = nil
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -728,6 +759,56 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 			tc.mutate(r)
 			if err := ValidateAuthRequestRecord(r); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateDenyReasonPayloadAndRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason string
+		ok     bool
+	}{
+		{"short reason", "Wrong AWS account; retry with the prod profile.", true},
+		{"max runes", strings.Repeat("é", MaxReasonRunes), true},
+		{"empty", "", false},
+		{"whitespace only", " \n\t ", false},
+		{"over max runes", strings.Repeat("é", MaxReasonRunes+1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateDenyReasonPayload(&pb.DenyReasonPayload{Reason: tc.reason})
+			if (err == nil) != tc.ok {
+				t.Fatalf("ValidateDenyReasonPayload ok=%v, got err=%v", tc.ok, err)
+			}
+		})
+	}
+	if err := ValidateDenyReasonPayload(nil); err == nil {
+		t.Fatal("expected error for nil DenyReasonPayload")
+	}
+
+	// An empty body is a bare denial; a present envelope must be well formed.
+	var bare pb.DenyRequestRequest
+	if err := UnmarshalStrict(nil, &bare, ValidateDenyRequestRequest); err != nil || bare.DenyReason != nil {
+		t.Fatalf("expected empty body to decode as a bare denial, got reason=%v err=%v", bare.DenyReason, err)
+	}
+	if err := ValidateDenyRequestRequest(&pb.DenyRequestRequest{DenyReason: validSealedEnvelope()}); err != nil {
+		t.Fatalf("expected valid deny request with reason, got %v", err)
+	}
+	if err := ValidateDenyRequestRequest(nil); err == nil {
+		t.Fatal("expected error for nil DenyRequestRequest")
+	}
+	for name, mutate := range map[string]func(*pb.SealedEnvelope){
+		"empty envelope":   func(e *pb.SealedEnvelope) { *e = pb.SealedEnvelope{} },
+		"bad version":      func(e *pb.SealedEnvelope) { e.Version = 2 },
+		"short salt":       func(e *pb.SealedEnvelope) { e.Salt = e.Salt[:KeySize-1] },
+		"short ciphertext": func(e *pb.SealedEnvelope) { e.Ciphertext = e.Ciphertext[:AESGCMTagSize-1] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := validSealedEnvelope()
+			mutate(env)
+			if err := ValidateDenyRequestRequest(&pb.DenyRequestRequest{DenyReason: env}); err == nil {
+				t.Fatalf("expected error for %s", name)
 			}
 		})
 	}

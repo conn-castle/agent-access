@@ -1009,5 +1009,57 @@ struct CrossStackE2ETests {
         passed = true
         await harness.verifyCleanTeardown(context: "failedCommandPreservesTerminalOutputAndRetrySucceeds")
     }
+
+    // Scenario 5: A deny reason typed in the app reaches the real CLI end-to-end encrypted;
+    // a blank reason stays a bare denial.
+    @Test @MainActor
+    func denyReasonReachesCLIEndToEndEncrypted() async throws {
+        DiagnosticLog.clearLogs()
+        let harness = try CrossStackHarness()
+        var passed = false
+        defer {
+            if !passed {
+                harness.dumpDiagnostics(context: "denyReasonReachesCLIEndToEndEncrypted")
+            }
+        }
+
+        try await harness.startRelay()
+        let (coordinator, _) = try await harness.setupSignedInCoordinator()
+        _ = try await harness.pairHost(coordinator: coordinator, isLocalMacHost: false)
+
+        let denyReason = "Wrong AWS account — retry with --profile prod"
+        let reasonedID = try await harness.submitRequest(reason: "Cross-stack deny reason test", command: ["/usr/bin/true"])
+        let bareID = try await harness.submitRequest(reason: "Cross-stack bare deny test", command: ["/usr/bin/true"])
+        let requestsFound = await waitUntil(timeout: .seconds(10)) {
+            try? await coordinator.refreshRequests()
+            return Set(coordinator.requests.map(\.id)).isSuperset(of: [reasonedID, bareID])
+        }
+        try #require(requestsFound)
+
+        try await coordinator.deny(requestID: reasonedID, reason: "  \(denyReason)\n")
+        try await coordinator.deny(requestID: bareID, reason: "   ")
+
+        func waitJSON(_ requestID: String) async throws -> [String: String] {
+            let result = try await harness.runCLI(["wait", "--timeout", "10s", "--json", requestID])
+            try #require(result.status == 0, "wait --json failed: \(result.stderr)")
+            return try #require(try JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: String])
+        }
+        func waitText(_ requestID: String) async throws -> String {
+            let result = try await harness.runCLI(["wait", "--timeout", "0", requestID])
+            try #require(result.status == 0, "wait failed: \(result.stderr)")
+            return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        #expect(try await waitJSON(reasonedID) == ["id": reasonedID, "state": "denied", "deny_reason": denyReason])
+        #expect(try await waitText(reasonedID) == "denied (reason=\(denyReason))")
+        #expect(try await waitJSON(bareID) == ["id": bareID, "state": "denied"])
+        #expect(try await waitText(bareID) == "denied")
+
+        // The relay only ever handled the opaque envelope.
+        #expect(!harness.relayLogContents().contains(denyReason))
+
+        passed = true
+        await harness.verifyCleanTeardown(context: "denyReasonReachesCLIEndToEndEncrypted")
+    }
 }
 #endif

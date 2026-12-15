@@ -465,7 +465,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	timeout := fs.Duration("timeout", 60*time.Second, "maximum time to wait (0 checks current state immediately)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, "Usage: agent-access wait [--timeout <duration>] [--json] <request-id>\n\nWait boundedly for a request to reach a terminal state without cancelling on timeout.\nExit code is 0 whenever a valid request state is returned.\n\nFlags:\n")
+		fmt.Fprint(stderr, "Usage: agent-access wait [--timeout <duration>] [--json] <request-id>\n\nWait boundedly for a request to reach a terminal state without cancelling on timeout.\nExit code is 0 whenever a valid request state is returned.\nA denied request prints \"denied (reason=<text>)\" (\"deny_reason\" with --json) when the human gave a reason.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"timeout": true})); err != nil {
@@ -495,14 +495,14 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		rec, err := client.GetRequest(ctx, reqID, 0)
 		if err != nil {
 			if errors.Is(err, protocol.ErrExpired) {
-				return printRequestState(stdout, &pb.AuthRequestRecord{
+				return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 					Id:    reqID,
 					State: pb.RequestState_REQUEST_STATE_EXPIRED,
 				}, *jsonOut)
 			}
 			return err
 		}
-		return printRequestState(stdout, rec, *jsonOut)
+		return printRequestState(stdout, cfg, rec, *jsonOut)
 	}
 
 	deadline := time.Now().Add(*timeout)
@@ -511,19 +511,19 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			if lastRec != nil {
-				return printRequestState(stdout, lastRec, *jsonOut)
+				return printRequestState(stdout, cfg, lastRec, *jsonOut)
 			}
 			rec, err := client.GetRequest(ctx, reqID, 0)
 			if err != nil {
 				if errors.Is(err, protocol.ErrExpired) {
-					return printRequestState(stdout, &pb.AuthRequestRecord{
+					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 						Id:    reqID,
 						State: pb.RequestState_REQUEST_STATE_EXPIRED,
 					}, *jsonOut)
 				}
 				return err
 			}
-			return printRequestState(stdout, rec, *jsonOut)
+			return printRequestState(stdout, cfg, rec, *jsonOut)
 		}
 
 		if remaining < time.Second {
@@ -531,7 +531,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				rec, err := client.GetRequest(ctx, reqID, 0)
 				if err != nil {
 					if errors.Is(err, protocol.ErrExpired) {
-						return printRequestState(stdout, &pb.AuthRequestRecord{
+						return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 							Id:    reqID,
 							State: pb.RequestState_REQUEST_STATE_EXPIRED,
 						}, *jsonOut)
@@ -551,12 +551,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				}
 				lastRec = rec
 				if protocol.IsTerminalState(rec.State) {
-					return printRequestState(stdout, rec, *jsonOut)
+					return printRequestState(stdout, cfg, rec, *jsonOut)
 				}
 			}
 			rem := time.Until(deadline)
 			if rem <= 0 {
-				return printRequestState(stdout, lastRec, *jsonOut)
+				return printRequestState(stdout, cfg, lastRec, *jsonOut)
 			}
 			select {
 			case <-ctx.Done():
@@ -566,7 +566,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			rec, err := client.GetRequest(ctx, reqID, 0)
 			if err != nil {
 				if errors.Is(err, protocol.ErrExpired) {
-					return printRequestState(stdout, &pb.AuthRequestRecord{
+					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 						Id:    reqID,
 						State: pb.RequestState_REQUEST_STATE_EXPIRED,
 					}, *jsonOut)
@@ -574,12 +574,12 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				if ctx.Err() == nil && lastRec != nil {
 					var cliErr *CLIError
 					if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
-						return printRequestState(stdout, lastRec, *jsonOut)
+						return printRequestState(stdout, cfg, lastRec, *jsonOut)
 					}
 				}
 				return err
 			}
-			return printRequestState(stdout, rec, *jsonOut)
+			return printRequestState(stdout, cfg, rec, *jsonOut)
 		}
 
 		waitSec := int(remaining / time.Second)
@@ -595,7 +595,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		cancel()
 		if err != nil {
 			if errors.Is(err, protocol.ErrExpired) {
-				return printRequestState(stdout, &pb.AuthRequestRecord{
+				return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 					Id:    reqID,
 					State: pb.RequestState_REQUEST_STATE_EXPIRED,
 				}, *jsonOut)
@@ -616,37 +616,48 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 					continue
 				}
 				if lastRec != nil {
-					return printRequestState(stdout, lastRec, *jsonOut)
+					return printRequestState(stdout, cfg, lastRec, *jsonOut)
 				}
 				return err
 			}
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				if lastRec != nil {
-					return printRequestState(stdout, lastRec, *jsonOut)
+					return printRequestState(stdout, cfg, lastRec, *jsonOut)
 				}
 				rec, fallbackErr := client.GetRequest(ctx, reqID, 0)
 				if fallbackErr != nil {
 					if errors.Is(fallbackErr, protocol.ErrExpired) {
-						return printRequestState(stdout, &pb.AuthRequestRecord{
+						return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 							Id:    reqID,
 							State: pb.RequestState_REQUEST_STATE_EXPIRED,
 						}, *jsonOut)
 					}
 					return fallbackErr
 				}
-				return printRequestState(stdout, rec, *jsonOut)
+				return printRequestState(stdout, cfg, rec, *jsonOut)
 			}
 			return err
 		}
 		lastRec = rec
 		if protocol.IsTerminalState(rec.State) {
-			return printRequestState(stdout, rec, *jsonOut)
+			return printRequestState(stdout, cfg, rec, *jsonOut)
 		}
 	}
 }
 
-func printRequestState(w io.Writer, rec *pb.AuthRequestRecord, jsonOut bool) error {
+// printRequestState prints the request state. A denied request carrying an
+// encrypted deny reason is decrypted with the paired host key; a reason that
+// cannot be decrypted or validated is an error rather than being silently dropped.
+func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, jsonOut bool) error {
 	state := protocol.FormatRequestState(rec.State)
+	var denyReason string
+	if rec.DenyReason != nil {
+		reason, err := openDenyReason(cfg, rec)
+		if err != nil {
+			return fmt.Errorf("request %s was denied, but its deny reason could not be read: %w; ask the human for the reason, or run `agent-access init` if this host's pairing changed", rec.Id, err)
+		}
+		denyReason = reason
+	}
 	if jsonOut {
 		obj := map[string]any{
 			"id":    rec.Id,
@@ -655,14 +666,32 @@ func printRequestState(w io.Writer, rec *pb.AuthRequestRecord, jsonOut bool) err
 		if rec.State == pb.RequestState_REQUEST_STATE_SNOOZED && rec.SnoozeUntil != nil {
 			obj["resume_at"] = time.Unix(*rec.SnoozeUntil, 0).UTC().Format(time.RFC3339)
 		}
+		if denyReason != "" {
+			obj["deny_reason"] = denyReason
+		}
 		return writeJSON(w, obj)
 	}
-	if rec.State == pb.RequestState_REQUEST_STATE_SNOOZED && rec.SnoozeUntil != nil {
+	switch {
+	case rec.State == pb.RequestState_REQUEST_STATE_SNOOZED && rec.SnoozeUntil != nil:
 		fmt.Fprintf(w, "%s (resume_at=%s)\n", state, time.Unix(*rec.SnoozeUntil, 0).UTC().Format(time.RFC3339))
-		return nil
+	case denyReason != "":
+		fmt.Fprintf(w, "%s (reason=%s)\n", state, denyReason)
+	default:
+		fmt.Fprintln(w, state)
 	}
-	fmt.Fprintln(w, state)
 	return nil
+}
+
+func openDenyReason(cfg *HostConfig, rec *pb.AuthRequestRecord) (string, error) {
+	hostKey, err := cfg.HostKey()
+	if err != nil {
+		return "", err
+	}
+	payload, err := e2ee.OpenDenyReason(hostKey, rec.Id, cfg.HostID, rec.DenyReason)
+	if err != nil {
+		return "", err
+	}
+	return payload.Reason, nil
 }
 
 func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -697,7 +726,7 @@ func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			cur, getErr := client.GetRequest(ctx, reqID, 0)
 			if getErr != nil {
 				if errors.Is(getErr, protocol.ErrExpired) {
-					return printRequestState(stdout, &pb.AuthRequestRecord{
+					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
 						Id:    reqID,
 						State: pb.RequestState_REQUEST_STATE_EXPIRED,
 					}, *jsonOut)
@@ -705,12 +734,12 @@ func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) err
 				return getErr
 			}
 			if protocol.IsTerminalState(cur.State) {
-				return printRequestState(stdout, cur, *jsonOut)
+				return printRequestState(stdout, cfg, cur, *jsonOut)
 			}
 		}
 		return err
 	}
-	return printRequestState(stdout, rec, *jsonOut)
+	return printRequestState(stdout, cfg, rec, *jsonOut)
 }
 
 func runHiddenHelper(ctx context.Context, args []string) error {

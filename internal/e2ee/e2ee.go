@@ -102,6 +102,8 @@ func newAESGCM(key []byte) (cipher.AEAD, error) {
 const (
 	// PurposeRequestPayload domain-separates sealed RequestPayload envelopes.
 	PurposeRequestPayload = "request-payload"
+	// PurposeDenyReason domain-separates sealed DenyReasonPayload envelopes.
+	PurposeDenyReason = "deny-reason"
 )
 
 func sealedInfoBytes(purpose, requestID, hostID string) []byte {
@@ -193,6 +195,31 @@ func OpenRequestPayload(hostKey []byte, requestID, hostID string, env *pb.Sealed
 	var payload pb.RequestPayload
 	if err := protocol.UnmarshalStrict(plaintext, &payload, protocol.ValidateRequestPayload); err != nil {
 		return nil, fmt.Errorf("decode request payload: %w", err)
+	}
+	return &payload, nil
+}
+
+// SealDenyReason validates and encrypts a DenyReasonPayload into a SealedEnvelope.
+func SealDenyReason(hostKey []byte, requestID, hostID string, payload *pb.DenyReasonPayload) (*pb.SealedEnvelope, error) {
+	if err := protocol.ValidateDenyReasonPayload(payload); err != nil {
+		return nil, fmt.Errorf("invalid deny reason payload: %w", err)
+	}
+	plaintext, err := proto.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal deny reason payload: %w", err)
+	}
+	return SealStandalone(hostKey, PurposeDenyReason, requestID, hostID, plaintext)
+}
+
+// OpenDenyReason decrypts and strictly validates a DenyReasonPayload envelope.
+func OpenDenyReason(hostKey []byte, requestID, hostID string, env *pb.SealedEnvelope) (*pb.DenyReasonPayload, error) {
+	plaintext, err := OpenStandalone(hostKey, PurposeDenyReason, requestID, hostID, env)
+	if err != nil {
+		return nil, err
+	}
+	var payload pb.DenyReasonPayload
+	if err := protocol.UnmarshalStrict(plaintext, &payload, protocol.ValidateDenyReasonPayload); err != nil {
+		return nil, fmt.Errorf("decode deny reason payload: %w", err)
 	}
 	return &payload, nil
 }

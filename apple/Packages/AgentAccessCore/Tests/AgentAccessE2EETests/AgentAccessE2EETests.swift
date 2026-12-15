@@ -145,6 +145,55 @@ private func makePubMAC(
     }
 }
 
+@Test func denyReasonSealOpenAndDomainSeparation() throws {
+    let acctKey = try E2EE.generateAccountKey()
+    let hostKey = try E2EE.deriveHostKey(accountKey: acctKey, hostID: "host-1")
+    let otherHostKey = try E2EE.deriveHostKey(accountKey: acctKey, hostID: "host-2")
+    var payload = Agentaccess_V1_DenyReasonPayload()
+    payload.reason = "Wrong AWS account; retry with the prod profile."
+
+    let envelope = try E2EE.sealDenyReason(hostKey: hostKey, requestID: "req-1", hostID: "host-1", payload: payload)
+    try validateSealedEnvelope(envelope)
+    #expect(envelope.ciphertext.range(of: Data("AWS".utf8)) == nil)
+    let decoded = try E2EE.openDenyReason(hostKey: hostKey, requestID: "req-1", hostID: "host-1", envelope: envelope)
+    #expect(decoded == payload)
+
+    // Bound to host key, requestID, hostID, and the deny-reason purpose.
+    #expect(throws: Error.self) {
+        _ = try E2EE.openDenyReason(hostKey: otherHostKey, requestID: "req-1", hostID: "host-1", envelope: envelope)
+    }
+    #expect(throws: Error.self) {
+        _ = try E2EE.openDenyReason(hostKey: hostKey, requestID: "req-2", hostID: "host-1", envelope: envelope)
+    }
+    #expect(throws: Error.self) {
+        _ = try E2EE.openDenyReason(hostKey: hostKey, requestID: "req-1", hostID: "host-2", envelope: envelope)
+    }
+    #expect(throws: Error.self) {
+        _ = try E2EE.openStandalone(
+            hostKey: hostKey, purpose: E2EE.purposeRequestPayload, requestID: "req-1", hostID: "host-1", envelope: envelope
+        )
+    }
+
+    // Invalid payloads are rejected on seal and, when sealed by a non-conforming peer, on open.
+    for reason in ["", "  \n ", String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1)] {
+        var bad = Agentaccess_V1_DenyReasonPayload()
+        bad.reason = reason
+        #expect(throws: ProtocolValidationError.self) {
+            _ = try E2EE.sealDenyReason(hostKey: hostKey, requestID: "req-1", hostID: "host-1", payload: bad)
+        }
+        let badEnvelope = try E2EE.sealStandalone(
+            hostKey: hostKey,
+            purpose: E2EE.purposeDenyReason,
+            requestID: "req-1",
+            hostID: "host-1",
+            plaintext: try bad.serializedData()
+        )
+        #expect(throws: ProtocolValidationError.self) {
+            _ = try E2EE.openDenyReason(hostKey: hostKey, requestID: "req-1", hostID: "host-1", envelope: badEnvelope)
+        }
+    }
+}
+
 @Test func pairingCodeNormalizationAndURIParsing() throws {
     let canonical = try PairingCrypto.normalizePairingCode("2345-6789-abcd-efgh-jkmn")
     #expect(canonical == "23456789ABCDEFGHJKMN")

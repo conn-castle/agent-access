@@ -31,7 +31,7 @@ private final class BillingMockRelayClient: RelayClientProtocol, @unchecked Send
     func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
     func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse { Agentaccess_V1_ReadyResponse() }
     func snoozeRequest(id: String, durationSeconds: UInt32) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
-    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
+    func denyRequest(id: String, denyReason: Agentaccess_V1_SealedEnvelope?) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
 
     func verifyAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus {
         lock.withLock { verifyCalls.append(jws) }
