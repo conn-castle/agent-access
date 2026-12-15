@@ -845,7 +845,10 @@ struct MacLoopbackHandlerTests {
     #expect(await !handler.hasActiveForwarder(for: remoteSession2ID))
 
     // Re-open and verify clearBrowserSession() also cancels active listeners.
-    try await handler.openCapturedURL(remoteAuthURL2, context: remoteContext2)
+    // Use a fresh port: the cancelled listener releases port2 asynchronously.
+    var remoteComps3 = URLComponents(string: "https://auth.example.com/authorize")!
+    remoteComps3.queryItems = [URLQueryItem(name: "redirect_uri", value: "http://127.0.0.1:\(try findFreeLoopbackPort())/cb")]
+    try await handler.openCapturedURL(remoteComps3.url!, context: remoteContext2)
     #expect(await handler.activeForwarderCount == 1)
     try await handler.clearBrowserSession()
     #expect(await handler.activeForwarderCount == 0)

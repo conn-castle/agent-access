@@ -518,12 +518,16 @@ func ValidateDenyRequestRequest(r *pb.DenyRequestRequest) error {
 	return validateDenyReasonEnvelope(r.DenyReason)
 }
 
+// ErrDenyReasonEnvelope marks a message whose only defect is a malformed
+// deny_reason envelope, so callers can still report the rest of the message.
+var ErrDenyReasonEnvelope = errors.New("deny_reason")
+
 func validateDenyReasonEnvelope(env *pb.SealedEnvelope) error {
 	if env == nil {
 		return nil
 	}
 	if err := ValidateSealedEnvelope(env); err != nil {
-		return fmt.Errorf("deny_reason: %w", err)
+		return fmt.Errorf("%w: %w", ErrDenyReasonEnvelope, err)
 	}
 	return nil
 }
@@ -655,10 +659,10 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 	if r.DenyReason != nil && r.State != pb.RequestState_REQUEST_STATE_DENIED {
 		return errors.New("deny_reason is only valid when state is DENIED")
 	}
-	if err := validateDenyReasonEnvelope(r.DenyReason); err != nil {
+	if err := ValidateSealedEnvelope(r.Payload); err != nil {
 		return err
 	}
-	return ValidateSealedEnvelope(r.Payload)
+	return validateDenyReasonEnvelope(r.DenyReason)
 }
 
 // ValidateErrorResponse validates a relay ErrorResponse body.

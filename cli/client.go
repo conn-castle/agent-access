@@ -256,13 +256,24 @@ func (c *Client) PollPairing(ctx context.Context, lookupID, pollToken string) (*
 // rejects a record for any request other than the one asked for, so the relay
 // cannot substitute another request's state or encrypted deny reason.
 func validateRequestRecord(rec *pb.AuthRequestRecord, reqID string) error {
-	if err := protocol.ValidateAuthRequestRecord(rec); err != nil {
+	err := protocol.ValidateAuthRequestRecord(rec)
+	if err != nil && !errors.Is(err, protocol.ErrDenyReasonEnvelope) {
 		return err
 	}
 	if rec.Id != reqID {
 		return fmt.Errorf("relay returned request %q, expected %q", rec.Id, reqID)
 	}
+	if err != nil {
+		// The record is a valid denial for this request; only its reason is malformed.
+		return denyReasonUnreadableError(reqID, err)
+	}
 	return nil
+}
+
+// denyReasonUnreadableError keeps the denied state visible when the encrypted
+// deny reason cannot be validated or decrypted.
+func denyReasonUnreadableError(reqID string, err error) error {
+	return fmt.Errorf("request %s was denied, but its deny reason could not be read: %w; ask the human for the reason, or run `agent-access init` if this host's pairing changed", reqID, err)
 }
 
 func (c *Client) CreateRequest(ctx context.Context, req *pb.CreateRequestRequest) (*pb.AuthRequestRecord, error) {

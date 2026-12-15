@@ -728,6 +728,12 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(wait, unreadable)
+
+	// A structurally malformed envelope still reports the denial, but never
+	// for a record that belongs to a different request.
+	rec.DenyReason.Salt = rec.DenyReason.Salt[:len(rec.DenyReason.Salt)-1]
+	run(wait, unreadable)
+	run(cancel, unreadable)
 	rec.Id = "req-other"
 	const wrongRecord = `relay returned request "req-other", expected "req-denied"`
 	run(wait, wrongRecord)

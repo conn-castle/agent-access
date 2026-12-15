@@ -655,7 +655,7 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 		}
 		payload, err := e2ee.OpenDenyReason(hostKey, rec.Id, cfg.HostID, rec.DenyReason)
 		if err != nil {
-			return fmt.Errorf("request %s was denied, but its deny reason could not be read: %w; ask the human for the reason, or run `agent-access init` if this host's pairing changed", rec.Id, err)
+			return denyReasonUnreadableError(rec.Id, err)
 		}
 		denyReason = payload.Reason
 	}
