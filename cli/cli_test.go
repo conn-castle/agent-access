@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -660,6 +662,82 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
+	const reason = "Wrong AWS account; retry with --profile prod."
+	key := make([]byte, e2ee.KeySize) // Matches saveTestConfig.
+	rec := validTestRecord("req-denied", pb.RequestState_REQUEST_STATE_DENIED)
+	run := func(args []string, wantErr string) string {
+		t.Helper()
+		raw, err := proto.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+			if r.Method == http.MethodPost {
+				conflict, _ := proto.Marshal(&pb.ErrorResponse{Code: pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, Message: "invalid state"})
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write(conflict)
+				return
+			}
+			_, _ = w.Write(raw)
+		}))
+		defer srv.Close()
+		saveTestConfig(t, srv.URL)
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), args, &out, &stderr)
+		if wantErr != "" {
+			if code != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), wantErr) {
+				t.Fatalf("expected %q, got exit=%d stdout=%q stderr=%q", wantErr, code, out.String(), stderr.String())
+			}
+		} else if code != 0 {
+			t.Fatalf("%v: exit=%d stderr=%q", args, code, stderr.String())
+		}
+		return out.String()
+	}
+
+	wait := []string{"wait", "--json", "req-denied"}
+	cancel := []string{"cancel", "req-denied"}
+	var err error
+	rec.DenyReason, err = e2ee.SealDenyReason(key, rec.Id, rec.HostId, &pb.DenyReasonPayload{Reason: reason})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"id": rec.Id, "state": "denied", "deny_reason": reason}
+	var got map[string]string
+	if out := run(wait, ""); json.Unmarshal([]byte(out), &got) != nil || !maps.Equal(got, want) {
+		t.Fatalf("expected %v, got %q", want, out)
+	}
+	if out := run(cancel, ""); out != "denied (reason="+reason+")\n" {
+		t.Fatalf("unexpected cancel output %q", out)
+	}
+
+	const unreadable = "req-denied was denied, but its deny reason could not be read"
+	// An empty protobuf payload decrypts successfully but has no required reason.
+	rec.DenyReason, err = e2ee.SealStandalone(key, e2ee.PurposeDenyReason, rec.Id, rec.HostId, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(wait, unreadable)
+
+	// Reject both a replayed envelope and substitution of the entire valid record.
+	rec.DenyReason, err = e2ee.SealDenyReason(key, "req-other", rec.HostId, &pb.DenyReasonPayload{Reason: reason})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(wait, unreadable)
+
+	// A structurally malformed envelope still reports the denial, but never
+	// for a record that belongs to a different request.
+	rec.DenyReason.Salt = rec.DenyReason.Salt[:len(rec.DenyReason.Salt)-1]
+	run(wait, unreadable)
+	run(cancel, unreadable)
+	rec.Id = "req-other"
+	const wrongRecord = `relay returned request "req-other", expected "req-denied"`
+	run(wait, wrongRecord)
+	run(cancel, wrongRecord)
 }
 
 func TestReplayLoopbackBodyLimitAndNoRetryAfterHTTPReadError(t *testing.T) {

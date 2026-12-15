@@ -1,3 +1,4 @@
+import AgentAccessE2EE
 import AgentAccessKit
 import AgentAccessProtocol
 import AppKit
@@ -12,8 +13,15 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
     let baseURL = URL(string: "https://agent-access.dev")!
     func updateBaseURL(_ url: URL) throws {}
     func setDeviceToken(_ token: String?) {}
+    var signInResponse = Agentaccess_V1_AppleAuthResponse()
+    var listResponse = Agentaccess_V1_ListRequestsResponse()
+    private let denyLock = NSLock()
+    private var recordedDenyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] = []
+    var denyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] {
+        denyLock.withLock { recordedDenyCalls }
+    }
     func signInWithApple(identityToken: String, deviceName: String, platform: Agentaccess_V1_DevicePlatform) async throws -> Agentaccess_V1_AppleAuthResponse {
-        Agentaccess_V1_AppleAuthResponse()
+        signInResponse
     }
     func deleteAccount(authorizationCode: String) async throws {}
     func registerAccountKey(keyID: String) async throws -> (response: Agentaccess_V1_RegisterAccountKeyResponse, statusCode: Int) {
@@ -35,7 +43,7 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
         Agentaccess_V1_PairingApproveResponse()
     }
     func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
-        Agentaccess_V1_ListRequestsResponse()
+        listResponse
     }
     func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
         Agentaccess_V1_AuthRequestRecord()
@@ -46,8 +54,12 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
     func snoozeRequest(id: String, durationSeconds: UInt32) async throws -> Agentaccess_V1_AuthRequestRecord {
         Agentaccess_V1_AuthRequestRecord()
     }
-    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
-        Agentaccess_V1_AuthRequestRecord()
+    func denyRequest(
+        id: String,
+        denyReason: Agentaccess_V1_SealedEnvelope?
+    ) async throws -> Agentaccess_V1_AuthRequestRecord {
+        denyLock.withLock { recordedDenyCalls.append((id, denyReason)) }
+        return Agentaccess_V1_AuthRequestRecord()
     }
     func verifyAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus {
         Agentaccess_V1_EntitlementStatus()
@@ -72,10 +84,13 @@ private final class DummySubscriptionController: SubscriptionControlling, @unche
 }
 
 @MainActor
-private func makeTestCoordinator() -> AppCoordinator {
+private func makeTestCoordinator(
+    keychain: InMemoryKeychainStore = InMemoryKeychainStore(),
+    relay: DummyRelayClient = DummyRelayClient()
+) -> AppCoordinator {
     AppCoordinator(
-        keychain: InMemoryKeychainStore(),
-        relayClient: DummyRelayClient(),
+        keychain: keychain,
+        relayClient: relay,
         subscriptionController: DummySubscriptionController(),
         platform: .macos,
         deviceName: "Test Mac"
@@ -363,6 +378,116 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     #expect(!controller.isVisible)
     #expect(!controller.isExpanded)
     #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
+}
+
+@MainActor
+@Test func floatingPanelDenyReasonKeyboardEntryKeepsExplicitSizeAndSealsReason() async throws {
+    let sample = makeSampleRequest()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    let accountKey = try E2EE.generateAccountKey()
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: sample.hostID)
+    let keychain = InMemoryKeychainStore()
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    var record = Agentaccess_V1_AuthRequestRecord()
+    record.id = sample.id
+    record.userID = userID
+    record.hostID = sample.hostID
+    record.state = .pending
+    record.createdAt = Int64(sample.createdAt.timeIntervalSince1970)
+    record.triggerAt = record.createdAt
+    record.escalateAt = record.createdAt + 300
+    record.expiresAt = record.createdAt + 86400
+    record.payload = try E2EE.sealRequestPayload(
+        hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, payload: sample.payload
+    )
+    let relay = DummyRelayClient()
+    relay.signInResponse.userID = userID
+    relay.signInResponse.device.id = "dev-1"
+    relay.signInResponse.deviceToken = "dev-tok"
+    relay.listResponse.requests = [record]
+    let coordinator = makeTestCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try #require(coordinator.requests.map(\.id) == [sample.id])
+
+    let visibleFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
+    let controller = FloatingPanelController(coordinator: coordinator, visibleFrameProvider: { visibleFrame })
+    let panel = controller.panel
+    defer { controller.hide() }
+    controller.update(requests: coordinator.requests, activeSession: nil)
+    controller.expand()
+    let expandedFrame = FloatingPanelController.topRightFrame(for: FloatingPanelController.expandedSize, in: visibleFrame)
+
+    let content = controller.hostingController.view
+    func reasonField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.isEditable { return field }
+        return view.subviews.lazy.compactMap(reasonField).first
+    }
+    func settle(sourceLocation: SourceLocation = #_sourceLocation, until condition: () -> Bool) async throws {
+        for _ in 0..<100 where !condition() {
+            try await Task.sleep(for: .milliseconds(20))
+            content.layoutSubtreeIfNeeded()
+        }
+        try #require(condition(), sourceLocation: sourceLocation)
+    }
+    func press(keyCode: UInt16, characters: String) throws {
+        panel.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
+        )))
+    }
+    // Scan upward for the trailing Deny button because the card height varies with text layout.
+    func openDenyConfirmation(sourceLocation: SourceLocation = #_sourceLocation) async throws -> NSTextField {
+        let x = FloatingPanelController.expandedSize.width - 16 - 16 - 25
+        for y in stride(from: CGFloat(8), to: FloatingPanelController.expandedSize.height - 60, by: 8) where reasonField(in: content) == nil {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                panel.sendEvent(try #require(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                )))
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            content.layoutSubtreeIfNeeded()
+        }
+        let field = try #require(reasonField(in: content), sourceLocation: sourceLocation)
+        #expect(field.stringValue.isEmpty, sourceLocation: sourceLocation)
+        #expect(panel.makeFirstResponder(field), sourceLocation: sourceLocation)
+        return field
+    }
+    func type(_ text: String, into field: NSTextField) throws {
+        let editor = try #require(field.currentEditor() as? NSTextView)
+        editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    var field = try await openDenyConfirmation()
+    #expect(controller.hostingController.sizingOptions == [])
+    #expect(panel.frame == expandedFrame)
+
+    // Escape collapses the panel, discarding the draft without denying.
+    try type("discarded draft", into: field)
+    try press(keyCode: 53, characters: "\u{1B}")
+    try await settle { !controller.isExpanded && reasonField(in: content) == nil }
+    #expect(relay.denyCalls.isEmpty)
+    controller.expand()
+
+    field = try await openDenyConfirmation()
+    let limit = ProtocolConstants.maxReasonRunes
+    let draft = "  Wrong AWS account. " + String(repeating: "x", count: limit)
+    try type(draft, into: field)
+    try await settle { field.stringValue.unicodeScalars.count == limit }
+    #expect(panel.frame == expandedFrame)
+    try press(keyCode: 36, characters: "\r")
+    try await settle { relay.denyCalls.count == 1 && coordinator.requests.isEmpty }
+
+    let call = try #require(relay.denyCalls.first)
+    #expect(call.id == sample.id)
+    let opened = try E2EE.openDenyReason(
+        hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, envelope: try #require(call.denyReason)
+    )
+    #expect(opened.reason == draft.prefix(limit).trimmingCharacters(in: .whitespaces))
+    #expect(panel.frame == expandedFrame)
 }
 
 @MainActor
@@ -720,7 +845,10 @@ struct MacLoopbackHandlerTests {
     #expect(await !handler.hasActiveForwarder(for: remoteSession2ID))
 
     // Re-open and verify clearBrowserSession() also cancels active listeners.
-    try await handler.openCapturedURL(remoteAuthURL2, context: remoteContext2)
+    // Use a fresh port: the cancelled listener releases port2 asynchronously.
+    var remoteComps3 = URLComponents(string: "https://auth.example.com/authorize")!
+    remoteComps3.queryItems = [URLQueryItem(name: "redirect_uri", value: "http://127.0.0.1:\(try findFreeLoopbackPort())/cb")]
+    try await handler.openCapturedURL(remoteComps3.url!, context: remoteContext2)
     #expect(await handler.activeForwarderCount == 1)
     try await handler.clearBrowserSession()
     #expect(await handler.activeForwarderCount == 0)

@@ -992,6 +992,51 @@ func (x *RequestPayload) GetMachineId() string {
 	return ""
 }
 
+// Encrypted explanation the Apple app attaches when denying a request.
+type DenyReasonPayload struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"` // Required, non-blank, 1..500 characters.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DenyReasonPayload) Reset() {
+	*x = DenyReasonPayload{}
+	mi := &file_agentaccess_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DenyReasonPayload) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DenyReasonPayload) ProtoMessage() {}
+
+func (x *DenyReasonPayload) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DenyReasonPayload.ProtoReflect.Descriptor instead.
+func (*DenyReasonPayload) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *DenyReasonPayload) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 // HPKE-sealed credentials delivered from the Apple app to a newly paired host.
 type PairingSecretPayload struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1005,7 +1050,7 @@ type PairingSecretPayload struct {
 
 func (x *PairingSecretPayload) Reset() {
 	*x = PairingSecretPayload{}
-	mi := &file_agentaccess_proto_msgTypes[10]
+	mi := &file_agentaccess_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1017,7 +1062,7 @@ func (x *PairingSecretPayload) String() string {
 func (*PairingSecretPayload) ProtoMessage() {}
 
 func (x *PairingSecretPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[10]
+	mi := &file_agentaccess_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1030,7 +1075,7 @@ func (x *PairingSecretPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingSecretPayload.ProtoReflect.Descriptor instead.
 func (*PairingSecretPayload) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{10}
+	return file_agentaccess_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *PairingSecretPayload) GetHostId() string {
@@ -1073,7 +1118,7 @@ type StartCommand struct {
 
 func (x *StartCommand) Reset() {
 	*x = StartCommand{}
-	mi := &file_agentaccess_proto_msgTypes[11]
+	mi := &file_agentaccess_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1085,7 +1130,7 @@ func (x *StartCommand) String() string {
 func (*StartCommand) ProtoMessage() {}
 
 func (x *StartCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[11]
+	mi := &file_agentaccess_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1098,7 +1143,7 @@ func (x *StartCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartCommand.ProtoReflect.Descriptor instead.
 func (*StartCommand) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{11}
+	return file_agentaccess_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *StartCommand) GetCols() uint32 {
@@ -1139,7 +1184,7 @@ type TerminalResize struct {
 
 func (x *TerminalResize) Reset() {
 	*x = TerminalResize{}
-	mi := &file_agentaccess_proto_msgTypes[12]
+	mi := &file_agentaccess_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1151,7 +1196,7 @@ func (x *TerminalResize) String() string {
 func (*TerminalResize) ProtoMessage() {}
 
 func (x *TerminalResize) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[12]
+	mi := &file_agentaccess_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1164,7 +1209,7 @@ func (x *TerminalResize) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TerminalResize.ProtoReflect.Descriptor instead.
 func (*TerminalResize) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{12}
+	return file_agentaccess_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TerminalResize) GetCols() uint32 {
@@ -1190,7 +1235,7 @@ type TerminalOutput struct {
 
 func (x *TerminalOutput) Reset() {
 	*x = TerminalOutput{}
-	mi := &file_agentaccess_proto_msgTypes[13]
+	mi := &file_agentaccess_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1202,7 +1247,7 @@ func (x *TerminalOutput) String() string {
 func (*TerminalOutput) ProtoMessage() {}
 
 func (x *TerminalOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[13]
+	mi := &file_agentaccess_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1215,7 +1260,7 @@ func (x *TerminalOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TerminalOutput.ProtoReflect.Descriptor instead.
 func (*TerminalOutput) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{13}
+	return file_agentaccess_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TerminalOutput) GetData() []byte {
@@ -1234,7 +1279,7 @@ type StdinInput struct {
 
 func (x *StdinInput) Reset() {
 	*x = StdinInput{}
-	mi := &file_agentaccess_proto_msgTypes[14]
+	mi := &file_agentaccess_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1246,7 +1291,7 @@ func (x *StdinInput) String() string {
 func (*StdinInput) ProtoMessage() {}
 
 func (x *StdinInput) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[14]
+	mi := &file_agentaccess_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1259,7 +1304,7 @@ func (x *StdinInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StdinInput.ProtoReflect.Descriptor instead.
 func (*StdinInput) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{14}
+	return file_agentaccess_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *StdinInput) GetData() []byte {
@@ -1279,7 +1324,7 @@ type CapturedURL struct {
 
 func (x *CapturedURL) Reset() {
 	*x = CapturedURL{}
-	mi := &file_agentaccess_proto_msgTypes[15]
+	mi := &file_agentaccess_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1291,7 +1336,7 @@ func (x *CapturedURL) String() string {
 func (*CapturedURL) ProtoMessage() {}
 
 func (x *CapturedURL) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[15]
+	mi := &file_agentaccess_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1304,7 +1349,7 @@ func (x *CapturedURL) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CapturedURL.ProtoReflect.Descriptor instead.
 func (*CapturedURL) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{15}
+	return file_agentaccess_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CapturedURL) GetUrl() string {
@@ -1331,7 +1376,7 @@ type HTTPHeader struct {
 
 func (x *HTTPHeader) Reset() {
 	*x = HTTPHeader{}
-	mi := &file_agentaccess_proto_msgTypes[16]
+	mi := &file_agentaccess_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1343,7 +1388,7 @@ func (x *HTTPHeader) String() string {
 func (*HTTPHeader) ProtoMessage() {}
 
 func (x *HTTPHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[16]
+	mi := &file_agentaccess_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1356,7 +1401,7 @@ func (x *HTTPHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HTTPHeader.ProtoReflect.Descriptor instead.
 func (*HTTPHeader) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{16}
+	return file_agentaccess_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HTTPHeader) GetName() string {
@@ -1388,7 +1433,7 @@ type LoopbackHTTPRequest struct {
 
 func (x *LoopbackHTTPRequest) Reset() {
 	*x = LoopbackHTTPRequest{}
-	mi := &file_agentaccess_proto_msgTypes[17]
+	mi := &file_agentaccess_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1400,7 +1445,7 @@ func (x *LoopbackHTTPRequest) String() string {
 func (*LoopbackHTTPRequest) ProtoMessage() {}
 
 func (x *LoopbackHTTPRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[17]
+	mi := &file_agentaccess_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1413,7 +1458,7 @@ func (x *LoopbackHTTPRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoopbackHTTPRequest.ProtoReflect.Descriptor instead.
 func (*LoopbackHTTPRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{17}
+	return file_agentaccess_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *LoopbackHTTPRequest) GetCorrelationId() string {
@@ -1478,7 +1523,7 @@ type LoopbackHTTPResponse struct {
 
 func (x *LoopbackHTTPResponse) Reset() {
 	*x = LoopbackHTTPResponse{}
-	mi := &file_agentaccess_proto_msgTypes[18]
+	mi := &file_agentaccess_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1490,7 +1535,7 @@ func (x *LoopbackHTTPResponse) String() string {
 func (*LoopbackHTTPResponse) ProtoMessage() {}
 
 func (x *LoopbackHTTPResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[18]
+	mi := &file_agentaccess_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1503,7 +1548,7 @@ func (x *LoopbackHTTPResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoopbackHTTPResponse.ProtoReflect.Descriptor instead.
 func (*LoopbackHTTPResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{18}
+	return file_agentaccess_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *LoopbackHTTPResponse) GetCorrelationId() string {
@@ -1551,7 +1596,7 @@ type CommandExited struct {
 
 func (x *CommandExited) Reset() {
 	*x = CommandExited{}
-	mi := &file_agentaccess_proto_msgTypes[19]
+	mi := &file_agentaccess_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1563,7 +1608,7 @@ func (x *CommandExited) String() string {
 func (*CommandExited) ProtoMessage() {}
 
 func (x *CommandExited) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[19]
+	mi := &file_agentaccess_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1576,7 +1621,7 @@ func (x *CommandExited) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandExited.ProtoReflect.Descriptor instead.
 func (*CommandExited) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{19}
+	return file_agentaccess_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *CommandExited) GetExitCode() int32 {
@@ -1602,7 +1647,7 @@ type AbortAttempt struct {
 
 func (x *AbortAttempt) Reset() {
 	*x = AbortAttempt{}
-	mi := &file_agentaccess_proto_msgTypes[20]
+	mi := &file_agentaccess_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1614,7 +1659,7 @@ func (x *AbortAttempt) String() string {
 func (*AbortAttempt) ProtoMessage() {}
 
 func (x *AbortAttempt) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[20]
+	mi := &file_agentaccess_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1627,7 +1672,7 @@ func (x *AbortAttempt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortAttempt.ProtoReflect.Descriptor instead.
 func (*AbortAttempt) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{20}
+	return file_agentaccess_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *AbortAttempt) GetReason() string {
@@ -1658,7 +1703,7 @@ type SessionFrame struct {
 
 func (x *SessionFrame) Reset() {
 	*x = SessionFrame{}
-	mi := &file_agentaccess_proto_msgTypes[21]
+	mi := &file_agentaccess_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1670,7 +1715,7 @@ func (x *SessionFrame) String() string {
 func (*SessionFrame) ProtoMessage() {}
 
 func (x *SessionFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[21]
+	mi := &file_agentaccess_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1683,7 +1728,7 @@ func (x *SessionFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionFrame.ProtoReflect.Descriptor instead.
 func (*SessionFrame) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{21}
+	return file_agentaccess_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SessionFrame) GetPayload() isSessionFrame_Payload {
@@ -1852,7 +1897,7 @@ type WireFrame struct {
 
 func (x *WireFrame) Reset() {
 	*x = WireFrame{}
-	mi := &file_agentaccess_proto_msgTypes[22]
+	mi := &file_agentaccess_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1864,7 +1909,7 @@ func (x *WireFrame) String() string {
 func (*WireFrame) ProtoMessage() {}
 
 func (x *WireFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[22]
+	mi := &file_agentaccess_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1877,7 +1922,7 @@ func (x *WireFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WireFrame.ProtoReflect.Descriptor instead.
 func (*WireFrame) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{22}
+	return file_agentaccess_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *WireFrame) GetRequestId() string {
@@ -1943,13 +1988,14 @@ type AuthRequestRecord struct {
 	Attempt        uint32                 `protobuf:"varint,10,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	Payload        *SealedEnvelope        `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`
 	SnoozeUntil    *int64                 `protobuf:"varint,12,opt,name=snooze_until,json=snoozeUntil,proto3,oneof" json:"snooze_until,omitempty"`
+	DenyReason     *SealedEnvelope        `protobuf:"bytes,13,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"` // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AuthRequestRecord) Reset() {
 	*x = AuthRequestRecord{}
-	mi := &file_agentaccess_proto_msgTypes[23]
+	mi := &file_agentaccess_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1961,7 +2007,7 @@ func (x *AuthRequestRecord) String() string {
 func (*AuthRequestRecord) ProtoMessage() {}
 
 func (x *AuthRequestRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[23]
+	mi := &file_agentaccess_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1974,7 +2020,7 @@ func (x *AuthRequestRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthRequestRecord.ProtoReflect.Descriptor instead.
 func (*AuthRequestRecord) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{23}
+	return file_agentaccess_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *AuthRequestRecord) GetId() string {
@@ -2061,6 +2107,13 @@ func (x *AuthRequestRecord) GetSnoozeUntil() int64 {
 	return 0
 }
 
+func (x *AuthRequestRecord) GetDenyReason() *SealedEnvelope {
+	if x != nil {
+		return x.DenyReason
+	}
+	return nil
+}
+
 type CreateRequestRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`           // Client-generated request UUID bound into payload AAD.
@@ -2071,7 +2124,7 @@ type CreateRequestRequest struct {
 
 func (x *CreateRequestRequest) Reset() {
 	*x = CreateRequestRequest{}
-	mi := &file_agentaccess_proto_msgTypes[24]
+	mi := &file_agentaccess_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2083,7 +2136,7 @@ func (x *CreateRequestRequest) String() string {
 func (*CreateRequestRequest) ProtoMessage() {}
 
 func (x *CreateRequestRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[24]
+	mi := &file_agentaccess_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2096,7 +2149,7 @@ func (x *CreateRequestRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateRequestRequest.ProtoReflect.Descriptor instead.
 func (*CreateRequestRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{24}
+	return file_agentaccess_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *CreateRequestRequest) GetId() string {
@@ -2122,7 +2175,7 @@ type ListRequestsResponse struct {
 
 func (x *ListRequestsResponse) Reset() {
 	*x = ListRequestsResponse{}
-	mi := &file_agentaccess_proto_msgTypes[25]
+	mi := &file_agentaccess_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2134,7 +2187,7 @@ func (x *ListRequestsResponse) String() string {
 func (*ListRequestsResponse) ProtoMessage() {}
 
 func (x *ListRequestsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[25]
+	mi := &file_agentaccess_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2147,7 +2200,7 @@ func (x *ListRequestsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRequestsResponse.ProtoReflect.Descriptor instead.
 func (*ListRequestsResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{25}
+	return file_agentaccess_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ListRequestsResponse) GetRequests() []*AuthRequestRecord {
@@ -2166,7 +2219,7 @@ type ReadyRequest struct {
 
 func (x *ReadyRequest) Reset() {
 	*x = ReadyRequest{}
-	mi := &file_agentaccess_proto_msgTypes[26]
+	mi := &file_agentaccess_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2178,7 +2231,7 @@ func (x *ReadyRequest) String() string {
 func (*ReadyRequest) ProtoMessage() {}
 
 func (x *ReadyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[26]
+	mi := &file_agentaccess_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2191,7 +2244,7 @@ func (x *ReadyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadyRequest.ProtoReflect.Descriptor instead.
 func (*ReadyRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{26}
+	return file_agentaccess_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ReadyRequest) GetDeviceId() string {
@@ -2210,7 +2263,7 @@ type ReadyResponse struct {
 
 func (x *ReadyResponse) Reset() {
 	*x = ReadyResponse{}
-	mi := &file_agentaccess_proto_msgTypes[27]
+	mi := &file_agentaccess_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2222,7 +2275,7 @@ func (x *ReadyResponse) String() string {
 func (*ReadyResponse) ProtoMessage() {}
 
 func (x *ReadyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[27]
+	mi := &file_agentaccess_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2235,7 +2288,7 @@ func (x *ReadyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadyResponse.ProtoReflect.Descriptor instead.
 func (*ReadyResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{27}
+	return file_agentaccess_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ReadyResponse) GetRequest() *AuthRequestRecord {
@@ -2254,7 +2307,7 @@ type SnoozeRequest struct {
 
 func (x *SnoozeRequest) Reset() {
 	*x = SnoozeRequest{}
-	mi := &file_agentaccess_proto_msgTypes[28]
+	mi := &file_agentaccess_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2266,7 +2319,7 @@ func (x *SnoozeRequest) String() string {
 func (*SnoozeRequest) ProtoMessage() {}
 
 func (x *SnoozeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[28]
+	mi := &file_agentaccess_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2279,7 +2332,7 @@ func (x *SnoozeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnoozeRequest.ProtoReflect.Descriptor instead.
 func (*SnoozeRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{28}
+	return file_agentaccess_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SnoozeRequest) GetDurationSeconds() uint32 {
@@ -2287,6 +2340,51 @@ func (x *SnoozeRequest) GetDurationSeconds() uint32 {
 		return x.DurationSeconds
 	}
 	return 0
+}
+
+// POST /v1/requests/{id}/deny (an empty body is a denial without a reason).
+type DenyRequestRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DenyReason    *SealedEnvelope        `protobuf:"bytes,1,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"` // Optional encrypted DenyReasonPayload.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DenyRequestRequest) Reset() {
+	*x = DenyRequestRequest{}
+	mi := &file_agentaccess_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DenyRequestRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DenyRequestRequest) ProtoMessage() {}
+
+func (x *DenyRequestRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agentaccess_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DenyRequestRequest.ProtoReflect.Descriptor instead.
+func (*DenyRequestRequest) Descriptor() ([]byte, []int) {
+	return file_agentaccess_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *DenyRequestRequest) GetDenyReason() *SealedEnvelope {
+	if x != nil {
+		return x.DenyReason
+	}
+	return nil
 }
 
 // Account Key race-guard registration.
@@ -2299,7 +2397,7 @@ type RegisterAccountKeyRequest struct {
 
 func (x *RegisterAccountKeyRequest) Reset() {
 	*x = RegisterAccountKeyRequest{}
-	mi := &file_agentaccess_proto_msgTypes[29]
+	mi := &file_agentaccess_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2311,7 +2409,7 @@ func (x *RegisterAccountKeyRequest) String() string {
 func (*RegisterAccountKeyRequest) ProtoMessage() {}
 
 func (x *RegisterAccountKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[29]
+	mi := &file_agentaccess_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2324,7 +2422,7 @@ func (x *RegisterAccountKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterAccountKeyRequest.ProtoReflect.Descriptor instead.
 func (*RegisterAccountKeyRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{29}
+	return file_agentaccess_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *RegisterAccountKeyRequest) GetKeyId() string {
@@ -2344,7 +2442,7 @@ type RegisterAccountKeyResponse struct {
 
 func (x *RegisterAccountKeyResponse) Reset() {
 	*x = RegisterAccountKeyResponse{}
-	mi := &file_agentaccess_proto_msgTypes[30]
+	mi := &file_agentaccess_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2356,7 +2454,7 @@ func (x *RegisterAccountKeyResponse) String() string {
 func (*RegisterAccountKeyResponse) ProtoMessage() {}
 
 func (x *RegisterAccountKeyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[30]
+	mi := &file_agentaccess_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2369,7 +2467,7 @@ func (x *RegisterAccountKeyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterAccountKeyResponse.ProtoReflect.Descriptor instead.
 func (*RegisterAccountKeyResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{30}
+	return file_agentaccess_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *RegisterAccountKeyResponse) GetKeyId() string {
@@ -2399,7 +2497,7 @@ type DeviceRecord struct {
 
 func (x *DeviceRecord) Reset() {
 	*x = DeviceRecord{}
-	mi := &file_agentaccess_proto_msgTypes[31]
+	mi := &file_agentaccess_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2411,7 +2509,7 @@ func (x *DeviceRecord) String() string {
 func (*DeviceRecord) ProtoMessage() {}
 
 func (x *DeviceRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[31]
+	mi := &file_agentaccess_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2424,7 +2522,7 @@ func (x *DeviceRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceRecord.ProtoReflect.Descriptor instead.
 func (*DeviceRecord) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{31}
+	return file_agentaccess_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *DeviceRecord) GetId() string {
@@ -2466,7 +2564,7 @@ type HostRecord struct {
 
 func (x *HostRecord) Reset() {
 	*x = HostRecord{}
-	mi := &file_agentaccess_proto_msgTypes[32]
+	mi := &file_agentaccess_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2478,7 +2576,7 @@ func (x *HostRecord) String() string {
 func (*HostRecord) ProtoMessage() {}
 
 func (x *HostRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[32]
+	mi := &file_agentaccess_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2491,7 +2589,7 @@ func (x *HostRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostRecord.ProtoReflect.Descriptor instead.
 func (*HostRecord) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{32}
+	return file_agentaccess_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *HostRecord) GetId() string {
@@ -2526,7 +2624,7 @@ type RegisterDeviceRequest struct {
 
 func (x *RegisterDeviceRequest) Reset() {
 	*x = RegisterDeviceRequest{}
-	mi := &file_agentaccess_proto_msgTypes[33]
+	mi := &file_agentaccess_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2538,7 +2636,7 @@ func (x *RegisterDeviceRequest) String() string {
 func (*RegisterDeviceRequest) ProtoMessage() {}
 
 func (x *RegisterDeviceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[33]
+	mi := &file_agentaccess_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2551,7 +2649,7 @@ func (x *RegisterDeviceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterDeviceRequest.ProtoReflect.Descriptor instead.
 func (*RegisterDeviceRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{33}
+	return file_agentaccess_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *RegisterDeviceRequest) GetName() string {
@@ -2585,7 +2683,7 @@ type RegisterDeviceResponse struct {
 
 func (x *RegisterDeviceResponse) Reset() {
 	*x = RegisterDeviceResponse{}
-	mi := &file_agentaccess_proto_msgTypes[34]
+	mi := &file_agentaccess_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2597,7 +2695,7 @@ func (x *RegisterDeviceResponse) String() string {
 func (*RegisterDeviceResponse) ProtoMessage() {}
 
 func (x *RegisterDeviceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[34]
+	mi := &file_agentaccess_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2610,7 +2708,7 @@ func (x *RegisterDeviceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterDeviceResponse.ProtoReflect.Descriptor instead.
 func (*RegisterDeviceResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{34}
+	return file_agentaccess_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *RegisterDeviceResponse) GetDevice() *DeviceRecord {
@@ -2637,7 +2735,7 @@ type ListDevicesResponse struct {
 
 func (x *ListDevicesResponse) Reset() {
 	*x = ListDevicesResponse{}
-	mi := &file_agentaccess_proto_msgTypes[35]
+	mi := &file_agentaccess_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2649,7 +2747,7 @@ func (x *ListDevicesResponse) String() string {
 func (*ListDevicesResponse) ProtoMessage() {}
 
 func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[35]
+	mi := &file_agentaccess_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2662,7 +2760,7 @@ func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDevicesResponse.ProtoReflect.Descriptor instead.
 func (*ListDevicesResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{35}
+	return file_agentaccess_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ListDevicesResponse) GetDevices() []*DeviceRecord {
@@ -2689,7 +2787,7 @@ type UpdatePresenceRequest struct {
 
 func (x *UpdatePresenceRequest) Reset() {
 	*x = UpdatePresenceRequest{}
-	mi := &file_agentaccess_proto_msgTypes[36]
+	mi := &file_agentaccess_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2701,7 +2799,7 @@ func (x *UpdatePresenceRequest) String() string {
 func (*UpdatePresenceRequest) ProtoMessage() {}
 
 func (x *UpdatePresenceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[36]
+	mi := &file_agentaccess_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2714,7 +2812,7 @@ func (x *UpdatePresenceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdatePresenceRequest.ProtoReflect.Descriptor instead.
 func (*UpdatePresenceRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{36}
+	return file_agentaccess_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *UpdatePresenceRequest) GetStatus() MacPresenceStatus {
@@ -2744,7 +2842,7 @@ type PairingInitRequest struct {
 
 func (x *PairingInitRequest) Reset() {
 	*x = PairingInitRequest{}
-	mi := &file_agentaccess_proto_msgTypes[37]
+	mi := &file_agentaccess_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2756,7 +2854,7 @@ func (x *PairingInitRequest) String() string {
 func (*PairingInitRequest) ProtoMessage() {}
 
 func (x *PairingInitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[37]
+	mi := &file_agentaccess_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2769,7 +2867,7 @@ func (x *PairingInitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingInitRequest.ProtoReflect.Descriptor instead.
 func (*PairingInitRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{37}
+	return file_agentaccess_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *PairingInitRequest) GetLookupId() string {
@@ -2811,7 +2909,7 @@ type PairingInitResponse struct {
 
 func (x *PairingInitResponse) Reset() {
 	*x = PairingInitResponse{}
-	mi := &file_agentaccess_proto_msgTypes[38]
+	mi := &file_agentaccess_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2823,7 +2921,7 @@ func (x *PairingInitResponse) String() string {
 func (*PairingInitResponse) ProtoMessage() {}
 
 func (x *PairingInitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[38]
+	mi := &file_agentaccess_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2836,7 +2934,7 @@ func (x *PairingInitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingInitResponse.ProtoReflect.Descriptor instead.
 func (*PairingInitResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{38}
+	return file_agentaccess_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *PairingInitResponse) GetLookupId() string {
@@ -2873,7 +2971,7 @@ type PairingSessionView struct {
 
 func (x *PairingSessionView) Reset() {
 	*x = PairingSessionView{}
-	mi := &file_agentaccess_proto_msgTypes[39]
+	mi := &file_agentaccess_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2885,7 +2983,7 @@ func (x *PairingSessionView) String() string {
 func (*PairingSessionView) ProtoMessage() {}
 
 func (x *PairingSessionView) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[39]
+	mi := &file_agentaccess_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2898,7 +2996,7 @@ func (x *PairingSessionView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingSessionView.ProtoReflect.Descriptor instead.
 func (*PairingSessionView) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{39}
+	return file_agentaccess_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *PairingSessionView) GetLookupId() string {
@@ -2949,7 +3047,7 @@ type PairingApproveRequest struct {
 
 func (x *PairingApproveRequest) Reset() {
 	*x = PairingApproveRequest{}
-	mi := &file_agentaccess_proto_msgTypes[40]
+	mi := &file_agentaccess_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2961,7 +3059,7 @@ func (x *PairingApproveRequest) String() string {
 func (*PairingApproveRequest) ProtoMessage() {}
 
 func (x *PairingApproveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[40]
+	mi := &file_agentaccess_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2974,7 +3072,7 @@ func (x *PairingApproveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingApproveRequest.ProtoReflect.Descriptor instead.
 func (*PairingApproveRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{40}
+	return file_agentaccess_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *PairingApproveRequest) GetHostId() string {
@@ -3021,7 +3119,7 @@ type PairingApproveResponse struct {
 
 func (x *PairingApproveResponse) Reset() {
 	*x = PairingApproveResponse{}
-	mi := &file_agentaccess_proto_msgTypes[41]
+	mi := &file_agentaccess_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3033,7 +3131,7 @@ func (x *PairingApproveResponse) String() string {
 func (*PairingApproveResponse) ProtoMessage() {}
 
 func (x *PairingApproveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[41]
+	mi := &file_agentaccess_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3046,7 +3144,7 @@ func (x *PairingApproveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingApproveResponse.ProtoReflect.Descriptor instead.
 func (*PairingApproveResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{41}
+	return file_agentaccess_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *PairingApproveResponse) GetHost() *HostRecord {
@@ -3068,7 +3166,7 @@ type PairingPollResponse struct {
 
 func (x *PairingPollResponse) Reset() {
 	*x = PairingPollResponse{}
-	mi := &file_agentaccess_proto_msgTypes[42]
+	mi := &file_agentaccess_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3080,7 +3178,7 @@ func (x *PairingPollResponse) String() string {
 func (*PairingPollResponse) ProtoMessage() {}
 
 func (x *PairingPollResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[42]
+	mi := &file_agentaccess_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3093,7 +3191,7 @@ func (x *PairingPollResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingPollResponse.ProtoReflect.Descriptor instead.
 func (*PairingPollResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{42}
+	return file_agentaccess_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *PairingPollResponse) GetApproved() bool {
@@ -3135,7 +3233,7 @@ type DevSessionRequest struct {
 
 func (x *DevSessionRequest) Reset() {
 	*x = DevSessionRequest{}
-	mi := &file_agentaccess_proto_msgTypes[43]
+	mi := &file_agentaccess_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3147,7 +3245,7 @@ func (x *DevSessionRequest) String() string {
 func (*DevSessionRequest) ProtoMessage() {}
 
 func (x *DevSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[43]
+	mi := &file_agentaccess_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3160,7 +3258,7 @@ func (x *DevSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DevSessionRequest.ProtoReflect.Descriptor instead.
 func (*DevSessionRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{43}
+	return file_agentaccess_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *DevSessionRequest) GetUserId() string {
@@ -3187,7 +3285,7 @@ type DevSessionResponse struct {
 
 func (x *DevSessionResponse) Reset() {
 	*x = DevSessionResponse{}
-	mi := &file_agentaccess_proto_msgTypes[44]
+	mi := &file_agentaccess_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3199,7 +3297,7 @@ func (x *DevSessionResponse) String() string {
 func (*DevSessionResponse) ProtoMessage() {}
 
 func (x *DevSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[44]
+	mi := &file_agentaccess_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3212,7 +3310,7 @@ func (x *DevSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DevSessionResponse.ProtoReflect.Descriptor instead.
 func (*DevSessionResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{44}
+	return file_agentaccess_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *DevSessionResponse) GetUserId() string {
@@ -3240,7 +3338,7 @@ type EntitlementStatus struct {
 
 func (x *EntitlementStatus) Reset() {
 	*x = EntitlementStatus{}
-	mi := &file_agentaccess_proto_msgTypes[45]
+	mi := &file_agentaccess_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3252,7 +3350,7 @@ func (x *EntitlementStatus) String() string {
 func (*EntitlementStatus) ProtoMessage() {}
 
 func (x *EntitlementStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[45]
+	mi := &file_agentaccess_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3265,7 +3363,7 @@ func (x *EntitlementStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EntitlementStatus.ProtoReflect.Descriptor instead.
 func (*EntitlementStatus) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{45}
+	return file_agentaccess_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *EntitlementStatus) GetActive() bool {
@@ -3294,7 +3392,7 @@ type AppleAuthRequest struct {
 
 func (x *AppleAuthRequest) Reset() {
 	*x = AppleAuthRequest{}
-	mi := &file_agentaccess_proto_msgTypes[46]
+	mi := &file_agentaccess_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3306,7 +3404,7 @@ func (x *AppleAuthRequest) String() string {
 func (*AppleAuthRequest) ProtoMessage() {}
 
 func (x *AppleAuthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[46]
+	mi := &file_agentaccess_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3319,7 +3417,7 @@ func (x *AppleAuthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppleAuthRequest.ProtoReflect.Descriptor instead.
 func (*AppleAuthRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{46}
+	return file_agentaccess_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *AppleAuthRequest) GetIdentityToken() string {
@@ -3355,7 +3453,7 @@ type AppleAuthResponse struct {
 
 func (x *AppleAuthResponse) Reset() {
 	*x = AppleAuthResponse{}
-	mi := &file_agentaccess_proto_msgTypes[47]
+	mi := &file_agentaccess_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3367,7 +3465,7 @@ func (x *AppleAuthResponse) String() string {
 func (*AppleAuthResponse) ProtoMessage() {}
 
 func (x *AppleAuthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[47]
+	mi := &file_agentaccess_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3380,7 +3478,7 @@ func (x *AppleAuthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppleAuthResponse.ProtoReflect.Descriptor instead.
 func (*AppleAuthResponse) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{47}
+	return file_agentaccess_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *AppleAuthResponse) GetUserId() string {
@@ -3421,7 +3519,7 @@ type UpdateAPNsTokenRequest struct {
 
 func (x *UpdateAPNsTokenRequest) Reset() {
 	*x = UpdateAPNsTokenRequest{}
-	mi := &file_agentaccess_proto_msgTypes[48]
+	mi := &file_agentaccess_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3433,7 +3531,7 @@ func (x *UpdateAPNsTokenRequest) String() string {
 func (*UpdateAPNsTokenRequest) ProtoMessage() {}
 
 func (x *UpdateAPNsTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[48]
+	mi := &file_agentaccess_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3446,7 +3544,7 @@ func (x *UpdateAPNsTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateAPNsTokenRequest.ProtoReflect.Descriptor instead.
 func (*UpdateAPNsTokenRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{48}
+	return file_agentaccess_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *UpdateAPNsTokenRequest) GetApnsToken() string {
@@ -3466,7 +3564,7 @@ type VerifyAppStoreTransactionRequest struct {
 
 func (x *VerifyAppStoreTransactionRequest) Reset() {
 	*x = VerifyAppStoreTransactionRequest{}
-	mi := &file_agentaccess_proto_msgTypes[49]
+	mi := &file_agentaccess_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3478,7 +3576,7 @@ func (x *VerifyAppStoreTransactionRequest) String() string {
 func (*VerifyAppStoreTransactionRequest) ProtoMessage() {}
 
 func (x *VerifyAppStoreTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[49]
+	mi := &file_agentaccess_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3491,7 +3589,7 @@ func (x *VerifyAppStoreTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyAppStoreTransactionRequest.ProtoReflect.Descriptor instead.
 func (*VerifyAppStoreTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{49}
+	return file_agentaccess_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *VerifyAppStoreTransactionRequest) GetSignedTransactionJws() string {
@@ -3511,7 +3609,7 @@ type DeleteAccountRequest struct {
 
 func (x *DeleteAccountRequest) Reset() {
 	*x = DeleteAccountRequest{}
-	mi := &file_agentaccess_proto_msgTypes[50]
+	mi := &file_agentaccess_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3523,7 +3621,7 @@ func (x *DeleteAccountRequest) String() string {
 func (*DeleteAccountRequest) ProtoMessage() {}
 
 func (x *DeleteAccountRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentaccess_proto_msgTypes[50]
+	mi := &file_agentaccess_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3536,7 +3634,7 @@ func (x *DeleteAccountRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteAccountRequest.ProtoReflect.Descriptor instead.
 func (*DeleteAccountRequest) Descriptor() ([]byte, []int) {
-	return file_agentaccess_proto_rawDescGZIP(), []int{50}
+	return file_agentaccess_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *DeleteAccountRequest) GetAuthorizationCode() string {
@@ -3599,7 +3697,9 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\n" +
 	"\b_accountB\x0e\n" +
 	"\f_ttl_secondsB\r\n" +
-	"\v_machine_id\"\x82\x01\n" +
+	"\v_machine_id\"+\n" +
+	"\x11DenyReasonPayload\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\x82\x01\n" +
 	"\x14PairingSecretPayload\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x19\n" +
 	"\bhost_key\x18\x02 \x01(\fR\ahostKey\x12\x1d\n" +
@@ -3670,7 +3770,7 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\x10terminal_outcome\x18\x05 \x01(\x0e2\x1e.agentaccess.v1.CommandOutcomeR\x0fterminalOutcome\x12\x1d\n" +
 	"\n" +
 	"host_nonce\x18\x06 \x01(\fR\thostNonce\x12\x1b\n" +
-	"\tapp_nonce\x18\a \x01(\fR\bappNonce\"\xd8\x03\n" +
+	"\tapp_nonce\x18\a \x01(\fR\bappNonce\"\x99\x04\n" +
 	"\x11AuthRequestRecord\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x17\n" +
@@ -3688,7 +3788,9 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\aattempt\x18\n" +
 	" \x01(\rR\aattempt\x128\n" +
 	"\apayload\x18\v \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\apayload\x12&\n" +
-	"\fsnooze_until\x18\f \x01(\x03H\x01R\vsnoozeUntil\x88\x01\x01B\x13\n" +
+	"\fsnooze_until\x18\f \x01(\x03H\x01R\vsnoozeUntil\x88\x01\x01\x12?\n" +
+	"\vdeny_reason\x18\r \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\n" +
+	"denyReasonB\x13\n" +
 	"\x11_active_device_idB\x0f\n" +
 	"\r_snooze_until\"`\n" +
 	"\x14CreateRequestRequest\x12\x0e\n" +
@@ -3701,7 +3803,10 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\rReadyResponse\x12;\n" +
 	"\arequest\x18\x01 \x01(\v2!.agentaccess.v1.AuthRequestRecordR\arequest\":\n" +
 	"\rSnoozeRequest\x12)\n" +
-	"\x10duration_seconds\x18\x01 \x01(\rR\x0fdurationSeconds\"2\n" +
+	"\x10duration_seconds\x18\x01 \x01(\rR\x0fdurationSeconds\"U\n" +
+	"\x12DenyRequestRequest\x12?\n" +
+	"\vdeny_reason\x18\x01 \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\n" +
+	"denyReason\"2\n" +
 	"\x19RegisterAccountKeyRequest\x12\x15\n" +
 	"\x06key_id\x18\x01 \x01(\tR\x05keyId\"M\n" +
 	"\x1aRegisterAccountKeyResponse\x12\x15\n" +
@@ -3844,7 +3949,7 @@ func file_agentaccess_proto_rawDescGZIP() []byte {
 }
 
 var file_agentaccess_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_agentaccess_proto_msgTypes = make([]protoimpl.MessageInfo, 51)
+var file_agentaccess_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
 var file_agentaccess_proto_goTypes = []any{
 	(RequestState)(0),                        // 0: agentaccess.v1.RequestState
 	(FrameDirection)(0),                      // 1: agentaccess.v1.FrameDirection
@@ -3862,47 +3967,49 @@ var file_agentaccess_proto_goTypes = []any{
 	(*UnidentifiedCaller)(nil),               // 13: agentaccess.v1.UnidentifiedCaller
 	(*Requester)(nil),                        // 14: agentaccess.v1.Requester
 	(*RequestPayload)(nil),                   // 15: agentaccess.v1.RequestPayload
-	(*PairingSecretPayload)(nil),             // 16: agentaccess.v1.PairingSecretPayload
-	(*StartCommand)(nil),                     // 17: agentaccess.v1.StartCommand
-	(*TerminalResize)(nil),                   // 18: agentaccess.v1.TerminalResize
-	(*TerminalOutput)(nil),                   // 19: agentaccess.v1.TerminalOutput
-	(*StdinInput)(nil),                       // 20: agentaccess.v1.StdinInput
-	(*CapturedURL)(nil),                      // 21: agentaccess.v1.CapturedURL
-	(*HTTPHeader)(nil),                       // 22: agentaccess.v1.HTTPHeader
-	(*LoopbackHTTPRequest)(nil),              // 23: agentaccess.v1.LoopbackHTTPRequest
-	(*LoopbackHTTPResponse)(nil),             // 24: agentaccess.v1.LoopbackHTTPResponse
-	(*CommandExited)(nil),                    // 25: agentaccess.v1.CommandExited
-	(*AbortAttempt)(nil),                     // 26: agentaccess.v1.AbortAttempt
-	(*SessionFrame)(nil),                     // 27: agentaccess.v1.SessionFrame
-	(*WireFrame)(nil),                        // 28: agentaccess.v1.WireFrame
-	(*AuthRequestRecord)(nil),                // 29: agentaccess.v1.AuthRequestRecord
-	(*CreateRequestRequest)(nil),             // 30: agentaccess.v1.CreateRequestRequest
-	(*ListRequestsResponse)(nil),             // 31: agentaccess.v1.ListRequestsResponse
-	(*ReadyRequest)(nil),                     // 32: agentaccess.v1.ReadyRequest
-	(*ReadyResponse)(nil),                    // 33: agentaccess.v1.ReadyResponse
-	(*SnoozeRequest)(nil),                    // 34: agentaccess.v1.SnoozeRequest
-	(*RegisterAccountKeyRequest)(nil),        // 35: agentaccess.v1.RegisterAccountKeyRequest
-	(*RegisterAccountKeyResponse)(nil),       // 36: agentaccess.v1.RegisterAccountKeyResponse
-	(*DeviceRecord)(nil),                     // 37: agentaccess.v1.DeviceRecord
-	(*HostRecord)(nil),                       // 38: agentaccess.v1.HostRecord
-	(*RegisterDeviceRequest)(nil),            // 39: agentaccess.v1.RegisterDeviceRequest
-	(*RegisterDeviceResponse)(nil),           // 40: agentaccess.v1.RegisterDeviceResponse
-	(*ListDevicesResponse)(nil),              // 41: agentaccess.v1.ListDevicesResponse
-	(*UpdatePresenceRequest)(nil),            // 42: agentaccess.v1.UpdatePresenceRequest
-	(*PairingInitRequest)(nil),               // 43: agentaccess.v1.PairingInitRequest
-	(*PairingInitResponse)(nil),              // 44: agentaccess.v1.PairingInitResponse
-	(*PairingSessionView)(nil),               // 45: agentaccess.v1.PairingSessionView
-	(*PairingApproveRequest)(nil),            // 46: agentaccess.v1.PairingApproveRequest
-	(*PairingApproveResponse)(nil),           // 47: agentaccess.v1.PairingApproveResponse
-	(*PairingPollResponse)(nil),              // 48: agentaccess.v1.PairingPollResponse
-	(*DevSessionRequest)(nil),                // 49: agentaccess.v1.DevSessionRequest
-	(*DevSessionResponse)(nil),               // 50: agentaccess.v1.DevSessionResponse
-	(*EntitlementStatus)(nil),                // 51: agentaccess.v1.EntitlementStatus
-	(*AppleAuthRequest)(nil),                 // 52: agentaccess.v1.AppleAuthRequest
-	(*AppleAuthResponse)(nil),                // 53: agentaccess.v1.AppleAuthResponse
-	(*UpdateAPNsTokenRequest)(nil),           // 54: agentaccess.v1.UpdateAPNsTokenRequest
-	(*VerifyAppStoreTransactionRequest)(nil), // 55: agentaccess.v1.VerifyAppStoreTransactionRequest
-	(*DeleteAccountRequest)(nil),             // 56: agentaccess.v1.DeleteAccountRequest
+	(*DenyReasonPayload)(nil),                // 16: agentaccess.v1.DenyReasonPayload
+	(*PairingSecretPayload)(nil),             // 17: agentaccess.v1.PairingSecretPayload
+	(*StartCommand)(nil),                     // 18: agentaccess.v1.StartCommand
+	(*TerminalResize)(nil),                   // 19: agentaccess.v1.TerminalResize
+	(*TerminalOutput)(nil),                   // 20: agentaccess.v1.TerminalOutput
+	(*StdinInput)(nil),                       // 21: agentaccess.v1.StdinInput
+	(*CapturedURL)(nil),                      // 22: agentaccess.v1.CapturedURL
+	(*HTTPHeader)(nil),                       // 23: agentaccess.v1.HTTPHeader
+	(*LoopbackHTTPRequest)(nil),              // 24: agentaccess.v1.LoopbackHTTPRequest
+	(*LoopbackHTTPResponse)(nil),             // 25: agentaccess.v1.LoopbackHTTPResponse
+	(*CommandExited)(nil),                    // 26: agentaccess.v1.CommandExited
+	(*AbortAttempt)(nil),                     // 27: agentaccess.v1.AbortAttempt
+	(*SessionFrame)(nil),                     // 28: agentaccess.v1.SessionFrame
+	(*WireFrame)(nil),                        // 29: agentaccess.v1.WireFrame
+	(*AuthRequestRecord)(nil),                // 30: agentaccess.v1.AuthRequestRecord
+	(*CreateRequestRequest)(nil),             // 31: agentaccess.v1.CreateRequestRequest
+	(*ListRequestsResponse)(nil),             // 32: agentaccess.v1.ListRequestsResponse
+	(*ReadyRequest)(nil),                     // 33: agentaccess.v1.ReadyRequest
+	(*ReadyResponse)(nil),                    // 34: agentaccess.v1.ReadyResponse
+	(*SnoozeRequest)(nil),                    // 35: agentaccess.v1.SnoozeRequest
+	(*DenyRequestRequest)(nil),               // 36: agentaccess.v1.DenyRequestRequest
+	(*RegisterAccountKeyRequest)(nil),        // 37: agentaccess.v1.RegisterAccountKeyRequest
+	(*RegisterAccountKeyResponse)(nil),       // 38: agentaccess.v1.RegisterAccountKeyResponse
+	(*DeviceRecord)(nil),                     // 39: agentaccess.v1.DeviceRecord
+	(*HostRecord)(nil),                       // 40: agentaccess.v1.HostRecord
+	(*RegisterDeviceRequest)(nil),            // 41: agentaccess.v1.RegisterDeviceRequest
+	(*RegisterDeviceResponse)(nil),           // 42: agentaccess.v1.RegisterDeviceResponse
+	(*ListDevicesResponse)(nil),              // 43: agentaccess.v1.ListDevicesResponse
+	(*UpdatePresenceRequest)(nil),            // 44: agentaccess.v1.UpdatePresenceRequest
+	(*PairingInitRequest)(nil),               // 45: agentaccess.v1.PairingInitRequest
+	(*PairingInitResponse)(nil),              // 46: agentaccess.v1.PairingInitResponse
+	(*PairingSessionView)(nil),               // 47: agentaccess.v1.PairingSessionView
+	(*PairingApproveRequest)(nil),            // 48: agentaccess.v1.PairingApproveRequest
+	(*PairingApproveResponse)(nil),           // 49: agentaccess.v1.PairingApproveResponse
+	(*PairingPollResponse)(nil),              // 50: agentaccess.v1.PairingPollResponse
+	(*DevSessionRequest)(nil),                // 51: agentaccess.v1.DevSessionRequest
+	(*DevSessionResponse)(nil),               // 52: agentaccess.v1.DevSessionResponse
+	(*EntitlementStatus)(nil),                // 53: agentaccess.v1.EntitlementStatus
+	(*AppleAuthRequest)(nil),                 // 54: agentaccess.v1.AppleAuthRequest
+	(*AppleAuthResponse)(nil),                // 55: agentaccess.v1.AppleAuthResponse
+	(*UpdateAPNsTokenRequest)(nil),           // 56: agentaccess.v1.UpdateAPNsTokenRequest
+	(*VerifyAppStoreTransactionRequest)(nil), // 57: agentaccess.v1.VerifyAppStoreTransactionRequest
+	(*DeleteAccountRequest)(nil),             // 58: agentaccess.v1.DeleteAccountRequest
 }
 var file_agentaccess_proto_depIdxs = []int32{
 	3,  // 0: agentaccess.v1.ErrorResponse.code:type_name -> agentaccess.v1.ErrorCode
@@ -3912,40 +4019,42 @@ var file_agentaccess_proto_depIdxs = []int32{
 	13, // 4: agentaccess.v1.Requester.unidentified:type_name -> agentaccess.v1.UnidentifiedCaller
 	11, // 5: agentaccess.v1.RequestPayload.project:type_name -> agentaccess.v1.Project
 	14, // 6: agentaccess.v1.RequestPayload.requester:type_name -> agentaccess.v1.Requester
-	22, // 7: agentaccess.v1.LoopbackHTTPRequest.headers:type_name -> agentaccess.v1.HTTPHeader
-	22, // 8: agentaccess.v1.LoopbackHTTPResponse.headers:type_name -> agentaccess.v1.HTTPHeader
-	17, // 9: agentaccess.v1.SessionFrame.start_command:type_name -> agentaccess.v1.StartCommand
-	18, // 10: agentaccess.v1.SessionFrame.terminal_resize:type_name -> agentaccess.v1.TerminalResize
-	20, // 11: agentaccess.v1.SessionFrame.stdin_input:type_name -> agentaccess.v1.StdinInput
-	23, // 12: agentaccess.v1.SessionFrame.loopback_http_request:type_name -> agentaccess.v1.LoopbackHTTPRequest
-	26, // 13: agentaccess.v1.SessionFrame.abort_attempt:type_name -> agentaccess.v1.AbortAttempt
-	19, // 14: agentaccess.v1.SessionFrame.terminal_output:type_name -> agentaccess.v1.TerminalOutput
-	21, // 15: agentaccess.v1.SessionFrame.captured_url:type_name -> agentaccess.v1.CapturedURL
-	24, // 16: agentaccess.v1.SessionFrame.loopback_http_response:type_name -> agentaccess.v1.LoopbackHTTPResponse
-	25, // 17: agentaccess.v1.SessionFrame.command_exited:type_name -> agentaccess.v1.CommandExited
+	23, // 7: agentaccess.v1.LoopbackHTTPRequest.headers:type_name -> agentaccess.v1.HTTPHeader
+	23, // 8: agentaccess.v1.LoopbackHTTPResponse.headers:type_name -> agentaccess.v1.HTTPHeader
+	18, // 9: agentaccess.v1.SessionFrame.start_command:type_name -> agentaccess.v1.StartCommand
+	19, // 10: agentaccess.v1.SessionFrame.terminal_resize:type_name -> agentaccess.v1.TerminalResize
+	21, // 11: agentaccess.v1.SessionFrame.stdin_input:type_name -> agentaccess.v1.StdinInput
+	24, // 12: agentaccess.v1.SessionFrame.loopback_http_request:type_name -> agentaccess.v1.LoopbackHTTPRequest
+	27, // 13: agentaccess.v1.SessionFrame.abort_attempt:type_name -> agentaccess.v1.AbortAttempt
+	20, // 14: agentaccess.v1.SessionFrame.terminal_output:type_name -> agentaccess.v1.TerminalOutput
+	22, // 15: agentaccess.v1.SessionFrame.captured_url:type_name -> agentaccess.v1.CapturedURL
+	25, // 16: agentaccess.v1.SessionFrame.loopback_http_response:type_name -> agentaccess.v1.LoopbackHTTPResponse
+	26, // 17: agentaccess.v1.SessionFrame.command_exited:type_name -> agentaccess.v1.CommandExited
 	1,  // 18: agentaccess.v1.WireFrame.direction:type_name -> agentaccess.v1.FrameDirection
 	7,  // 19: agentaccess.v1.WireFrame.envelope:type_name -> agentaccess.v1.EncryptedEnvelope
 	2,  // 20: agentaccess.v1.WireFrame.terminal_outcome:type_name -> agentaccess.v1.CommandOutcome
 	0,  // 21: agentaccess.v1.AuthRequestRecord.state:type_name -> agentaccess.v1.RequestState
 	8,  // 22: agentaccess.v1.AuthRequestRecord.payload:type_name -> agentaccess.v1.SealedEnvelope
-	8,  // 23: agentaccess.v1.CreateRequestRequest.payload:type_name -> agentaccess.v1.SealedEnvelope
-	29, // 24: agentaccess.v1.ListRequestsResponse.requests:type_name -> agentaccess.v1.AuthRequestRecord
-	29, // 25: agentaccess.v1.ReadyResponse.request:type_name -> agentaccess.v1.AuthRequestRecord
-	4,  // 26: agentaccess.v1.DeviceRecord.platform:type_name -> agentaccess.v1.DevicePlatform
-	4,  // 27: agentaccess.v1.RegisterDeviceRequest.platform:type_name -> agentaccess.v1.DevicePlatform
-	37, // 28: agentaccess.v1.RegisterDeviceResponse.device:type_name -> agentaccess.v1.DeviceRecord
-	37, // 29: agentaccess.v1.ListDevicesResponse.devices:type_name -> agentaccess.v1.DeviceRecord
-	38, // 30: agentaccess.v1.ListDevicesResponse.hosts:type_name -> agentaccess.v1.HostRecord
-	5,  // 31: agentaccess.v1.UpdatePresenceRequest.status:type_name -> agentaccess.v1.MacPresenceStatus
-	38, // 32: agentaccess.v1.PairingApproveResponse.host:type_name -> agentaccess.v1.HostRecord
-	4,  // 33: agentaccess.v1.AppleAuthRequest.platform:type_name -> agentaccess.v1.DevicePlatform
-	37, // 34: agentaccess.v1.AppleAuthResponse.device:type_name -> agentaccess.v1.DeviceRecord
-	51, // 35: agentaccess.v1.AppleAuthResponse.entitlement:type_name -> agentaccess.v1.EntitlementStatus
-	36, // [36:36] is the sub-list for method output_type
-	36, // [36:36] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	8,  // 23: agentaccess.v1.AuthRequestRecord.deny_reason:type_name -> agentaccess.v1.SealedEnvelope
+	8,  // 24: agentaccess.v1.CreateRequestRequest.payload:type_name -> agentaccess.v1.SealedEnvelope
+	30, // 25: agentaccess.v1.ListRequestsResponse.requests:type_name -> agentaccess.v1.AuthRequestRecord
+	30, // 26: agentaccess.v1.ReadyResponse.request:type_name -> agentaccess.v1.AuthRequestRecord
+	8,  // 27: agentaccess.v1.DenyRequestRequest.deny_reason:type_name -> agentaccess.v1.SealedEnvelope
+	4,  // 28: agentaccess.v1.DeviceRecord.platform:type_name -> agentaccess.v1.DevicePlatform
+	4,  // 29: agentaccess.v1.RegisterDeviceRequest.platform:type_name -> agentaccess.v1.DevicePlatform
+	39, // 30: agentaccess.v1.RegisterDeviceResponse.device:type_name -> agentaccess.v1.DeviceRecord
+	39, // 31: agentaccess.v1.ListDevicesResponse.devices:type_name -> agentaccess.v1.DeviceRecord
+	40, // 32: agentaccess.v1.ListDevicesResponse.hosts:type_name -> agentaccess.v1.HostRecord
+	5,  // 33: agentaccess.v1.UpdatePresenceRequest.status:type_name -> agentaccess.v1.MacPresenceStatus
+	40, // 34: agentaccess.v1.PairingApproveResponse.host:type_name -> agentaccess.v1.HostRecord
+	4,  // 35: agentaccess.v1.AppleAuthRequest.platform:type_name -> agentaccess.v1.DevicePlatform
+	39, // 36: agentaccess.v1.AppleAuthResponse.device:type_name -> agentaccess.v1.DeviceRecord
+	53, // 37: agentaccess.v1.AppleAuthResponse.entitlement:type_name -> agentaccess.v1.EntitlementStatus
+	38, // [38:38] is the sub-list for method output_type
+	38, // [38:38] is the sub-list for method input_type
+	38, // [38:38] is the sub-list for extension type_name
+	38, // [38:38] is the sub-list for extension extendee
+	0,  // [0:38] is the sub-list for field type_name
 }
 
 func init() { file_agentaccess_proto_init() }
@@ -3963,7 +4072,7 @@ func file_agentaccess_proto_init() {
 		(*Requester_Unidentified)(nil),
 	}
 	file_agentaccess_proto_msgTypes[9].OneofWrappers = []any{}
-	file_agentaccess_proto_msgTypes[21].OneofWrappers = []any{
+	file_agentaccess_proto_msgTypes[22].OneofWrappers = []any{
 		(*SessionFrame_StartCommand)(nil),
 		(*SessionFrame_TerminalResize)(nil),
 		(*SessionFrame_StdinInput)(nil),
@@ -3974,15 +4083,15 @@ func file_agentaccess_proto_init() {
 		(*SessionFrame_LoopbackHttpResponse)(nil),
 		(*SessionFrame_CommandExited)(nil),
 	}
-	file_agentaccess_proto_msgTypes[23].OneofWrappers = []any{}
-	file_agentaccess_proto_msgTypes[33].OneofWrappers = []any{}
+	file_agentaccess_proto_msgTypes[24].OneofWrappers = []any{}
+	file_agentaccess_proto_msgTypes[35].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agentaccess_proto_rawDesc), len(file_agentaccess_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   51,
+			NumMessages:   53,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -579,6 +579,20 @@ public nonisolated struct Agentaccess_V1_RequestPayload: Sendable {
   fileprivate var _machineID: String? = nil
 }
 
+/// Encrypted explanation the Apple app attaches when denying a request.
+public nonisolated struct Agentaccess_V1_DenyReasonPayload: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Required, non-blank, 1..500 characters.
+  public var reason: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// HPKE-sealed credentials delivered from the Apple app to a newly paired host.
 public nonisolated struct Agentaccess_V1_PairingSecretPayload: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -893,63 +907,98 @@ public nonisolated struct Agentaccess_V1_WireFrame: Sendable {
   fileprivate var _envelope: Agentaccess_V1_EncryptedEnvelope? = nil
 }
 
-public nonisolated struct Agentaccess_V1_AuthRequestRecord: Sendable {
+public nonisolated struct Agentaccess_V1_AuthRequestRecord: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var id: String = String()
+  public var id: String {
+    get {_storage._id}
+    set {_uniqueStorage()._id = newValue}
+  }
 
-  public var userID: String = String()
+  public var userID: String {
+    get {_storage._userID}
+    set {_uniqueStorage()._userID = newValue}
+  }
 
-  public var hostID: String = String()
+  public var hostID: String {
+    get {_storage._hostID}
+    set {_uniqueStorage()._hostID = newValue}
+  }
 
-  public var state: Agentaccess_V1_RequestState = .unspecified
+  public var state: Agentaccess_V1_RequestState {
+    get {_storage._state}
+    set {_uniqueStorage()._state = newValue}
+  }
 
-  public var createdAt: Int64 = 0
+  public var createdAt: Int64 {
+    get {_storage._createdAt}
+    set {_uniqueStorage()._createdAt = newValue}
+  }
 
-  public var triggerAt: Int64 = 0
+  public var triggerAt: Int64 {
+    get {_storage._triggerAt}
+    set {_uniqueStorage()._triggerAt = newValue}
+  }
 
-  public var escalateAt: Int64 = 0
+  public var escalateAt: Int64 {
+    get {_storage._escalateAt}
+    set {_uniqueStorage()._escalateAt = newValue}
+  }
 
-  public var expiresAt: Int64 = 0
+  public var expiresAt: Int64 {
+    get {_storage._expiresAt}
+    set {_uniqueStorage()._expiresAt = newValue}
+  }
 
   public var activeDeviceID: String {
-    get {_activeDeviceID ?? String()}
-    set {_activeDeviceID = newValue}
+    get {_storage._activeDeviceID ?? String()}
+    set {_uniqueStorage()._activeDeviceID = newValue}
   }
   /// Returns true if `activeDeviceID` has been explicitly set.
-  public var hasActiveDeviceID: Bool {self._activeDeviceID != nil}
+  public var hasActiveDeviceID: Bool {_storage._activeDeviceID != nil}
   /// Clears the value of `activeDeviceID`. Subsequent reads from it will return its default value.
-  public mutating func clearActiveDeviceID() {self._activeDeviceID = nil}
+  public mutating func clearActiveDeviceID() {_uniqueStorage()._activeDeviceID = nil}
 
-  public var attempt: UInt32 = 0
+  public var attempt: UInt32 {
+    get {_storage._attempt}
+    set {_uniqueStorage()._attempt = newValue}
+  }
 
   public var payload: Agentaccess_V1_SealedEnvelope {
-    get {_payload ?? Agentaccess_V1_SealedEnvelope()}
-    set {_payload = newValue}
+    get {_storage._payload ?? Agentaccess_V1_SealedEnvelope()}
+    set {_uniqueStorage()._payload = newValue}
   }
   /// Returns true if `payload` has been explicitly set.
-  public var hasPayload: Bool {self._payload != nil}
+  public var hasPayload: Bool {_storage._payload != nil}
   /// Clears the value of `payload`. Subsequent reads from it will return its default value.
-  public mutating func clearPayload() {self._payload = nil}
+  public mutating func clearPayload() {_uniqueStorage()._payload = nil}
 
   public var snoozeUntil: Int64 {
-    get {_snoozeUntil ?? 0}
-    set {_snoozeUntil = newValue}
+    get {_storage._snoozeUntil ?? 0}
+    set {_uniqueStorage()._snoozeUntil = newValue}
   }
   /// Returns true if `snoozeUntil` has been explicitly set.
-  public var hasSnoozeUntil: Bool {self._snoozeUntil != nil}
+  public var hasSnoozeUntil: Bool {_storage._snoozeUntil != nil}
   /// Clears the value of `snoozeUntil`. Subsequent reads from it will return its default value.
-  public mutating func clearSnoozeUntil() {self._snoozeUntil = nil}
+  public mutating func clearSnoozeUntil() {_uniqueStorage()._snoozeUntil = nil}
+
+  /// Optional encrypted DenyReasonPayload; only valid when state is DENIED.
+  public var denyReason: Agentaccess_V1_SealedEnvelope {
+    get {_storage._denyReason ?? Agentaccess_V1_SealedEnvelope()}
+    set {_uniqueStorage()._denyReason = newValue}
+  }
+  /// Returns true if `denyReason` has been explicitly set.
+  public var hasDenyReason: Bool {_storage._denyReason != nil}
+  /// Clears the value of `denyReason`. Subsequent reads from it will return its default value.
+  public mutating func clearDenyReason() {_uniqueStorage()._denyReason = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _activeDeviceID: String? = nil
-  fileprivate var _payload: Agentaccess_V1_SealedEnvelope? = nil
-  fileprivate var _snoozeUntil: Int64? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
 }
 
 public nonisolated struct Agentaccess_V1_CreateRequestRequest: Sendable {
@@ -1032,6 +1081,29 @@ public nonisolated struct Agentaccess_V1_SnoozeRequest: Sendable {
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+}
+
+/// POST /v1/requests/{id}/deny (an empty body is a denial without a reason).
+public nonisolated struct Agentaccess_V1_DenyRequestRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Optional encrypted DenyReasonPayload.
+  public var denyReason: Agentaccess_V1_SealedEnvelope {
+    get {_denyReason ?? Agentaccess_V1_SealedEnvelope()}
+    set {_denyReason = newValue}
+  }
+  /// Returns true if `denyReason` has been explicitly set.
+  public var hasDenyReason: Bool {self._denyReason != nil}
+  /// Clears the value of `denyReason`. Subsequent reads from it will return its default value.
+  public mutating func clearDenyReason() {self._denyReason = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _denyReason: Agentaccess_V1_SealedEnvelope? = nil
 }
 
 /// Account Key race-guard registration.
@@ -1897,6 +1969,36 @@ nonisolated extension Agentaccess_V1_RequestPayload: SwiftProtobuf.Message, Swif
   }
 }
 
+nonisolated extension Agentaccess_V1_DenyReasonPayload: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DenyReasonPayload"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}reason\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.reason) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.reason.isEmpty {
+      try visitor.visitSingularStringField(value: self.reason, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_DenyReasonPayload, rhs: Agentaccess_V1_DenyReasonPayload) -> Bool {
+    if lhs.reason != rhs.reason {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Agentaccess_V1_PairingSecretPayload: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".PairingSecretPayload"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}host_key\0\u{3}host_token\0\u{3}user_id\0")
@@ -2579,88 +2681,153 @@ nonisolated extension Agentaccess_V1_WireFrame: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AuthRequestRecord"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0")
+
+  fileprivate class _StorageClass {
+    var _id: String = String()
+    var _userID: String = String()
+    var _hostID: String = String()
+    var _state: Agentaccess_V1_RequestState = .unspecified
+    var _createdAt: Int64 = 0
+    var _triggerAt: Int64 = 0
+    var _escalateAt: Int64 = 0
+    var _expiresAt: Int64 = 0
+    var _activeDeviceID: String? = nil
+    var _attempt: UInt32 = 0
+    var _payload: Agentaccess_V1_SealedEnvelope? = nil
+    var _snoozeUntil: Int64? = nil
+    var _denyReason: Agentaccess_V1_SealedEnvelope? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _id = source._id
+      _userID = source._userID
+      _hostID = source._hostID
+      _state = source._state
+      _createdAt = source._createdAt
+      _triggerAt = source._triggerAt
+      _escalateAt = source._escalateAt
+      _expiresAt = source._expiresAt
+      _activeDeviceID = source._activeDeviceID
+      _attempt = source._attempt
+      _payload = source._payload
+      _snoozeUntil = source._snoozeUntil
+      _denyReason = source._denyReason
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.userID) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.hostID) }()
-      case 4: try { try decoder.decodeSingularEnumField(value: &self.state) }()
-      case 5: try { try decoder.decodeSingularInt64Field(value: &self.createdAt) }()
-      case 6: try { try decoder.decodeSingularInt64Field(value: &self.triggerAt) }()
-      case 7: try { try decoder.decodeSingularInt64Field(value: &self.escalateAt) }()
-      case 8: try { try decoder.decodeSingularInt64Field(value: &self.expiresAt) }()
-      case 9: try { try decoder.decodeSingularStringField(value: &self._activeDeviceID) }()
-      case 10: try { try decoder.decodeSingularUInt32Field(value: &self.attempt) }()
-      case 11: try { try decoder.decodeSingularMessageField(value: &self._payload) }()
-      case 12: try { try decoder.decodeSingularInt64Field(value: &self._snoozeUntil) }()
-      default: break
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._id) }()
+        case 2: try { try decoder.decodeSingularStringField(value: &_storage._userID) }()
+        case 3: try { try decoder.decodeSingularStringField(value: &_storage._hostID) }()
+        case 4: try { try decoder.decodeSingularEnumField(value: &_storage._state) }()
+        case 5: try { try decoder.decodeSingularInt64Field(value: &_storage._createdAt) }()
+        case 6: try { try decoder.decodeSingularInt64Field(value: &_storage._triggerAt) }()
+        case 7: try { try decoder.decodeSingularInt64Field(value: &_storage._escalateAt) }()
+        case 8: try { try decoder.decodeSingularInt64Field(value: &_storage._expiresAt) }()
+        case 9: try { try decoder.decodeSingularStringField(value: &_storage._activeDeviceID) }()
+        case 10: try { try decoder.decodeSingularUInt32Field(value: &_storage._attempt) }()
+        case 11: try { try decoder.decodeSingularMessageField(value: &_storage._payload) }()
+        case 12: try { try decoder.decodeSingularInt64Field(value: &_storage._snoozeUntil) }()
+        case 13: try { try decoder.decodeSingularMessageField(value: &_storage._denyReason) }()
+        default: break
+        }
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.id.isEmpty {
-      try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._id.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._id, fieldNumber: 1)
+      }
+      if !_storage._userID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._userID, fieldNumber: 2)
+      }
+      if !_storage._hostID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._hostID, fieldNumber: 3)
+      }
+      if _storage._state != .unspecified {
+        try visitor.visitSingularEnumField(value: _storage._state, fieldNumber: 4)
+      }
+      if _storage._createdAt != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._createdAt, fieldNumber: 5)
+      }
+      if _storage._triggerAt != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._triggerAt, fieldNumber: 6)
+      }
+      if _storage._escalateAt != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._escalateAt, fieldNumber: 7)
+      }
+      if _storage._expiresAt != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._expiresAt, fieldNumber: 8)
+      }
+      try { if let v = _storage._activeDeviceID {
+        try visitor.visitSingularStringField(value: v, fieldNumber: 9)
+      } }()
+      if _storage._attempt != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._attempt, fieldNumber: 10)
+      }
+      try { if let v = _storage._payload {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
+      } }()
+      try { if let v = _storage._snoozeUntil {
+        try visitor.visitSingularInt64Field(value: v, fieldNumber: 12)
+      } }()
+      try { if let v = _storage._denyReason {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
+      } }()
     }
-    if !self.userID.isEmpty {
-      try visitor.visitSingularStringField(value: self.userID, fieldNumber: 2)
-    }
-    if !self.hostID.isEmpty {
-      try visitor.visitSingularStringField(value: self.hostID, fieldNumber: 3)
-    }
-    if self.state != .unspecified {
-      try visitor.visitSingularEnumField(value: self.state, fieldNumber: 4)
-    }
-    if self.createdAt != 0 {
-      try visitor.visitSingularInt64Field(value: self.createdAt, fieldNumber: 5)
-    }
-    if self.triggerAt != 0 {
-      try visitor.visitSingularInt64Field(value: self.triggerAt, fieldNumber: 6)
-    }
-    if self.escalateAt != 0 {
-      try visitor.visitSingularInt64Field(value: self.escalateAt, fieldNumber: 7)
-    }
-    if self.expiresAt != 0 {
-      try visitor.visitSingularInt64Field(value: self.expiresAt, fieldNumber: 8)
-    }
-    try { if let v = self._activeDeviceID {
-      try visitor.visitSingularStringField(value: v, fieldNumber: 9)
-    } }()
-    if self.attempt != 0 {
-      try visitor.visitSingularUInt32Field(value: self.attempt, fieldNumber: 10)
-    }
-    try { if let v = self._payload {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
-    } }()
-    try { if let v = self._snoozeUntil {
-      try visitor.visitSingularInt64Field(value: v, fieldNumber: 12)
-    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Agentaccess_V1_AuthRequestRecord, rhs: Agentaccess_V1_AuthRequestRecord) -> Bool {
-    if lhs.id != rhs.id {return false}
-    if lhs.userID != rhs.userID {return false}
-    if lhs.hostID != rhs.hostID {return false}
-    if lhs.state != rhs.state {return false}
-    if lhs.createdAt != rhs.createdAt {return false}
-    if lhs.triggerAt != rhs.triggerAt {return false}
-    if lhs.escalateAt != rhs.escalateAt {return false}
-    if lhs.expiresAt != rhs.expiresAt {return false}
-    if lhs._activeDeviceID != rhs._activeDeviceID {return false}
-    if lhs.attempt != rhs.attempt {return false}
-    if lhs._payload != rhs._payload {return false}
-    if lhs._snoozeUntil != rhs._snoozeUntil {return false}
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._id != rhs_storage._id {return false}
+        if _storage._userID != rhs_storage._userID {return false}
+        if _storage._hostID != rhs_storage._hostID {return false}
+        if _storage._state != rhs_storage._state {return false}
+        if _storage._createdAt != rhs_storage._createdAt {return false}
+        if _storage._triggerAt != rhs_storage._triggerAt {return false}
+        if _storage._escalateAt != rhs_storage._escalateAt {return false}
+        if _storage._expiresAt != rhs_storage._expiresAt {return false}
+        if _storage._activeDeviceID != rhs_storage._activeDeviceID {return false}
+        if _storage._attempt != rhs_storage._attempt {return false}
+        if _storage._payload != rhs_storage._payload {return false}
+        if _storage._snoozeUntil != rhs_storage._snoozeUntil {return false}
+        if _storage._denyReason != rhs_storage._denyReason {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2824,6 +2991,40 @@ nonisolated extension Agentaccess_V1_SnoozeRequest: SwiftProtobuf.Message, Swift
 
   public static func ==(lhs: Agentaccess_V1_SnoozeRequest, rhs: Agentaccess_V1_SnoozeRequest) -> Bool {
     if lhs.durationSeconds != rhs.durationSeconds {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_DenyRequestRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DenyRequestRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}deny_reason\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._denyReason) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._denyReason {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_DenyRequestRequest, rhs: Agentaccess_V1_DenyRequestRequest) -> Bool {
+    if lhs._denyReason != rhs._denyReason {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

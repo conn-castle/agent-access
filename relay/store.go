@@ -141,7 +141,9 @@ type Store interface {
 	CompleteRequest(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error)
 	SnoozeRequest(ctx context.Context, userID, requestID string, triggerAt, escalateAt, now time.Time) (*pb.AuthRequestRecord, error)
 	ResumeSnoozedRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
-	DenyRequest(ctx context.Context, userID, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
+	// DenyRequest atomically transitions a request to DENIED and stores the
+	// optional opaque encrypted deny reason (nil for a denial without a reason).
+	DenyRequest(ctx context.Context, userID, requestID string, denyReason *pb.SealedEnvelope, now time.Time) (*pb.AuthRequestRecord, error)
 	CancelRequest(ctx context.Context, userID, hostID, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
 	ExpireRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
 }

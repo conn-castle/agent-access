@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/agent-access/internal/e2ee"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestStoreContract(t *testing.T) {
@@ -301,8 +302,19 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			{
 				id: "req-c-deny",
 				transition: func(id string) error {
-					_, err := store.DenyRequest(ctx, "user-req-c", id, now)
-					return err
+					reason := dummyEnvelope(t, make([]byte, e2ee.KeySize), id, "host-c-1")
+					denied, err := store.DenyRequest(ctx, "user-req-c", id, reason, now)
+					if err != nil || denied.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(denied.DenyReason, reason) {
+						t.Fatalf("DenyRequest: rec=%v err=%v", denied, err)
+					}
+					if _, err := store.DenyRequest(ctx, "user-req-c", id, nil, now); !errors.Is(err, ErrInvalidState) {
+						t.Fatalf("repeated denial: %v", err)
+					}
+					got, err := store.GetRequest(ctx, id, now)
+					if err != nil || !proto.Equal(got.DenyReason, reason) {
+						t.Fatalf("stored deny reason changed: rec=%v err=%v", got, err)
+					}
+					return nil
 				},
 			},
 			{

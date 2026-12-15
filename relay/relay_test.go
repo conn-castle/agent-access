@@ -1285,6 +1285,37 @@ func TestExpiryAfterGetRequestStillRunsSchedulerCleanupAndWaiters(t *testing.T) 
 	}
 }
 
+func TestDenyRequestStoresAndReturnsOpaqueDenyReason(t *testing.T) {
+	srv, _, _, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	const id = "req-deny"
+	const path = "/v1/requests/" + id
+	create := &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, create, nil); code != http.StatusCreated {
+		t.Fatalf("create status %d", code)
+	}
+
+	bad := &pb.DenyRequestRequest{DenyReason: &pb.SealedEnvelope{}}
+	var failure pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, path+"/deny", macToken, bad, &failure); code != http.StatusBadRequest || failure.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
+		t.Fatalf("malformed reason: status %d, %v", code, &failure)
+	}
+
+	// The rejected attempt leaves the request open. The relay only validates the envelope.
+	req := &pb.DenyRequestRequest{DenyReason: dummyEnvelope(t, hostKey, id, hostID)}
+	var denied, fetched pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodPost, path+"/deny", macToken, req, &denied); code != http.StatusOK {
+		t.Fatalf("deny status %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, path, hostToken, nil, &fetched); code != http.StatusOK {
+		t.Fatalf("get status %d", code)
+	}
+	for _, rec := range []*pb.AuthRequestRecord{&denied, &fetched} {
+		if rec.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(rec.DenyReason, req.DenyReason) {
+			t.Fatalf("expected unchanged deny reason on denied record, got %v", rec)
+		}
+	}
+}
+
 func TestMutatingEndpointsOnExpiredRequestCloseWSAndNotifyWaiters(t *testing.T) {
 	for _, tc := range []struct {
 		name string

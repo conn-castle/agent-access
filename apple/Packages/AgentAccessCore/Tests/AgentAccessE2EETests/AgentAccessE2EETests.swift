@@ -145,6 +145,20 @@ private func makePubMAC(
     }
 }
 
+@Test func denyReasonRejectsInvalidPlaintext() throws {
+    let key = Data(repeating: 0, count: E2EE.keySize)
+    let blank = Agentaccess_V1_DenyReasonPayload()
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try E2EE.sealDenyReason(hostKey: key, requestID: "req", hostID: "host", payload: blank)
+    }
+    let envelope = try E2EE.sealStandalone(
+        hostKey: key, purpose: E2EE.purposeDenyReason, requestID: "req", hostID: "host", plaintext: blank.serializedData()
+    )
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try E2EE.openDenyReason(hostKey: key, requestID: "req", hostID: "host", envelope: envelope)
+    }
+}
+
 @Test func pairingCodeNormalizationAndURIParsing() throws {
     let canonical = try PairingCrypto.normalizePairingCode("2345-6789-abcd-efgh-jkmn")
     #expect(canonical == "23456789ABCDEFGHJKMN")

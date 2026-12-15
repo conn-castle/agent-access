@@ -47,6 +47,7 @@ public enum E2EE {
     }
 
     public static let purposeRequestPayload = "request-payload"
+    public static let purposeDenyReason = "deny-reason"
 
     public static func sealStandalone(
         hostKey: Data,
@@ -144,6 +145,43 @@ public enum E2EE {
             Agentaccess_V1_RequestPayload.self,
             from: plaintext,
             validate: validateRequestPayload
+        )
+    }
+
+    public static func sealDenyReason(
+        hostKey: Data,
+        requestID: String,
+        hostID: String,
+        payload: Agentaccess_V1_DenyReasonPayload
+    ) throws -> Agentaccess_V1_SealedEnvelope {
+        try validateDenyReasonPayload(payload)
+        let plaintext = try payload.serializedData()
+        return try sealStandalone(
+            hostKey: hostKey,
+            purpose: purposeDenyReason,
+            requestID: requestID,
+            hostID: hostID,
+            plaintext: plaintext
+        )
+    }
+
+    public static func openDenyReason(
+        hostKey: Data,
+        requestID: String,
+        hostID: String,
+        envelope: Agentaccess_V1_SealedEnvelope
+    ) throws -> Agentaccess_V1_DenyReasonPayload {
+        let plaintext = try openStandalone(
+            hostKey: hostKey,
+            purpose: purposeDenyReason,
+            requestID: requestID,
+            hostID: hostID,
+            envelope: envelope
+        )
+        return try StrictProtobuf.decode(
+            Agentaccess_V1_DenyReasonPayload.self,
+            from: plaintext,
+            validate: validateDenyReasonPayload
         )
     }
 }

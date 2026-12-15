@@ -160,11 +160,8 @@ func ValidateRequestPayload(p *pb.RequestPayload) error {
 	if err := requireNonEmpty("command[0]", p.Command[0]); err != nil {
 		return err
 	}
-	if err := requireNonEmpty("reason", p.Reason); err != nil {
+	if err := validateReason(p.Reason); err != nil {
 		return err
-	}
-	if n := utf8.RuneCountInString(p.Reason); n > MaxReasonRunes {
-		return fmt.Errorf("reason exceeds %d characters (got %d)", MaxReasonRunes, n)
 	}
 	if p.Project == nil {
 		return errors.New("project is required")
@@ -229,6 +226,24 @@ func ValidateRequestPayload(p *pb.RequestPayload) error {
 	}
 	if p.MachineId != nil && !isLowerHex64(*p.MachineId) {
 		return errors.New("machine_id must be 64 lowercase hex characters when present")
+	}
+	return nil
+}
+
+// ValidateDenyReasonPayload validates a decrypted E2EE DenyReasonPayload.
+func ValidateDenyReasonPayload(p *pb.DenyReasonPayload) error {
+	if p == nil {
+		return errors.New("deny reason payload is required")
+	}
+	return validateReason(p.Reason)
+}
+
+func validateReason(reason string) error {
+	if err := requireNonEmpty("reason", reason); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(reason); n > MaxReasonRunes {
+		return fmt.Errorf("reason exceeds %d characters (got %d)", MaxReasonRunes, n)
 	}
 	return nil
 }
@@ -494,6 +509,29 @@ func ValidateSnoozeRequest(r *pb.SnoozeRequest) error {
 	return nil
 }
 
+// ValidateDenyRequestRequest validates POST /v1/requests/{id}/deny. An empty
+// request (no deny_reason) is a valid denial without a reason.
+func ValidateDenyRequestRequest(r *pb.DenyRequestRequest) error {
+	if r == nil {
+		return errors.New("deny request is required")
+	}
+	return validateDenyReasonEnvelope(r.DenyReason)
+}
+
+// ErrDenyReasonEnvelope marks a message whose only defect is a malformed
+// deny_reason envelope, so callers can still report the rest of the message.
+var ErrDenyReasonEnvelope = errors.New("deny_reason")
+
+func validateDenyReasonEnvelope(env *pb.SealedEnvelope) error {
+	if env == nil {
+		return nil
+	}
+	if err := ValidateSealedEnvelope(env); err != nil {
+		return fmt.Errorf("%w: %w", ErrDenyReasonEnvelope, err)
+	}
+	return nil
+}
+
 func isLowerHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -618,7 +656,13 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 			return errors.New("snooze_until must be > 0 when state is SNOOZED")
 		}
 	}
-	return ValidateSealedEnvelope(r.Payload)
+	if r.DenyReason != nil && r.State != pb.RequestState_REQUEST_STATE_DENIED {
+		return errors.New("deny_reason is only valid when state is DENIED")
+	}
+	if err := ValidateSealedEnvelope(r.Payload); err != nil {
+		return err
+	}
+	return validateDenyReasonEnvelope(r.DenyReason)
 }
 
 // ValidateErrorResponse validates a relay ErrorResponse body.

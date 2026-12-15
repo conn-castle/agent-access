@@ -8,9 +8,11 @@ public struct RequestDetailCard: View {
     public let activeDeviceName: String?
     public let onReady: () -> Void
     public let onSnooze: (UInt32) -> Void
-    public let onDeny: () -> Void
+    /// Called with the optional deny reason draft (blank for a bare denial).
+    public let onDeny: (String) -> Void
 
     @State private var confirmingDeny = false
+    @State private var denyReason = ""
     @State private var expandReason = false
 
     public init(
@@ -20,7 +22,7 @@ public struct RequestDetailCard: View {
         activeDeviceName: String? = nil,
         onReady: @escaping () -> Void,
         onSnooze: @escaping (UInt32) -> Void,
-        onDeny: @escaping () -> Void
+        onDeny: @escaping (String) -> Void
     ) {
         self.request = request
         self.hasActiveSession = hasActiveSession
@@ -85,9 +87,29 @@ public struct RequestDetailCard: View {
                 .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
         )
         .onChange(of: request.id) { _, _ in
-            confirmingDeny = false
+            cancelDeny()
             expandReason = false
         }
+    }
+
+    /// Bounds a deny reason draft to the protocol limit without splitting a character.
+    static func boundedDenyReason(_ text: String) -> String {
+        var remaining = ProtocolConstants.maxReasonRunes
+        return String(text.prefix { character in
+            remaining -= character.unicodeScalars.count
+            return remaining >= 0
+        })
+    }
+
+    private func cancelDeny() {
+        confirmingDeny = false
+        denyReason = ""
+    }
+
+    private func confirmDeny() {
+        let reason = denyReason
+        cancelDeny()
+        onDeny(reason)
     }
 
     private var headerRow: some View {
@@ -162,28 +184,36 @@ public struct RequestDetailCard: View {
     @ViewBuilder
     private var actionRow: some View {
         if confirmingDeny {
-            HStack(spacing: 8) {
-                Text("Deny this request?")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Reason for the agent (optional)", text: $denyReason)
+                    .textFieldStyle(.roundedBorder)
+                    .submitLabel(.done)
+                    .onSubmit(confirmDeny)
+                    .onChange(of: denyReason) { _, newValue in
+                        let bounded = Self.boundedDenyReason(newValue)
+                        if bounded != newValue {
+                            denyReason = bounded
+                        }
+                    }
 
-                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Text("Deny this request?")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
 
-                Button("Cancel") {
-                    confirmingDeny = false
+                    Spacer(minLength: 8)
+
+                    Button("Cancel", action: cancelDeny)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                    Button(role: .destructive, action: confirmDeny) {
+                        Text("Deny Request")
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(role: .destructive) {
-                    confirmingDeny = false
-                    onDeny()
-                } label: {
-                    Text("Deny Request")
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         } else {
             HStack(spacing: 8) {

@@ -66,6 +66,7 @@ func run() throws {
     let hostID = try require("host_id")
     let reqID = try require("req_id")
     let reqEnvBytes = try hexToData(require("req_env"))
+    let denyEnvBytes = try hexToData(require("deny_env"))
     let secretPlaintext = try hexToData(require("secret_plaintext"))
     guard let attempt = UInt32(try require("attempt")) else {
         throw InteropError("invalid attempt")
@@ -159,6 +160,20 @@ func run() throws {
         payload: decodedReq
     )
     let swiftSealedReqEnvBytes = try swiftSealedReqEnv.serializedData()
+
+    // Open the Go denial and return it re-sealed by Swift.
+    let denyEnv = try StrictProtobuf.decode(
+        Agentaccess_V1_SealedEnvelope.self, from: denyEnvBytes, validate: validateSealedEnvelope
+    )
+    let decodedDeny = try E2EE.openDenyReason(hostKey: hostKeyData, requestID: reqID, hostID: hostID, envelope: denyEnv)
+    try assertRejected("deny_env_opened_as_request_payload") {
+        _ = try E2EE.openStandalone(
+            hostKey: hostKeyData, purpose: E2EE.purposeRequestPayload, requestID: reqID, hostID: hostID, envelope: denyEnv
+        )
+    }
+    let swiftSealedDenyEnvBytes = try E2EE.sealDenyReason(
+        hostKey: hostKeyData, requestID: reqID, hostID: hostID, payload: decodedDeny
+    ).serializedData()
 
     // 5. Bidirectional SessionCipher frames bound to hostNonce + appNonce
     let appCipher = try SessionCipher(
@@ -285,6 +300,7 @@ func run() throws {
         "opened_secret2": dataToHex(openedSecret2Bytes),
         "opened_req": dataToHex(openedReqBytes),
         "swift_req_env": dataToHex(swiftSealedReqEnvBytes),
+        "swift_deny_env": dataToHex(swiftSealedDenyEnvBytes),
         "opened_host_1": dataToHex(try decodedHost1.serializedData()),
         "opened_host_2": dataToHex(try decodedHost2.serializedData()),
         "opened_host_3": dataToHex(try decodedHost3.serializedData()),

@@ -95,9 +95,13 @@ private enum WireSchema {
         ],
         Agentaccess_V1_AuthRequestRecord.protoMessageName: [
             11: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
+            13: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
         ],
         Agentaccess_V1_CreateRequestRequest.protoMessageName: [
             2: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
+        ],
+        Agentaccess_V1_DenyRequestRequest.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
         ],
         Agentaccess_V1_ListRequestsResponse.protoMessageName: [
             1: ChildSpec(Agentaccess_V1_AuthRequestRecord.self, isRepeated: true),
@@ -282,11 +286,7 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
         throw ProtocolValidationError("command must contain at least one argument")
     }
     try requireNonEmpty("command[0]", p.command[0])
-    try requireNonEmpty("reason", p.reason)
-    let reasonRunes = p.reason.unicodeScalars.count
-    guard reasonRunes <= ProtocolConstants.maxReasonRunes else {
-        throw ProtocolValidationError("reason exceeds \(ProtocolConstants.maxReasonRunes) characters (got \(reasonRunes))")
-    }
+    try validateReason(p.reason)
     guard p.hasProject else {
         throw ProtocolValidationError("project is required")
     }
@@ -326,6 +326,18 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
     try requireNonEmpty("host_name", p.hostName)
     if p.hasMachineID && !isLowerHex64(p.machineID) {
         throw ProtocolValidationError("machine_id must be 64 lowercase hex characters when present")
+    }
+}
+
+public func validateDenyReasonPayload(_ p: Agentaccess_V1_DenyReasonPayload) throws {
+    try validateReason(p.reason)
+}
+
+private func validateReason(_ reason: String) throws {
+    try requireNonEmpty("reason", reason)
+    let reasonRunes = reason.unicodeScalars.count
+    guard reasonRunes <= ProtocolConstants.maxReasonRunes else {
+        throw ProtocolValidationError("reason exceeds \(ProtocolConstants.maxReasonRunes) characters (got \(reasonRunes))")
     }
 }
 
@@ -519,6 +531,20 @@ public func validateSnoozeRequest(_ r: Agentaccess_V1_SnoozeRequest) throws {
     }
 }
 
+private func validateDenyReasonEnvelope(_ env: Agentaccess_V1_SealedEnvelope) throws {
+    do {
+        try validateSealedEnvelope(env)
+    } catch {
+        throw ProtocolValidationError("deny_reason: \(error)")
+    }
+}
+
+public func validateDenyRequestRequest(_ r: Agentaccess_V1_DenyRequestRequest) throws {
+    if r.hasDenyReason {
+        try validateDenyReasonEnvelope(r.denyReason)
+    }
+}
+
 public func validateRegisterAccountKeyRequest(_ r: Agentaccess_V1_RegisterAccountKeyRequest) throws {
     guard isLowerHex64(r.keyID) else {
         throw ProtocolValidationError("key_id must be 64 lowercase hex characters")
@@ -576,6 +602,12 @@ public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) thr
         guard r.hasSnoozeUntil && r.snoozeUntil > 0 else {
             throw ProtocolValidationError("snooze_until must be > 0 when state is SNOOZED")
         }
+    }
+    if r.hasDenyReason {
+        guard r.state == .denied else {
+            throw ProtocolValidationError("deny_reason is only valid when state is DENIED")
+        }
+        try validateDenyReasonEnvelope(r.denyReason)
     }
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")

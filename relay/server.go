@@ -1802,7 +1802,14 @@ func (s *Server) handleDenyRequest(w http.ResponseWriter, r *http.Request, princ
 		return
 	}
 	reqID := r.PathValue("id")
-	rec, err := s.store.DenyRequest(r.Context(), principal.UserID, reqID, s.clock.Now())
+	// An empty body decodes to a denial without a reason. The relay stores the
+	// deny reason as an opaque envelope and never reads it.
+	var req pb.DenyRequestRequest
+	if err := readProtoBody(r, &req, protocol.ValidateDenyRequestRequest); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	rec, err := s.store.DenyRequest(r.Context(), principal.UserID, reqID, req.DenyReason, s.clock.Now())
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
 			s.cleanupExpiredRequest(principal.UserID, reqID)

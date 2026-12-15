@@ -91,7 +91,7 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
     var snoozeRequestHandler: @Sendable (String, UInt32) async throws -> Agentaccess_V1_AuthRequestRecord = { _, _ in
         throw RelayClientError.notFound("missing")
     }
-    var denyRequestHandler: @Sendable (String) async throws -> Agentaccess_V1_AuthRequestRecord = { _ in
+    var denyRequestHandler: @Sendable (String, Agentaccess_V1_SealedEnvelope?) async throws -> Agentaccess_V1_AuthRequestRecord = { _, _ in
         throw RelayClientError.notFound("missing")
     }
     var verifyTransactionHandler: @Sendable (String) async throws -> Agentaccess_V1_EntitlementStatus = { _ in
@@ -170,8 +170,11 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
         try await snoozeRequestHandler(id, durationSeconds)
     }
 
-    func denyRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
-        try await denyRequestHandler(id)
+    func denyRequest(
+        id: String,
+        denyReason: Agentaccess_V1_SealedEnvelope?
+    ) async throws -> Agentaccess_V1_AuthRequestRecord {
+        try await denyRequestHandler(id, denyReason)
     }
 
     func verifyAppStoreTransaction(jws: String) async throws -> Agentaccess_V1_EntitlementStatus {
@@ -1037,7 +1040,9 @@ private func waitUntil(
         snoozed.snoozeUntil = 1_700_000_000 + Int64(dur)
         return snoozed
     }
-    relay.denyRequestHandler = { _ in
+    relay.denyRequestHandler = { id, reason in
+        #expect(id == rec.id)
+        #expect(reason == nil)
         var denied = rec
         denied.state = .denied
         return denied
@@ -1072,7 +1077,11 @@ private func waitUntil(
     #expect(coordinator.requests.first?.state == .snoozed)
     #expect(coordinator.requests.first?.snoozeUntil == Date(timeIntervalSince1970: 1_700_000_900))
 
-    try await coordinator.deny(requestID: "req-1")
+    await #expect(throws: ProtocolValidationError.self) {
+        try await coordinator.deny(requestID: "req-1", reason: String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1))
+    }
+    #expect(coordinator.requests.first?.id == "req-1")
+    try await coordinator.deny(requestID: "req-1", reason: " \n\t ")
     #expect(coordinator.requests.isEmpty)
 
     // Delete Account wipes Keychain, relay token, and coordinator state
@@ -1086,6 +1095,12 @@ private func waitUntil(
     #expect(coordinator.localPairedHostIDs.isEmpty)
     #expect(try keychain.loadDeviceToken(relayOrigin: RelayURLValidator.origin(for: relay.baseURL)) == nil)
     #expect(try keychain.loadAccountKey(userID: userID) == nil)
+}
+
+@Test @MainActor func denyReasonDraftDoesNotSplitCharactersAtScalarLimit() {
+    let prefix = String(repeating: "a", count: ProtocolConstants.maxReasonRunes - 1)
+    #expect(RequestDetailCard.boundedDenyReason(prefix + "é!") == prefix + "é")
+    #expect(RequestDetailCard.boundedDenyReason(prefix + "👨‍👩‍👧") == prefix)
 }
 
 @Test @MainActor func macSameMachineLoopbackFlagAndAlreadyInProgressError() async throws {

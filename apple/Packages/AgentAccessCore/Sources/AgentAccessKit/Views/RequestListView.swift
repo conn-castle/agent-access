@@ -190,10 +190,10 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
                                     }
                                 }
                             },
-                            onDeny: {
+                            onDeny: { reason in
                                 Task {
                                     do {
-                                        try await coordinator.deny(requestID: request.id)
+                                        try await coordinator.deny(requestID: request.id, reason: reason)
                                     } catch is CancellationError {
                                         // Ignore task cancellation.
                                     } catch {

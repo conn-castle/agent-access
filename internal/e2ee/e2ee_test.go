@@ -254,6 +254,23 @@ func TestRequestPayloadSealOpenAndAADBinding(t *testing.T) {
 
 }
 
+func TestDenyReasonDomainSeparation(t *testing.T) {
+	key := make([]byte, KeySize)
+	if _, err := SealDenyReason(key, "req", "host", &pb.DenyReasonPayload{}); err == nil {
+		t.Fatal("sealed an empty reason")
+	}
+	env, err := SealDenyReason(key, "req", "host", &pb.DenyReasonPayload{Reason: "Wrong account"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStandalone(key, PurposeRequestPayload, "req", "host", env); err == nil {
+		t.Fatal("opened deny reason under the request payload purpose")
+	}
+	if _, err := OpenDenyReason(key, "req", "another-host", env); err == nil {
+		t.Fatal("opened deny reason for another host")
+	}
+}
+
 func TestSessionCipherMonotonicNoncesDirectionsAndAttempts(t *testing.T) {
 	acctKey, _ := GenerateAccountKey()
 	hostKey, _ := DeriveHostKey(acctKey, "host-1")

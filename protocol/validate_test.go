@@ -315,6 +315,14 @@ func TestUnmarshalStrictRejectsWireGroupTags(t *testing.T) {
 			var m pb.WireFrame
 			return UnmarshalStrict(b, &m, ValidateWireFrame)
 		}},
+		{"nested StartGroup inside DenyRequestRequest.deny_reason", []byte{0x0a, 2, 0x0b, 0x0c}, func(b []byte) error {
+			var m pb.DenyRequestRequest
+			return UnmarshalStrict(b, &m, nil)
+		}},
+		{"nested StartGroup inside AuthRequestRecord.deny_reason", []byte{0x6a, 2, 0x0b, 0x0c}, func(b []byte) error {
+			var m pb.AuthRequestRecord
+			return UnmarshalStrict(b, &m, nil)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.fn(tc.raw); err == nil {
@@ -672,6 +680,10 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		if err := ValidateAuthRequestRecord(rec); err != nil {
 			t.Fatalf("expected valid %v record, got %v", st, err)
 		}
+		rec.DenyReason = validSealedEnvelope()
+		if err := ValidateAuthRequestRecord(rec); (err == nil) != (st == pb.RequestState_REQUEST_STATE_DENIED) {
+			t.Fatalf("unexpected deny_reason validation for %v: %v", st, err)
+		}
 	}
 
 	if err := ValidateAuthRequestRecord(nil); err == nil {
@@ -721,6 +733,12 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		{"short payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize-1) }},
 		{"long payload salt", func(r *pb.AuthRequestRecord) { r.Payload.Salt = bytes.Repeat([]byte{1}, KeySize+1) }},
 		{"short payload ciphertext", func(r *pb.AuthRequestRecord) { r.Payload.Ciphertext = make([]byte, AESGCMTagSize-1) }},
+		{"deny_reason on pending", func(r *pb.AuthRequestRecord) { r.DenyReason = validSealedEnvelope() }},
+		{"denied with malformed deny_reason", func(r *pb.AuthRequestRecord) {
+			r.State = pb.RequestState_REQUEST_STATE_DENIED
+			r.DenyReason = validSealedEnvelope()
+			r.DenyReason.Salt = nil
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -730,6 +748,18 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestValidateDenyReasonPayload(t *testing.T) {
+	limit := strings.Repeat("é", MaxReasonRunes)
+	if err := ValidateDenyReasonPayload(&pb.DenyReasonPayload{Reason: limit}); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"", " \n\t ", limit + "é"} {
+		if err := ValidateDenyReasonPayload(&pb.DenyReasonPayload{Reason: reason}); err == nil {
+			t.Fatalf("accepted invalid deny reason %q", reason)
+		}
 	}
 }
 

@@ -90,6 +90,12 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 		t.Fatalf("marshal reqEnv: %v", err)
 	}
 
+	const denyReason = "Wrong account — retry with the prod profile ✋"
+	denyEnv, err := SealDenyReason(expectedHostKey, reqID, hostID, &pb.DenyReasonPayload{Reason: denyReason})
+	if err != nil {
+		t.Fatalf("SealDenyReason: %v", err)
+	}
+
 	// 3. Bidirectional live SessionCipher frames (attempt = 2, seq = 1..3) bound to hostNonce + appNonce.
 	const attempt uint32 = 2
 	hostNonce := make([]byte, KeySize)
@@ -402,6 +408,7 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 		"host_id":                           hostID,
 		"req_id":                            reqID,
 		"req_env":                           hex.EncodeToString(reqEnvBytes),
+		"deny_env":                          hex.EncodeToString(mustMarshal(denyEnv)),
 		"secret_plaintext":                  hex.EncodeToString(secretBytes),
 		"attempt":                           "2",
 		"host_nonce":                        hex.EncodeToString(hostNonce),
@@ -481,21 +488,29 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 		t.Fatalf("opened_req bytes mismatch:\ngot:  %x\nwant: %x", openedReqBytes, reqPlain)
 	}
 
-	// Verify Swift SealRequestPayload -> Go OpenRequestPayload.
-	swiftReqEnvBytes, err := hex.DecodeString(res["swift_req_env"])
-	if err != nil {
-		t.Fatalf("decode swift_req_env: %v", err)
+	swiftEnvelope := func(field string) *pb.SealedEnvelope {
+		t.Helper()
+		raw, err := hex.DecodeString(res[field])
+		if err != nil {
+			t.Fatalf("decode %s: %v", field, err)
+		}
+		var env pb.SealedEnvelope
+		if err := protocol.UnmarshalStrict(raw, &env, protocol.ValidateSealedEnvelope); err != nil {
+			t.Fatalf("unmarshal %s: %v", field, err)
+		}
+		return &env
 	}
-	var swiftReqEnv pb.SealedEnvelope
-	if err := protocol.UnmarshalStrict(swiftReqEnvBytes, &swiftReqEnv, protocol.ValidateSealedEnvelope); err != nil {
-		t.Fatalf("unmarshal swift_req_env: %v", err)
-	}
-	openedSwiftReq, err := OpenRequestPayload(expectedHostKey, reqID, hostID, &swiftReqEnv)
+	openedSwiftReq, err := OpenRequestPayload(expectedHostKey, reqID, hostID, swiftEnvelope("swift_req_env"))
 	if err != nil {
 		t.Fatalf("Go OpenRequestPayload failed on Swift E2EE.sealRequestPayload output: %v", err)
 	}
 	if !proto.Equal(openedSwiftReq, reqPayload) {
 		t.Fatalf("Swift SealRequestPayload -> Go OpenRequestPayload mismatch: got=%v want=%v", openedSwiftReq, reqPayload)
+	}
+
+	openedSwiftDeny, err := OpenDenyReason(expectedHostKey, reqID, hostID, swiftEnvelope("swift_deny_env"))
+	if err != nil || openedSwiftDeny.Reason != denyReason {
+		t.Fatalf("deny reason round trip: got=%v err=%v", openedSwiftDeny, err)
 	}
 
 	// Verify Swift PairingCrypto.sealPairingSecret -> Go OpenPairingSecret.

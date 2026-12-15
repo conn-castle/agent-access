@@ -203,13 +203,54 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     }
 
     let sealed = try makeSealedEnvelope().serializedData()
-    let record = field(11, sealed + group)
     #expect(throws: ProtocolValidationError.self) {
-        try StrictProtobuf.decode(Agentaccess_V1_AuthRequestRecord.self, from: record)
+        try StrictProtobuf.decode(Agentaccess_V1_DenyRequestRequest.self, from: field(1, sealed + group))
     }
-    #expect(throws: ProtocolValidationError.self) {
-        try StrictProtobuf.decode(Agentaccess_V1_ListRequestsResponse.self, from: field(1, Data()) + field(1, record))
+    for number in [11, 13] { // payload and deny_reason
+        let record = field(number, sealed + group)
+        #expect(throws: ProtocolValidationError.self) {
+            try StrictProtobuf.decode(Agentaccess_V1_AuthRequestRecord.self, from: record)
+        }
+        #expect(throws: ProtocolValidationError.self) {
+            try StrictProtobuf.decode(Agentaccess_V1_ListRequestsResponse.self, from: field(1, Data()) + field(1, record))
+        }
     }
+}
+
+@Test func denyReasonPayloadRequestAndRecordValidation() throws {
+    let limit = String(repeating: "é", count: ProtocolConstants.maxReasonRunes)
+    var payload = Agentaccess_V1_DenyReasonPayload()
+    payload.reason = limit
+    try validateDenyReasonPayload(payload)
+    for reason in ["", " \n\t ", limit + "é"] {
+        payload.reason = reason
+        #expect(throws: ProtocolValidationError.self) { try validateDenyReasonPayload(payload) }
+    }
+
+    var request = Agentaccess_V1_DenyRequestRequest()
+    try validateDenyRequestRequest(request)
+    request.denyReason = Agentaccess_V1_SealedEnvelope()
+    #expect(throws: ProtocolValidationError.self) { try validateDenyRequestRequest(request) }
+
+    var record = Agentaccess_V1_AuthRequestRecord()
+    record.id = "req-1"
+    record.userID = "user-1"
+    record.hostID = "host-1"
+    record.state = .denied
+    record.createdAt = 1000
+    record.triggerAt = 1000
+    record.escalateAt = 1300
+    record.expiresAt = 87400
+    record.payload = makeSealedEnvelope()
+    try validateAuthRequestRecord(record)
+    record.denyReason = makeSealedEnvelope()
+    try validateAuthRequestRecord(record)
+
+    record.state = .pending
+    #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(record) }
+    record.state = .denied
+    record.denyReason = request.denyReason
+    #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(record) }
 }
 
 @Test func strictProtobufRejectsWireGroupTags() throws {
