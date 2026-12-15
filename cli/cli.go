@@ -645,18 +645,19 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 }
 
-// printRequestState prints the request state. A denied request carrying an
-// encrypted deny reason is decrypted with the paired host key; a reason that
-// cannot be decrypted or validated is an error rather than being silently dropped.
 func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, jsonOut bool) error {
 	state := protocol.FormatRequestState(rec.State)
 	var denyReason string
 	if rec.DenyReason != nil {
-		reason, err := openDenyReason(cfg, rec)
+		hostKey, err := cfg.HostKey()
+		if err != nil {
+			return err
+		}
+		payload, err := e2ee.OpenDenyReason(hostKey, rec.Id, cfg.HostID, rec.DenyReason)
 		if err != nil {
 			return fmt.Errorf("request %s was denied, but its deny reason could not be read: %w; ask the human for the reason, or run `agent-access init` if this host's pairing changed", rec.Id, err)
 		}
-		denyReason = reason
+		denyReason = payload.Reason
 	}
 	if jsonOut {
 		obj := map[string]any{
@@ -680,18 +681,6 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 		fmt.Fprintln(w, state)
 	}
 	return nil
-}
-
-func openDenyReason(cfg *HostConfig, rec *pb.AuthRequestRecord) (string, error) {
-	hostKey, err := cfg.HostKey()
-	if err != nil {
-		return "", err
-	}
-	payload, err := e2ee.OpenDenyReason(hostKey, rec.Id, cfg.HostID, rec.DenyReason)
-	if err != nil {
-		return "", err
-	}
-	return payload.Reason, nil
 }
 
 func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {

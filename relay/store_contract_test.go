@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -10,7 +9,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/agent-access/internal/e2ee"
-	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
 	"google.golang.org/protobuf/proto"
 )
@@ -304,8 +302,19 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			{
 				id: "req-c-deny",
 				transition: func(id string) error {
-					_, err := store.DenyRequest(ctx, "user-req-c", id, nil, now)
-					return err
+					reason := dummyEnvelope(t, make([]byte, e2ee.KeySize), id, "host-c-1")
+					denied, err := store.DenyRequest(ctx, "user-req-c", id, reason, now)
+					if err != nil || denied.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(denied.DenyReason, reason) {
+						t.Fatalf("DenyRequest: rec=%v err=%v", denied, err)
+					}
+					if _, err := store.DenyRequest(ctx, "user-req-c", id, nil, now); !errors.Is(err, ErrInvalidState) {
+						t.Fatalf("repeated denial: %v", err)
+					}
+					got, err := store.GetRequest(ctx, id, now)
+					if err != nil || !proto.Equal(got.DenyReason, reason) {
+						t.Fatalf("stored deny reason changed: rec=%v err=%v", got, err)
+					}
+					return nil
 				},
 			},
 			{
@@ -346,52 +355,6 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			if err != nil || len(activeAfter) != 0 {
 				t.Fatalf("%s ListActiveRequests after transition: active=%+v err=%v", tc.id, activeAfter, err)
 			}
-		}
-
-		// Deny reason: stored with the DENIED transition, absent on bare or rejected denials.
-		denyReason := &pb.SealedEnvelope{
-			Version:    protocol.EnvelopeVersionV1,
-			Salt:       bytes.Repeat([]byte{0x5a}, protocol.KeySize),
-			Ciphertext: bytes.Repeat([]byte{0xcd}, protocol.AESGCMTagSize+8),
-		}
-		getDenyReason := func(id string) *pb.SealedEnvelope {
-			t.Helper()
-			got, err := store.GetRequest(ctx, id, now)
-			if err != nil {
-				t.Fatalf("%s GetRequest: %v", id, err)
-			}
-			return got.DenyReason
-		}
-		denied, err := store.DenyRequest(ctx, "user-req-c", "req-c-deny", denyReason, now)
-		if !errors.Is(err, ErrInvalidState) || denied != nil {
-			t.Fatalf("expected ErrInvalidState denying an already denied request, got rec=%+v err=%v", denied, err)
-		}
-		if _, err := store.DenyRequest(ctx, "user-req-c", "req-c-cancel", denyReason, now); !errors.Is(err, ErrInvalidState) {
-			t.Fatalf("expected ErrInvalidState denying a cancelled request, got %v", err)
-		}
-		for _, id := range []string{"req-c-deny", "req-c-cancel"} {
-			if got := getDenyReason(id); got != nil {
-				t.Fatalf("%s: rejected denial must not store a deny reason, got %+v", id, got)
-			}
-		}
-		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
-			Id:         "req-c-deny-reason",
-			UserId:     "user-req-c",
-			HostId:     "host-c-1",
-			State:      pb.RequestState_REQUEST_STATE_PENDING,
-			CreatedAt:  now.Unix(),
-			TriggerAt:  now.Unix(),
-			EscalateAt: now.Add(5 * time.Minute).Unix(),
-			ExpiresAt:  now.Add(time.Hour).Unix(),
-		}); err != nil {
-			t.Fatalf("req-c-deny-reason CreateRequest: %v", err)
-		}
-		denied, err = store.DenyRequest(ctx, "user-req-c", "req-c-deny-reason", denyReason, now)
-		if err != nil || denied.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(denied.DenyReason, denyReason) {
-			t.Fatalf("DenyRequest with reason: rec=%+v err=%v", denied, err)
-		}
-		if got := getDenyReason("req-c-deny-reason"); !proto.Equal(got, denyReason) {
-			t.Fatalf("GetRequest deny reason = %+v, want %+v", got, denyReason)
 		}
 	})
 

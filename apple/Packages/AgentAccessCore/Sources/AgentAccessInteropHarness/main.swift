@@ -161,26 +161,18 @@ func run() throws {
     )
     let swiftSealedReqEnvBytes = try swiftSealedReqEnv.serializedData()
 
-    // 4b. DenyReasonPayload: Go -> Swift openDenyReason & Swift -> Go sealDenyReason
+    // Open the Go denial and return it re-sealed by Swift.
     let denyEnv = try StrictProtobuf.decode(
-        Agentaccess_V1_SealedEnvelope.self,
-        from: denyEnvBytes,
-        validate: validateSealedEnvelope
+        Agentaccess_V1_SealedEnvelope.self, from: denyEnvBytes, validate: validateSealedEnvelope
     )
-    let decodedDeny = try E2EE.openDenyReason(
-        hostKey: hostKeyData,
-        requestID: reqID,
-        hostID: hostID,
-        envelope: denyEnv
-    )
+    let decodedDeny = try E2EE.openDenyReason(hostKey: hostKeyData, requestID: reqID, hostID: hostID, envelope: denyEnv)
     try assertRejected("deny_env_opened_as_request_payload") {
-        _ = try E2EE.openRequestPayload(hostKey: hostKeyData, requestID: reqID, hostID: hostID, envelope: denyEnv)
+        _ = try E2EE.openStandalone(
+            hostKey: hostKeyData, purpose: E2EE.purposeRequestPayload, requestID: reqID, hostID: hostID, envelope: denyEnv
+        )
     }
     let swiftSealedDenyEnvBytes = try E2EE.sealDenyReason(
-        hostKey: hostKeyData,
-        requestID: reqID,
-        hostID: hostID,
-        payload: decodedDeny
+        hostKey: hostKeyData, requestID: reqID, hostID: hostID, payload: decodedDeny
     ).serializedData()
 
     // 5. Bidirectional SessionCipher frames bound to hostNonce + appNonce

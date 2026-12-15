@@ -94,16 +94,11 @@ public struct RequestDetailCard: View {
 
     /// Bounds a deny reason draft to the protocol limit without splitting a character.
     static func boundedDenyReason(_ text: String) -> String {
-        var bounded = ""
-        var scalarCount = 0
-        for character in text {
-            scalarCount += character.unicodeScalars.count
-            if scalarCount > ProtocolConstants.maxReasonRunes {
-                break
-            }
-            bounded.append(character)
-        }
-        return bounded
+        var remaining = ProtocolConstants.maxReasonRunes
+        return String(text.prefix { character in
+            remaining -= character.unicodeScalars.count
+            return remaining >= 0
+        })
     }
 
     private func cancelDeny() {

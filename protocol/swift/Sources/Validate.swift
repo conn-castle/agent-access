@@ -286,11 +286,7 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
         throw ProtocolValidationError("command must contain at least one argument")
     }
     try requireNonEmpty("command[0]", p.command[0])
-    try requireNonEmpty("reason", p.reason)
-    let reasonRunes = p.reason.unicodeScalars.count
-    guard reasonRunes <= ProtocolConstants.maxReasonRunes else {
-        throw ProtocolValidationError("reason exceeds \(ProtocolConstants.maxReasonRunes) characters (got \(reasonRunes))")
-    }
+    try validateReason(p.reason)
     guard p.hasProject else {
         throw ProtocolValidationError("project is required")
     }
@@ -334,8 +330,12 @@ public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
 }
 
 public func validateDenyReasonPayload(_ p: Agentaccess_V1_DenyReasonPayload) throws {
-    try requireNonEmpty("reason", p.reason)
-    let reasonRunes = p.reason.unicodeScalars.count
+    try validateReason(p.reason)
+}
+
+private func validateReason(_ reason: String) throws {
+    try requireNonEmpty("reason", reason)
+    let reasonRunes = reason.unicodeScalars.count
     guard reasonRunes <= ProtocolConstants.maxReasonRunes else {
         throw ProtocolValidationError("reason exceeds \(ProtocolConstants.maxReasonRunes) characters (got \(reasonRunes))")
     }

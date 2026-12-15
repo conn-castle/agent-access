@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -3132,13 +3133,7 @@ func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID strin
 		rec.State = pb.RequestState_REQUEST_STATE_DENIED
 		rec.ActiveDeviceId = nil
 		rec.SnoozeUntil = nil
-		if denyReason != nil {
-			rec.DenyReason = &pb.SealedEnvelope{
-				Version:    denyReason.Version,
-				Salt:       bytes.Clone(denyReason.Salt),
-				Ciphertext: bytes.Clone(denyReason.Ciphertext),
-			}
-		}
+		rec.DenyReason = proto.CloneOf(denyReason)
 		return rec, nil
 	}
 	tce, ok := isTransactionCanceled(err)

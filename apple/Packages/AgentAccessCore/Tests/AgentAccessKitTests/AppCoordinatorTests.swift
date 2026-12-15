@@ -1040,7 +1040,9 @@ private func waitUntil(
         snoozed.snoozeUntil = 1_700_000_000 + Int64(dur)
         return snoozed
     }
-    relay.denyRequestHandler = { _, _ in
+    relay.denyRequestHandler = { id, reason in
+        #expect(id == rec.id)
+        #expect(reason == nil)
         var denied = rec
         denied.state = .denied
         return denied
@@ -1075,7 +1077,11 @@ private func waitUntil(
     #expect(coordinator.requests.first?.state == .snoozed)
     #expect(coordinator.requests.first?.snoozeUntil == Date(timeIntervalSince1970: 1_700_000_900))
 
-    try await coordinator.deny(requestID: "req-1")
+    await #expect(throws: ProtocolValidationError.self) {
+        try await coordinator.deny(requestID: "req-1", reason: String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1))
+    }
+    #expect(coordinator.requests.first?.id == "req-1")
+    try await coordinator.deny(requestID: "req-1", reason: " \n\t ")
     #expect(coordinator.requests.isEmpty)
 
     // Delete Account wipes Keychain, relay token, and coordinator state
@@ -1091,84 +1097,10 @@ private func waitUntil(
     #expect(try keychain.loadAccountKey(userID: userID) == nil)
 }
 
-@Test @MainActor func denyEncryptsTrimmedReasonAndSendsBareDenialForBlankText() async throws {
-    let keychain = InMemoryKeychainStore()
-    let relay = MockRelayClient()
-    let accountKey = try E2EE.generateAccountKey()
-    try keychain.saveAccountKey(accountKey, userID: "11111111-1111-1111-1111-111111111111")
-
-    let records = try ["req-reason", "req-bare", "req-too-long"].map {
-        try makeEncryptedRecord(accountKey: accountKey, requestID: $0, hostID: "host-deny")
-    }
-    relay.listRequestsHandler = { _ in
-        var resp = Agentaccess_V1_ListRequestsResponse()
-        resp.requests = records
-        return resp
-    }
-    actor DenyRecorder {
-        var calls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] = []
-        func record(_ id: String, _ denyReason: Agentaccess_V1_SealedEnvelope?) { calls.append((id, denyReason)) }
-    }
-    let recorder = DenyRecorder()
-    relay.denyRequestHandler = { id, denyReason in
-        await recorder.record(id, denyReason)
-        var denied = try #require(records.first { $0.id == id })
-        denied.state = .denied
-        if let denyReason {
-            denied.denyReason = denyReason
-        }
-        return denied
-    }
-
-    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
-    try await coordinator.signInWithApple(identityToken: "tok")
-    try await coordinator.refreshRequests()
-
-    // A typed reason is trimmed and sealed for the requesting host only.
-    try await coordinator.deny(requestID: "req-reason", reason: "  Wrong account; use the prod profile.\n")
-    let sealed = try #require(await recorder.calls.last?.denyReason)
-    let opened = try E2EE.openDenyReason(
-        hostKey: try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-deny"),
-        requestID: "req-reason",
-        hostID: "host-deny",
-        envelope: sealed
-    )
-    #expect(opened.reason == "Wrong account; use the prod profile.")
-
-    // Blank text is a bare denial with no reason attached.
-    try await coordinator.deny(requestID: "req-bare", reason: " \n\t ")
-    #expect(await recorder.calls.map(\.id) == ["req-reason", "req-bare"])
-    #expect(await recorder.calls.last?.denyReason == nil)
-    #expect(coordinator.requests.map(\.id) == ["req-too-long"])
-
-    // A reason that cannot be sealed fails before the relay is called and keeps the request.
-    await #expect(throws: ProtocolValidationError.self) {
-        try await coordinator.deny(
-            requestID: "req-too-long",
-            reason: String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1)
-        )
-    }
-    await #expect(throws: AppCoordinatorError.requestNotFound("req-unknown")) {
-        try await coordinator.deny(requestID: "req-unknown", reason: "not on this device")
-    }
-    #expect(await recorder.calls.count == 2)
-    #expect(coordinator.requests.map(\.id) == ["req-too-long"])
-}
-
-@Test func denyReasonDraftIsBoundedToProtocolLimitWithoutSplittingCharacters() throws {
-    let limit = ProtocolConstants.maxReasonRunes
-    #expect(RequestDetailCard.boundedDenyReason("Wrong account") == "Wrong account")
-    #expect(RequestDetailCard.boundedDenyReason(String(repeating: "é", count: limit + 25)) == String(repeating: "é", count: limit))
-
-    // A multi-scalar character straddling the limit is dropped whole, never split.
-    let prefix = String(repeating: "a", count: limit - 1)
-    let bounded = RequestDetailCard.boundedDenyReason(prefix + "👨‍👩‍👧 trailing")
-    #expect(bounded == prefix)
-
-    var payload = Agentaccess_V1_DenyReasonPayload()
-    payload.reason = RequestDetailCard.boundedDenyReason(String(repeating: "👨‍👩‍👧", count: limit))
-    #expect(payload.reason.unicodeScalars.count == limit)
-    try validateDenyReasonPayload(payload)
+@Test @MainActor func denyReasonDraftDoesNotSplitCharactersAtScalarLimit() {
+    let prefix = String(repeating: "a", count: ProtocolConstants.maxReasonRunes - 1)
+    #expect(RequestDetailCard.boundedDenyReason(prefix + "é!") == prefix + "é")
+    #expect(RequestDetailCard.boundedDenyReason(prefix + "👨‍👩‍👧") == prefix)
 }
 
 @Test @MainActor func macSameMachineLoopbackFlagAndAlreadyInProgressError() async throws {

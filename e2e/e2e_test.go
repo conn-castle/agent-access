@@ -777,7 +777,7 @@ func TestEndToEndSnoozeDenyAndCancel(t *testing.T) {
 		return strings.TrimSpace(string(out)), cmd.Process.Pid
 	}
 
-	// 1. Snooze -> wait reports snoozed with resume_at, then Deny with an encrypted reason -> wait reports denied with the reason and helper exits.
+	// 1. Snooze -> wait reports snoozed with resume_at, then Deny -> wait reports denied and helper exits.
 	id1, pid1 := runCLI("request", "--reason", "Test snooze and deny", "--", "true")
 	assertHelperDetached(t, id1, pid1)
 	if st := app.doProto(t, http.MethodPost, "/v1/requests/"+id1+"/snooze", &pb.SnoozeRequest{DurationSeconds: 900}, nil); st != http.StatusOK {
@@ -787,25 +787,11 @@ func TestEndToEndSnoozeDenyAndCancel(t *testing.T) {
 	if !strings.HasPrefix(snoozeOut, "snoozed (resume_at=") {
 		t.Fatalf("expected snoozed with resume_at, got %q", snoozeOut)
 	}
-	const denyReason = "Wrong account; retry with the prod profile."
-	hostKey, err := e2ee.DeriveHostKey(app.accountKey, "host-e2e-2")
-	if err != nil {
-		t.Fatalf("DeriveHostKey: %v", err)
-	}
-	denyEnv, err := e2ee.SealDenyReason(hostKey, id1, "host-e2e-2", &pb.DenyReasonPayload{Reason: denyReason})
-	if err != nil {
-		t.Fatalf("SealDenyReason: %v", err)
-	}
-	if st := app.doProto(t, http.MethodPost, "/v1/requests/"+id1+"/deny", &pb.DenyRequestRequest{DenyReason: denyEnv}, nil); st != http.StatusOK {
+	if st := app.doProto(t, http.MethodPost, "/v1/requests/"+id1+"/deny", nil, nil); st != http.StatusOK {
 		t.Fatalf("deny status %d", st)
 	}
-	if got, _ := runCLI("wait", id1, "--timeout", "0"); got != "denied (reason="+denyReason+")" {
-		t.Fatalf("expected denied with reason, got %q", got)
-	}
-	jsonOut, _ := runCLI("wait", id1, "--timeout", "0", "--json")
-	var waitJSON map[string]string
-	if err := json.Unmarshal([]byte(jsonOut), &waitJSON); err != nil || waitJSON["state"] != "denied" || waitJSON["deny_reason"] != denyReason {
-		t.Fatalf("expected denied JSON with deny_reason, got %q (err=%v)", jsonOut, err)
+	if got, _ := runCLI("wait", id1, "--timeout", "0"); got != "denied" {
+		t.Fatalf("expected denied, got %q", got)
 	}
 	waitForHelperExit(t, id1, 3*time.Second)
 

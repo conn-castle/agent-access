@@ -14,7 +14,7 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
     func updateBaseURL(_ url: URL) throws {}
     func setDeviceToken(_ token: String?) {}
     var signInResponse = Agentaccess_V1_AppleAuthResponse()
-    var requestRecords: [Agentaccess_V1_AuthRequestRecord] = []
+    var listResponse = Agentaccess_V1_ListRequestsResponse()
     private let denyLock = NSLock()
     private var recordedDenyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] = []
     var denyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] {
@@ -43,9 +43,7 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
         Agentaccess_V1_PairingApproveResponse()
     }
     func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
-        var resp = Agentaccess_V1_ListRequestsResponse()
-        resp.requests = requestRecords
-        return resp
+        listResponse
     }
     func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
         Agentaccess_V1_AuthRequestRecord()
@@ -382,35 +380,32 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
 }
 
-// Drives the real expanded floating panel with mouse and keyboard events: the optional deny
-// reason is typed, bounded to the protocol limit, submitted with Return, and reaches the relay
-// only as an envelope the requesting host can open, while AppKit keeps the explicit panel size.
 @MainActor
 @Test func floatingPanelDenyReasonKeyboardEntryKeepsExplicitSizeAndSealsReason() async throws {
+    let sample = makeSampleRequest()
     let userID = "11111111-1111-1111-1111-111111111111"
     let accountKey = try E2EE.generateAccountKey()
-    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-1")
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: sample.hostID)
     let keychain = InMemoryKeychainStore()
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let sample = makeSampleRequest()
     var record = Agentaccess_V1_AuthRequestRecord()
     record.id = sample.id
     record.userID = userID
-    record.hostID = "host-1"
+    record.hostID = sample.hostID
     record.state = .pending
     record.createdAt = Int64(sample.createdAt.timeIntervalSince1970)
     record.triggerAt = record.createdAt
     record.escalateAt = record.createdAt + 300
     record.expiresAt = record.createdAt + 86400
     record.payload = try E2EE.sealRequestPayload(
-        hostKey: hostKey, requestID: sample.id, hostID: "host-1", payload: sample.payload
+        hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, payload: sample.payload
     )
     let relay = DummyRelayClient()
     relay.signInResponse.userID = userID
     relay.signInResponse.device.id = "dev-1"
     relay.signInResponse.deviceToken = "dev-tok"
-    relay.requestRecords = [record]
+    relay.listResponse.requests = [record]
     let coordinator = makeTestCoordinator(keychain: keychain, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
     try #require(coordinator.requests.map(\.id) == [sample.id])
@@ -423,19 +418,15 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     controller.expand()
     let expandedFrame = FloatingPanelController.topRightFrame(for: FloatingPanelController.expandedSize, in: visibleFrame)
 
-    func reasonField() -> NSTextField? {
-        func find(_ view: NSView) -> NSTextField? {
-            if let field = view as? NSTextField, field.isEditable {
-                return field
-            }
-            return view.subviews.lazy.compactMap(find).first
-        }
-        return find(controller.hostingController.view)
+    let content = controller.hostingController.view
+    func reasonField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.isEditable { return field }
+        return view.subviews.lazy.compactMap(reasonField).first
     }
     func settle(sourceLocation: SourceLocation = #_sourceLocation, until condition: () -> Bool) async throws {
         for _ in 0..<100 where !condition() {
             try await Task.sleep(for: .milliseconds(20))
-            controller.hostingController.view.layoutSubtreeIfNeeded()
+            content.layoutSubtreeIfNeeded()
         }
         try #require(condition(), sourceLocation: sourceLocation)
     }
@@ -446,11 +437,10 @@ private func findFreeLoopbackPort() throws -> UInt16 {
             charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
         )))
     }
-    // "Deny" is the trailing control of the card's bottom action row, so it is the first control
-    // reached when clicking upward from the bottom of the panel in that column.
+    // Scan upward for the trailing Deny button because the card height varies with text layout.
     func openDenyConfirmation(sourceLocation: SourceLocation = #_sourceLocation) async throws -> NSTextField {
         let x = FloatingPanelController.expandedSize.width - 16 - 16 - 25
-        for y in stride(from: CGFloat(8), to: FloatingPanelController.expandedSize.height - 60, by: 8) where reasonField() == nil {
+        for y in stride(from: CGFloat(8), to: FloatingPanelController.expandedSize.height - 60, by: 8) where reasonField(in: content) == nil {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 panel.sendEvent(try #require(NSEvent.mouseEvent(
                     with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
@@ -459,9 +449,9 @@ private func findFreeLoopbackPort() throws -> UInt16 {
                 )))
             }
             try await Task.sleep(for: .milliseconds(40))
-            controller.hostingController.view.layoutSubtreeIfNeeded()
+            content.layoutSubtreeIfNeeded()
         }
-        let field = try #require(reasonField(), sourceLocation: sourceLocation)
+        let field = try #require(reasonField(in: content), sourceLocation: sourceLocation)
         #expect(field.stringValue.isEmpty, sourceLocation: sourceLocation)
         #expect(panel.makeFirstResponder(field), sourceLocation: sourceLocation)
         return field
@@ -471,7 +461,6 @@ private func findFreeLoopbackPort() throws -> UInt16 {
         editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
-    // Revealing the reason field never changes the explicit AppKit frame.
     var field = try await openDenyConfirmation()
     #expect(controller.hostingController.sizingOptions == [])
     #expect(panel.frame == expandedFrame)
@@ -479,14 +468,14 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     // Escape collapses the panel, discarding the draft without denying.
     try type("discarded draft", into: field)
     try press(keyCode: 53, characters: "\u{1B}")
-    try await settle { !controller.isExpanded && reasonField() == nil }
+    try await settle { !controller.isExpanded && reasonField(in: content) == nil }
     #expect(relay.denyCalls.isEmpty)
     controller.expand()
 
-    // Typed text is bounded to the protocol limit, and Return submits the denial.
     field = try await openDenyConfirmation()
     let limit = ProtocolConstants.maxReasonRunes
-    try type("  Wrong AWS account; use the prod profile. " + String(repeating: "x", count: limit), into: field)
+    let draft = "  Wrong AWS account. " + String(repeating: "x", count: limit)
+    try type(draft, into: field)
     try await settle { field.stringValue.unicodeScalars.count == limit }
     #expect(panel.frame == expandedFrame)
     try press(keyCode: 36, characters: "\r")
@@ -495,10 +484,9 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     let call = try #require(relay.denyCalls.first)
     #expect(call.id == sample.id)
     let opened = try E2EE.openDenyReason(
-        hostKey: hostKey, requestID: sample.id, hostID: "host-1", envelope: try #require(call.denyReason)
+        hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, envelope: try #require(call.denyReason)
     )
-    let expectedReason = String(("Wrong AWS account; use the prod profile. " + String(repeating: "x", count: limit)).prefix(limit - 2))
-    #expect(opened.reason == expectedReason)
+    #expect(opened.reason == draft.prefix(limit).trimmingCharacters(in: .whitespaces))
     #expect(panel.frame == expandedFrame)
 }
 

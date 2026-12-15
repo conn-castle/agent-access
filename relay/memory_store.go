@@ -1116,9 +1116,7 @@ func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, d
 	r.State = pb.RequestState_REQUEST_STATE_DENIED
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
-	if denyReason != nil {
-		r.DenyReason = proto.Clone(denyReason).(*pb.SealedEnvelope)
-	}
+	r.DenyReason = proto.CloneOf(denyReason)
 	delete(s.readyAt, requestID)
 	return cloneRecord(r), nil
 }

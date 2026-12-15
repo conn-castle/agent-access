@@ -568,16 +568,14 @@ public final class AppCoordinator {
     /// requesting host; a blank reason sends a bare denial.
     public func deny(requestID: String, reason: String = "") async throws {
         lastError = nil
-        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        var denyReason: Agentaccess_V1_SealedEnvelope?
-        if !trimmedReason.isEmpty {
-            denyReason = try sealDenyReason(trimmedReason, requestID: requestID)
-        }
+        let denyReason = try sealDenyReason(reason, requestID: requestID)
         _ = try await relayClient.denyRequest(id: requestID, denyReason: denyReason)
         requests.removeAll { $0.id == requestID }
     }
 
-    private func sealDenyReason(_ reason: String, requestID: String) throws -> Agentaccess_V1_SealedEnvelope {
+    private func sealDenyReason(_ draft: String, requestID: String) throws -> Agentaccess_V1_SealedEnvelope? {
+        let reason = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reason.isEmpty else { return nil }
         guard let userID, !userID.isEmpty else {
             throw AppCoordinatorError.notSignedIn
         }

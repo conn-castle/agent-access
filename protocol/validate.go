@@ -160,11 +160,8 @@ func ValidateRequestPayload(p *pb.RequestPayload) error {
 	if err := requireNonEmpty("command[0]", p.Command[0]); err != nil {
 		return err
 	}
-	if err := requireNonEmpty("reason", p.Reason); err != nil {
+	if err := validateReason(p.Reason); err != nil {
 		return err
-	}
-	if n := utf8.RuneCountInString(p.Reason); n > MaxReasonRunes {
-		return fmt.Errorf("reason exceeds %d characters (got %d)", MaxReasonRunes, n)
 	}
 	if p.Project == nil {
 		return errors.New("project is required")
@@ -238,10 +235,14 @@ func ValidateDenyReasonPayload(p *pb.DenyReasonPayload) error {
 	if p == nil {
 		return errors.New("deny reason payload is required")
 	}
-	if err := requireNonEmpty("reason", p.Reason); err != nil {
+	return validateReason(p.Reason)
+}
+
+func validateReason(reason string) error {
+	if err := requireNonEmpty("reason", reason); err != nil {
 		return err
 	}
-	if n := utf8.RuneCountInString(p.Reason); n > MaxReasonRunes {
+	if n := utf8.RuneCountInString(reason); n > MaxReasonRunes {
 		return fmt.Errorf("reason exceeds %d characters (got %d)", MaxReasonRunes, n)
 	}
 	return nil
@@ -514,10 +515,15 @@ func ValidateDenyRequestRequest(r *pb.DenyRequestRequest) error {
 	if r == nil {
 		return errors.New("deny request is required")
 	}
-	if r.DenyReason != nil {
-		if err := ValidateSealedEnvelope(r.DenyReason); err != nil {
-			return fmt.Errorf("deny_reason: %w", err)
-		}
+	return validateDenyReasonEnvelope(r.DenyReason)
+}
+
+func validateDenyReasonEnvelope(env *pb.SealedEnvelope) error {
+	if env == nil {
+		return nil
+	}
+	if err := ValidateSealedEnvelope(env); err != nil {
+		return fmt.Errorf("deny_reason: %w", err)
 	}
 	return nil
 }
@@ -646,13 +652,11 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 			return errors.New("snooze_until must be > 0 when state is SNOOZED")
 		}
 	}
-	if r.DenyReason != nil {
-		if r.State != pb.RequestState_REQUEST_STATE_DENIED {
-			return errors.New("deny_reason is only valid when state is DENIED")
-		}
-		if err := ValidateSealedEnvelope(r.DenyReason); err != nil {
-			return fmt.Errorf("deny_reason: %w", err)
-		}
+	if r.DenyReason != nil && r.State != pb.RequestState_REQUEST_STATE_DENIED {
+		return errors.New("deny_reason is only valid when state is DENIED")
+	}
+	if err := validateDenyReasonEnvelope(r.DenyReason); err != nil {
+		return err
 	}
 	return ValidateSealedEnvelope(r.Payload)
 }

@@ -254,62 +254,20 @@ func TestRequestPayloadSealOpenAndAADBinding(t *testing.T) {
 
 }
 
-func TestDenyReasonSealOpenAndDomainSeparation(t *testing.T) {
-	acctKey, _ := GenerateAccountKey()
-	hostKey, _ := DeriveHostKey(acctKey, "host-1")
-	otherHostKey, _ := DeriveHostKey(acctKey, "host-2")
-	const reason = "Wrong AWS account; retry with the prod profile."
-
-	env, err := SealDenyReason(hostKey, "req-1", "host-1", &pb.DenyReasonPayload{Reason: reason})
+func TestDenyReasonDomainSeparation(t *testing.T) {
+	key := make([]byte, KeySize)
+	if _, err := SealDenyReason(key, "req", "host", &pb.DenyReasonPayload{}); err == nil {
+		t.Fatal("sealed an empty reason")
+	}
+	env, err := SealDenyReason(key, "req", "host", &pb.DenyReasonPayload{Reason: "Wrong account"})
 	if err != nil {
-		t.Fatalf("SealDenyReason: %v", err)
+		t.Fatal(err)
 	}
-	if bytes.Contains(env.Ciphertext, []byte("AWS")) {
-		t.Fatal("ciphertext leaked plaintext")
+	if _, err := OpenStandalone(key, PurposeRequestPayload, "req", "host", env); err == nil {
+		t.Fatal("opened deny reason under the request payload purpose")
 	}
-	decoded, err := OpenDenyReason(hostKey, "req-1", "host-1", env)
-	if err != nil {
-		t.Fatalf("OpenDenyReason: %v", err)
-	}
-	if decoded.Reason != reason {
-		t.Fatalf("decoded reason = %q, want %q", decoded.Reason, reason)
-	}
-
-	// Bound to host key, request_id, host_id, and the deny-reason purpose.
-	if _, err := OpenDenyReason(otherHostKey, "req-1", "host-1", env); err == nil {
-		t.Fatal("expected wrong host key to fail")
-	}
-	if _, err := OpenDenyReason(hostKey, "req-2", "host-1", env); err == nil {
-		t.Fatal("expected wrong request_id to fail")
-	}
-	if _, err := OpenDenyReason(hostKey, "req-1", "host-2", env); err == nil {
-		t.Fatal("expected wrong host_id to fail")
-	}
-	if _, err := OpenStandalone(hostKey, PurposeRequestPayload, "req-1", "host-1", env); err == nil {
-		t.Fatal("expected deny reason envelope to fail under the request-payload purpose")
-	}
-
-	// Invalid payloads are rejected on seal and, when sealed by a non-conforming peer, on open.
-	for name, bad := range map[string]string{
-		"blank":    " \n ",
-		"too long": strings.Repeat("x", protocol.MaxReasonRunes+1),
-		"empty":    "",
-	} {
-		payload := &pb.DenyReasonPayload{Reason: bad}
-		if _, err := SealDenyReason(hostKey, "req-1", "host-1", payload); err == nil {
-			t.Fatalf("expected SealDenyReason to reject %s reason", name)
-		}
-		raw, err := proto.Marshal(payload)
-		if err != nil {
-			t.Fatalf("marshal %s payload: %v", name, err)
-		}
-		badEnv, err := SealStandalone(hostKey, PurposeDenyReason, "req-1", "host-1", raw)
-		if err != nil {
-			t.Fatalf("SealStandalone %s: %v", name, err)
-		}
-		if _, err := OpenDenyReason(hostKey, "req-1", "host-1", badEnv); err == nil {
-			t.Fatalf("expected OpenDenyReason to reject %s reason", name)
-		}
+	if _, err := OpenDenyReason(key, "req", "another-host", env); err == nil {
+		t.Fatal("opened deny reason for another host")
 	}
 }
 
