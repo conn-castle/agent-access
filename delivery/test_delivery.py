@@ -49,6 +49,10 @@ class Planner(unittest.TestCase):
         self.commit("protocol/agentaccess.proto")
         self.assertEqual({c for c in plan.PATHS if plan.changed(c, plan.BASE)}, set(plan.PATHS))
 
+    def test_formula_renderer_change_only_triggers_cli(self):
+        self.commit("internal/renderformula/main.go")
+        self.assertEqual({c for c in plan.PATHS if plan.changed(c, plan.BASE)}, {"cli"})
+
     def test_signing_fix_can_replace_missing_upload_without_releasing_unchanged_apps(self):
         name = "IOS/10-0.2.0-candidate"
         for tag in ("upload/" + name, "missing/" + name + "/1000"):

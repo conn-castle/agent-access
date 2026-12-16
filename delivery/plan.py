@@ -11,7 +11,7 @@ PLATFORMS = ("IOS", "MAC_OS")
 SHARED_GO = ["go.mod", "go.sum", "internal/e2ee", "internal/semver",
              "protocol/*.go", "protocol/gen/go", "protocol/agentaccess.proto"]
 PATHS = {
-    "cli": ["cli", ".goreleaser.yaml", *SHARED_GO],
+    "cli": ["cli", "internal/renderformula", ".goreleaser.yaml", *SHARED_GO],
     "relay": ["relay", "infra", *SHARED_GO],
     "web": ["web"],
 }

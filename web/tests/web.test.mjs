@@ -508,8 +508,10 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
   }
   assert.ok(!normalizedIndex.includes("brew install --cask"));
-  assert.ok(normalizedIndex.includes("https://apps.apple.com/us/app/agent-access-human-auth/id6846289072"));
-  assert.match(normalizedIndex, /App Store for iPhone and iPad/);
+  const appStoreLink = normalizedIndex.match(
+    /<a\b[^>]*\shref=["']([^"']+)["'][^>]*>[^<]*App Store for iPhone and iPad\s*<\/a>/,
+  );
+  assert.equal(appStoreLink?.[1], "https://apps.apple.com/us/app/agent-access-human-auth/id6846289072");
   assert.match(normalizedIndex, /Mac testers.*TestFlight/);
   assert.doesNotMatch(normalizedIndex, /coming (soon|to the App Store)/i);
 
