@@ -66,11 +66,14 @@ jobs:
       - &guard
         run: python3 delivery/plan.py guard
         env: {GH_TOKEN: "${{ github.token }}"}
-      - name: Publish pages and verify the custom domain
+      - name: Set the site commit identity
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
-          python3 web/publish.py
+      - name: Publish pages, trigger the build and verify the custom domain
+        env:
+          PAGES_DEPLOY_HOOK: ${{ secrets.PAGES_DEPLOY_HOOK }}
+        run: python3 web/publish.py
       - run: python3 delivery/plan.py "$WEBSITE"
         env: {GH_TOKEN: "${{ github.token }}"}
 

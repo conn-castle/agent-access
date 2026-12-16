@@ -1,11 +1,15 @@
 """Publish the verified main source as a site-only Pages branch."""
 import http.client
+import json
 import os
 import re
 import subprocess
 import tempfile
 import time
 import urllib.request
+from contextlib import closing
+
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
 def git(*args, **kwargs):
@@ -59,12 +63,29 @@ def publish(source, website):
             raise SystemExit("Unexpected pages tip. Inspect the branch before publishing.")
         git("merge-base", "--is-ancestor", previous, source)
         if git("rev-parse", parent + "^{tree}") == tree:
-            print(f"Already published at {parent}. Rechecking the custom domain.")
+            print(f"Reusing {parent} for a new Pages build.")
             return parent
         parents = ["-p", parent]
     commit = git("commit-tree", tree, *parents, "-m", f"Publish web from {source}")
     git("push", "origin", commit + ":refs/heads/pages")
     return commit
+
+
+def trigger(path):
+    # The path is a credential. Never follow redirects or report raw responses
+    # or exceptions, any of which can contain the hook URL.
+    try:
+        with closing(http.client.HTTPSConnection("api.cloudflare.com", timeout=30)) as conn:
+            conn.request("POST", path, body=b"")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise SystemExit(f"Pages deploy hook returned HTTP {response.status}")
+            data = json.load(response)
+            if data["success"] is True and not data.get("errors") and re.fullmatch(UUID, data["result"]["id"]):
+                return
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        raise SystemExit("Pages deploy hook request or response failed") from None
+    raise SystemExit("Pages deploy hook did not confirm a deployment")
 
 
 def verify(source, commit):
@@ -88,15 +109,23 @@ def verify(source, commit):
                 raise SystemExit("The pages branch changed during verification.")
             return
         time.sleep(10)
-    raise SystemExit(f"Pages did not serve the expected revision, home and docs. Check the automatic build for {commit}.")
+    raise SystemExit(f"Pages did not serve the expected revision, home and docs. Check the hook build for {commit}.")
 
 
 def main():
+    hook = re.fullmatch(r"https://api\.cloudflare\.com(/client/v4/pages/webhooks/deploy_hooks/" + UUID + ")",
+                        os.environ.pop("PAGES_DEPLOY_HOOK", ""))
+    if not hook:
+        raise SystemExit("Missing or invalid PAGES_DEPLOY_HOOK")
     sha = os.environ["GITHUB_SHA"]
     name = os.environ["WEBSITE"]
     if name not in ("web", "web-store") or git("rev-parse", "HEAD") != sha:
         raise SystemExit("Expected the guarded main checkout and a valid website target.")
-    verify(sha, publish(sha, name))
+    commit = publish(sha, name)
+    if pages_tip() != commit:
+        raise SystemExit("The pages branch changed before triggering the build.")
+    trigger(hook[1])
+    verify(sha, commit)
 
 
 if __name__ == "__main__":

@@ -17,35 +17,33 @@ authorization and the Pages cutover.
 
 | Environment | Prerequisites |
 | --- | --- |
-| `pages` | Keep the existing Pages Git connection. Reserve the `pages` branch for Delivery. The web job uses its own GitHub checkout credentials with `contents: write`. No Cloudflare token or new secret is needed. |
+| `pages` | Reserve the `pages` branch for Delivery. Store only the Agent Access hook URL as `PAGES_DEPLOY_HOOK` in this main-only environment. The web job pushes with its own checkout credentials. No Cloudflare API token or additional GitHub App access is needed. |
 | `apple` | Secrets `APPLE_TEAM_ID`, `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` (raw team p8). Allow App Manager review and upload operations, automatic provisioning and cloud signing. Verify the team ID matches the existing Keychain prefix. Confirm bundle, entitlements, contracts, subscription, compliance, listing, screenshots and review access on both platforms. Set `BETA_GROUP` to the internal group name with testers. |
 | `relay` | Secret `DEPLOY_ROLE` (role ARN). Require [immutable GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc) with exact StringEquals audience `sts.amazonaws.com` and subject `repo:conn-castle@<owner-id>/agent-access@<repo-id>:environment:relay`. Allow role inspection, existing AgentAccessStack CDK change sets in us-east-1, ECS inspection and consistent DynamoDB scans. Grant `cloudformation:ListStackResources`, `elasticloadbalancing:DescribeListeners` and `elasticloadbalancing:DescribeListenerCertificates` to preserve the stack's single HTTPS certificate at synth. Verify bootstrap, ACM, runtime SSM values and table recovery. |
 | `cli` | Same `APPLE_TEAM_ID`, [GoReleaser signing](https://goreleaser.com/customization/sign/notarize/) secrets `APPLE_DEVELOPER_ID_CERT` (base64 p12), `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_KEY` (base64 p8). Install the bot App identified by `HOMEBREW_TAP_APP_ID` and `HOMEBREW_TAP_PRIVATE_KEY` on homebrew-tap only with contents and PR write. Confirm the tap recognizes the bot and owns test-bot and merge. |
 
 ### Pages cutover
 
-1. Keep automatic production builds on `main` paused. Keep the root at `web/`,
-   [watch paths](https://developers.cloudflare.com/pages/configuration/build-watch-paths/)
-   at `web/*` and previews on for all non-production branches.
-2. Once approved, push a normal same-repository PR with a change under `web/`.
-   Confirm Pages **automatically** built the exact pushed commit and compare
-   the preview home and docs byte for byte with that source. A manual build
-   cannot prove the trigger works. If the automatic build is missing or fails,
-   stop and inspect the [Git integration](https://developers.cloudflare.com/pages/configuration/git-integration/github-integration/).
-3. Only after that check and rollout approval, select `pages` as production in
-   [Settings → Build → Branch control](https://developers.cloudflare.com/pages/configuration/branch-build-controls/)
-   and enable automatic production deployments. If the branch is unavailable,
-   hold the cutover for an approved site-only bootstrap. Never seed it from
-   `main` history.
+1. Keep production on `main` with automatic production deployments paused.
+   Keep the existing Git connection and `web/` root. Use the **Agent Access
+   Delivery** [deploy hook](https://developers.cloudflare.com/pages/configuration/deploy-hooks/)
+   on the `agent-access` project, targeting only `pages`. Treat its URL as a
+   secret. Never put it in command arguments, logs or the repository.
+2. Before cutover, verify a hook-triggered **preview** for the exact site
+   commit on `pages`. Compare home, docs and `revision.txt` byte for byte with
+   that tree. The revision must identify the green `main` source. Confirm the
+   production deployment and site are unchanged.
+3. Only with separate rollout approval, select `pages` as the production
+   branch. Keep automatic Git production builds off. On first delivery,
+   confirm the hook built the expected commit in production. If it fails
+   or still builds a preview, stop and inspect the branch and hook settings.
 
-Delivery creates a site-only root commit and then fast-forwards `pages`.
-It publishes static files, Functions and the green main SHA in
-`web/revision.txt`. On the first push confirm an automatic production build
-for the **pages commit**. Delivery records `web` or `web-store` on the **main
-commit** only after the revision, home and docs match on `agent-access.dev`.
-A missing build or persistent mismatch fails the job. Inspect the build and
-branch settings before retrying. Identical content only repeats verification,
-so a retry cannot trigger a missing build. There is no direct upload fallback.
+Delivery fast-forwards the site-only branch with static files, Functions and
+the source SHA. It checks the remote tip and calls the hook even on retries
+where the tree is identical and no push occurs. Hook failure or a persistent
+content mismatch fails the job without a fallback upload. Delivery records
+`web` or `web-store` on the source commit only after the revision, home and
+docs match on `agent-access.dev` and the branch still points to that build.
 
 ## First activation
 
