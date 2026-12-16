@@ -6,4 +6,3 @@ unzip -q "$RUNNER_TEMP/x.zip" -d "$RUNNER_TEMP/x"
 # The installer copies share into the prefix only if the prefix already exists.
 mkdir -p "$RUNNER_TEMP/tools"
 PREFIX="$RUNNER_TEMP/tools" "$RUNNER_TEMP/x/xcodegen/install.sh"
-"$RUNNER_TEMP/tools/bin/xcodegen" generate --spec apple/project.yml --project apple

@@ -1,28 +1,36 @@
 """Upload promotable TestFlight builds and submit the exact qualified binaries."""
+import hashlib
 import json
 import os
-import plistlib
-import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from plan import PLATFORMS, guard, mark, receipts, verified_source
 from plan import changed as source_changed
+from signing import BUNDLE, package
 
 ENV = os.environ
-BUNDLE = "com.conncastle.agentaccess"
+
+# Remove these from the inherited environment before any git, gh or build commands.
+ASC = {name: ENV.pop(name, "") for name in ("ASC_ISSUER_ID", "ASC_PRIVATE_KEY", "ASC_KEY_ID")}
+SIGNING = {name: ENV.pop(name, "") for name in (
+    "APPLE_TEAM_ID",
+    "APPLE_DISTRIBUTION_P12", "MAC_INSTALLER_DISTRIBUTION_P12", "APPLE_SIGNING_PASSWORD",
+    "IOS_APP_STORE_PROFILE", "MAC_APP_STORE_PROFILE",
+)}
 
 
 def api(path, method="GET", data=None, **filters):
     import jwt
     now = int(time.time())
-    token = jwt.encode({"iss": ENV["ASC_ISSUER_ID"], "iat": now, "exp": now + 600,
-                        "aud": "appstoreconnect-v1"}, ENV["ASC_PRIVATE_KEY"],
-                       algorithm="ES256", headers={"kid": ENV["ASC_KEY_ID"]})
+    token = jwt.encode({"iss": ASC["ASC_ISSUER_ID"], "iat": now, "exp": now + 600,
+                        "aud": "appstoreconnect-v1"}, ASC["ASC_PRIVATE_KEY"],
+                       algorithm="ES256", headers={"kid": ASC["ASC_KEY_ID"]})
     query = urlencode({f"filter[{k}]": v for k, v in filters.items()})
     req = Request("https://api.appstoreconnect.apple.com/v1/" + path + ("?" + query if query else ""),
                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
@@ -55,49 +63,53 @@ def train(versions):
     return ".".join(map(str, max((0, 2, 0), (major, minor, patch + 1))))
 
 
-def upload(platform, version, number, name):
+def send_binary(artifact, operations, size, platform, number):
+    checksum = hashlib.md5(usedforsecurity=False)  # ASC file integrity, separate from code signing
+    with artifact.open("rb") as binary:
+        for part in sorted(operations, key=lambda p: p["offset"]):
+            if (part["method"] != "PUT" or not part["url"].startswith("https://")
+                    or part["offset"] != binary.tell() or part["length"] <= 0):
+                raise RuntimeError("Invalid ASC upload operation")
+            chunk = binary.read(part["length"])
+            if len(chunk) != part["length"]:
+                raise RuntimeError("Short read during ASC upload")
+            checksum.update(chunk)
+            # Presigned URLs and headers must never appear in a traceback.
+            try:
+                headers = {h["name"]: h["value"] for h in part["requestHeaders"]}
+                request = Request(part["url"], data=chunk, headers=headers, method="PUT")
+                with urlopen(request, timeout=300):
+                    pass
+            except Exception as error:
+                status = getattr(error, "code", type(error).__name__)
+                raise RuntimeError(f"{platform} build {number} upload failed ({status}). Reconcile in ASC.") from None
+        if binary.tell() != size:
+            raise RuntimeError("Incomplete ASC upload operations")
+    return checksum.hexdigest()
+
+
+def upload(app, platform, version, number, name):
     guard()
-    scheme, destination = ("AgentAccessiOS", "iOS") if platform == "IOS" else ("AgentAccessMac", "macOS")
-    tmp = Path(ENV["RUNNER_TEMP"])
-    key = tmp / f"AuthKey_{ENV['ASC_KEY_ID']}.p8"
-    archive = tmp / f"{scheme}.xcarchive"
-    options = tmp / "ExportOptions.plist"
-    options.write_bytes(plistlib.dumps(dict(method="app-store-connect", destination="upload",
-                                             signingStyle="automatic", teamID=ENV["APPLE_TEAM_ID"],
-                                             manageAppVersionAndBuildNumber=False,
-                                             testFlightInternalTestingOnly=False)))
-    auth = ["-allowProvisioningUpdates", "-authenticationKeyPath", str(key),
-            "-authenticationKeyID", ENV["ASC_KEY_ID"], "-authenticationKeyIssuerID", ENV["ASC_ISSUER_ID"]]
-    # A clean runner has no development identity. Preserve capabilities for
-    # Xcode to re-sign at export without provisioning during the build.
-    env = {k: v for k, v in ENV.items() if not k.startswith("ASC_") and k not in ("APPLE_TEAM_ID", "GH_TOKEN")}
-    if not (tmp / "tools/bin/xcodegen").is_file():
-        subprocess.run(["/bin/bash", "delivery/xcodegen.sh"], env=env, check=True)
-    subprocess.run(["xcodebuild", "-quiet", "archive", "-scheme", scheme, "-configuration", "Release",
-                    "-destination", "generic/platform=" + destination, "-archivePath", str(archive),
-                    "CODE_SIGNING_ALLOWED=NO", "MARKETING_VERSION=" + version, f"CURRENT_PROJECT_VERSION={number}"],
-                   cwd="apple", env=env, check=True)
-    app = archive / "Products/Applications" / f"{scheme}.app"
-    entitlements = tmp / f"{scheme}.entitlements"
-    capabilities = plistlib.loads(Path(f"apple/Config/{scheme}.entitlements").read_bytes())
-    if capabilities["keychain-access-groups"] != ["$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)"]:
-        raise RuntimeError(f"Review {platform} Keychain access groups before signing")
-    capabilities["keychain-access-groups"] = [ENV["APPLE_TEAM_ID"] + "." + BUNDLE]
-    entitlements.write_bytes(plistlib.dumps(capabilities))
-    subprocess.run(["/usr/bin/codesign", "--force", "-s", "-", "--entitlements", str(entitlements), str(app)],
-                   env=env, check=True)
-    guard()
-    key.touch(mode=0o600, exist_ok=False)
-    try:
-        key.write_text(ENV["ASC_PRIVATE_KEY"])
+    with TemporaryDirectory(dir=ENV["RUNNER_TEMP"]) as directory:
+        artifact = package(platform, version, number, SIGNING, Path(directory))
+        size = artifact.stat().st_size
+        guard()
         mark(f"upload/{platform}/{name}")
-        result = subprocess.run(["xcodebuild", "-quiet", "-exportArchive", "-archivePath", str(archive),
-                                 "-exportOptionsPlist", str(options), "-exportPath", str(tmp / scheme), *auth],
-                                cwd="apple", env=env)
-        if result.returncode:
-            raise RuntimeError(f"{platform} export/upload exited {result.returncode}. Reconcile build {number} in ASC.")
-    finally:
-        key.unlink()
+        # Use the existing ASC client so no credentials go to Xcode or argv.
+        build = api("buildUploads", "POST", {
+            "type": "buildUploads", "relationships": {"app": link("apps", app)},
+            "attributes": {"cfBundleVersion": str(number), "cfBundleShortVersionString": version,
+                           "platform": platform}})
+        file = api("buildUploadFiles", "POST", {
+            "type": "buildUploadFiles", "relationships": {"buildUpload": link("buildUploads", build["id"])},
+            "attributes": {"assetType": "ASSET", "fileName": artifact.name, "fileSize": size,
+                           "uti": "com.apple" + artifact.suffix}})
+        digest = send_binary(artifact, file["attributes"]["uploadOperations"], size, platform, number)
+        committed = api("buildUploadFiles/" + file["id"], "PATCH", {
+            "type": "buildUploadFiles", "id": file["id"],
+            "attributes": {"uploaded": True, "sourceFileChecksums": {"file": {"algorithm": "MD5", "hash": digest}}}})
+        if committed["attributes"]["assetDeliveryState"]["state"] not in ("COMPLETE", "UPLOAD_COMPLETE"):
+            raise RuntimeError(f"Reconcile {platform} build {number} upload in ASC")
 
 
 def lookup(app, platform, version, number):
@@ -269,7 +281,8 @@ def deliver(app, group, platform, changed, promote):
             confirm_missing(uploads[0], source)
         retry = f"{platform}/{name}"
         if ENV.get("RETRY_UPLOAD") != retry and not source_changed(
-                platform, source, "delivery/apple.py", "delivery/xcodegen.sh", ".github/workflows/release.yml"):
+                platform, source, "delivery/apple.py", "delivery/signing.py", "delivery/xcodegen.sh",
+                ".github/workflows/release.yml"):
             raise RuntimeError(f"Merge corrected source or confirm failed upload and dispatch retry_upload={retry}")
         print(f"Superseding {retry} with a higher build number")
         highest = int(number)
@@ -295,7 +308,7 @@ def deliver(app, group, platform, changed, promote):
     kind = "candidate" if changed or pending else "refresh"
     print(platform, version, number, kind, flush=True)
     name = f"{number}-{version}-{kind}"
-    upload(platform, version, number, name)
+    upload(app, platform, version, number, name)
     bid = qualify(app, group, platform, version, number, distribute=True)
     mark(f"{platform}/{name}")
     if promote and changed:

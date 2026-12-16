@@ -18,7 +18,7 @@ authorization and the Pages cutover.
 | Environment | Prerequisites |
 | --- | --- |
 | `pages` | Reserve the `pages` branch for Delivery. Store only the Agent Access hook URL as `PAGES_DEPLOY_HOOK` in this main-only environment. The web job pushes with its own checkout credentials. No Cloudflare API token or additional GitHub App access is needed. |
-| `apple` | Secrets `APPLE_TEAM_ID`, `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` (raw team p8). Allow App Manager review and upload operations, automatic provisioning and cloud signing. Verify the team ID matches the existing Keychain prefix. Confirm bundle, entitlements, contracts, subscription, compliance, listing, screenshots and review access on both platforms. Set `BETA_GROUP` to the internal group name with testers. |
+| `apple` | Secrets `APPLE_TEAM_ID`, `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` (raw team p8). Keep the approved App Manager key for App Store Connect API operations and upload only. Configure [manual signing](#apple-signing-and-renewal). Confirm bundle, entitlements, contracts, subscription, compliance, listing, screenshots and review access on both platforms. Set `BETA_GROUP` to the internal group name with testers. |
 | `relay` | Secret `DEPLOY_ROLE` (role ARN). Require [immutable GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc) with one web identity Allow and exact [AWS StringEquals conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html) for audience `sts.amazonaws.com`, subject `repo:conn-castle@<owner-id>/agent-access@<repo-id>:environment:relay`, ref `refs/heads/main` and workflow `Delivery`. See relay setup below. |
 | `cli` | Same `APPLE_TEAM_ID`, [GoReleaser signing](https://goreleaser.com/customization/sign/notarize/) secrets `APPLE_DEVELOPER_ID_CERT` (base64 p12), `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_KEY` (base64 p8). Install the bot App identified by `HOMEBREW_TAP_APP_ID` and `HOMEBREW_TAP_PRIVATE_KEY` on homebrew-tap only with contents and PR write. Confirm the tap recognizes the bot and owns test-bot and merge. |
 
@@ -45,12 +45,61 @@ content mismatch fails the job without a fallback upload. Delivery records
 `web` or `web-store` on the source commit only after the revision, home and
 docs match on `agent-access.dev` and the branch still points to that build.
 
+## Apple signing and renewal
+
+Keep `DELIVERY_ENABLED=false` during setup. Leave `FIRST_READERS` unset until the
+first activation checks below pass. The signing operator uses the existing
+team and explicit App ID `com.conncastle.agentaccess` for both apps. Confirm
+the App ID prefix and existing Keychain group still match
+`APPLE_TEAM_ID.com.conncastle.agentaccess`. Stop on a mismatch.
+
+Store these five secrets only in the protected, main-only **apple** environment.
+Use single-line base64 for each binary and a shared strong, single-line password
+for both PKCS#12 exports. Never pass secrets as command arguments or include
+them in logs, Git, chat or workflow artifacts.
+
+| Secret | Value |
+| --- | --- |
+| `APPLE_DISTRIBUTION_P12` | Apple Distribution certificate and private key for both apps |
+| `MAC_INSTALLER_DISTRIBUTION_P12` | Mac Installer Distribution certificate and private key for the native Mac package |
+| `APPLE_SIGNING_PASSWORD` | Password for both encrypted PKCS#12 files |
+| `IOS_APP_STORE_PROFILE` | iOS App Store Connect profile (.mobileprovision) |
+| `MAC_APP_STORE_PROFILE` | Mac App Store Connect profile for native macOS (.provisionprofile) |
+
+Select the same Apple Distribution certificate in both [App Store profiles](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile/).
+Preserve Sign in with Apple, Keychain access, production iOS push and time-sensitive
+notifications, and the Mac sandbox with client and server networking.
+Keep CLI Developer ID and notarization credentials separate.
+
+On the [hosted runner](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications),
+XcodeGen applies a temporary signing configuration only to the selected app’s
+Release target. Xcode signs the archive and export with the exact profile UUID
+and expands the app entitlements, including [production push on iOS](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment).
+Delivery checks the profile against the installed signing identity before
+archive. It removes the temporary keychain, profile and configuration after
+export and restores the runner’s keychain search list.
+
+Before reserving an upload, Delivery checks the exported signature against
+Apple’s trust anchor, team and bundle ID. It requires an embedded profile,
+the expected version, build, Keychain group and production capabilities.
+It uploads the IPA or PKG through the existing
+[App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/build-uploads).
+A local failure creates no new reservation. Check the reported scheme,
+stage, exit status and signing hint. Verify the matching certificate, profile
+and capabilities privately. Keep raw Xcode logs off Actions output and
+artifacts because they can include identity details.
+
+Track both certificate and profile expiration dates privately. Before expiry,
+pause Delivery and wait for active runs to finish. With separate authorization,
+renew affected material and update the corresponding environment secrets
+together. A new Apple Distribution certificate requires both matching profiles.
+A password change requires both encrypted exports. Keep the App Manager key
+unchanged. Do not revoke existing identities. Resume only with rollout approval.
+
 ## First activation
 
-Fresh runners archive without a development certificate and attach the app's
-entitlements with an ad hoc signature. Xcode requests automatic signing at
-export. Verify distribution signing, provisioning and the installed entitlements
-on both platforms before promotion. A local archive cannot prove cloud signing.
+Verify distribution signing, provisioning and the installed entitlements
+on both platforms before promotion. Offline tests cannot prove store acceptance.
 
 1. Leave native Mac 0.1.0 review untouched. Ship the new readers to internal
    TestFlight when each platform is clear. Test both against production with
@@ -136,7 +185,7 @@ dispatch again when clear. Delivery prepares every eligible draft before
 submitting any. Check both platforms if submission stops partway through.
 The relay and CLI still require both verified downloadable readers.
 
-For a failed export, check the upload reservation and ASC. If ASC has no
+After an interrupted upload, check the reservation and ASC. If ASC has no
 matching build, dispatch once to record the first absence under
 `delivery/missing/`. Wait at least one hour before checking again. A build
 still processing or an ambiguous number cannot be superseded. For a confirmed
