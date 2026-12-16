@@ -97,7 +97,8 @@ def verify(source, commit):
         for path, content in expected.items():
             url = f"https://agent-access.dev/{path}?rev={source}&attempt={attempt}"
             try:
-                request = urllib.request.Request(url, headers=DELIVERY_HEADERS)
+                # Ask Cloudflare for the original bytes without injected analytics.
+                request = urllib.request.Request(url, headers={**DELIVERY_HEADERS, "Accept": "text/plain"})
                 with urllib.request.urlopen(request, timeout=15) as response:
                     if response.read() == content:
                         continue
