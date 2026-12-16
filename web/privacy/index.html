@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy Policy — Agent Access</title>
+    <meta
+      name="description"
+      content="Privacy Policy for Agent Access: zero-trust end-to-end encryption boundary, minimal relay routing metadata, account deletion, and website analytics."
+    />
+    <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/lantern.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/">
+          <img src="/images/agent-access.svg" alt="" width="40" height="40" />
+          Agent Access
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a class="tour" href="/#how-it-works">How it works</a>
+          <a href="/docs">Docs</a>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="GitHub">
+            <img src="/images/github.svg" width="20" height="20" alt="" />
+            <span>GitHub</span>
+          </a>
+          <a class="plan-link" href="/#pricing" aria-label="Pricing and availability">
+            Pricing<span> &amp; availability</span>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="page-main">
+      <article class="container docs-layout prose">
+        <header>
+          <h1>Privacy Policy</h1>
+          <p>
+            Agent Access is designed so the hosted relay never sees your login commands,
+            terminal output, sign-in links, or credentials.
+          </p>
+          <p class="legal-meta">
+            Effective date: December 12, 2026 · Operated by Conn Castle Studios
+          </p>
+        </header>
+
+        <nav class="toc" aria-label="On this page">
+          <div>
+            <span>Contents</span>
+            <a href="#who-we-are">1. Who we are &amp; scope</a>
+            <a href="#boundary">2. What stays encrypted</a>
+            <a href="#collected">3. Information we collect</a>
+            <a href="#analytics">4. Website analytics &amp; cookies</a>
+            <a href="#sharing">5. Service providers &amp; disclosures</a>
+            <a href="#retention">6. Retention &amp; deletion</a>
+            <a href="#rights">7. Your choices &amp; rights</a>
+            <a href="#security">8. Security &amp; children</a>
+            <a href="#contact">9. Changes &amp; contact</a>
+          </div>
+        </nav>
+
+        <div>
+          <div class="callout">
+            <p>
+              <strong>Summary of the boundary:</strong> Login commands, reasons, project paths,
+              account hints, live terminal output, OAuth URLs, and callbacks are encrypted
+              end-to-end before leaving your devices. The hosted relay handles only the routing,
+              scheduling, device-pairing, push-wakeup, and subscription-entitlement metadata
+              needed to deliver requests across your devices.
+            </p>
+          </div>
+
+          <h2 id="who-we-are">1. Who we are &amp; scope</h2>
+          <p>
+            Agent Access is operated by Hardware Breakout LLC under the Conn Castle Studios
+            brand (“Conn Castle Studios,” “we,” “us,” or “our”). This Privacy Policy explains
+            how we collect, use, disclose, and delete information when you use the Agent Access
+            website (<code>agent-access.dev</code>), the hosted authentication relay
+            (<code>relay.agent-access.dev</code>), the <code>agent-access</code> CLI, and the
+            native Apple apps for macOS, iOS, and iPadOS (collectively, the “Services”).
+          </p>
+          <p>
+            The Services are controlled from the United States and are intended for users in
+            the United States. They are not directed to residents of, or individuals located in,
+            the European Union, European Economic Area, United Kingdom, or Switzerland. If you
+            access the Services from elsewhere, your information may be processed in the United
+            States and other countries where our service providers operate.
+          </p>
+
+          <h2 id="boundary">2. What stays end-to-end encrypted</h2>
+          <p>
+            Your Apple devices share a private account key synced through your personal
+            <strong>iCloud Keychain</strong>. When you pair a CLI host using
+            <code>agent-access init</code>, that host receives only a per-host derived key
+            exchanged during pairing. Sensitive request and session payloads are encrypted
+            end-to-end on your devices and cannot be read by the hosted relay:
+          </p>
+          <ul>
+            <li>Login commands (<code>-- &lt;command...&gt;</code>) and stated reasons.</li>
+            <li>Project repository names, working directory paths, and optional account hints.</li>
+            <li>Optional requesting agent metadata (harness, model, reasoning level) and link expiry hints.</li>
+            <li>Live terminal output, captured sign-in or OAuth URLs, authorization codes, loopback callback requests, and keyboard input you send to the host.</li>
+          </ul>
+          <p>
+            When you sign in to third-party CLIs or identity providers during a session, that
+            authentication happens directly between your devices and those third-party services
+            under their own terms and privacy policies.
+          </p>
+
+          <h2 id="collected">3. Information we collect and store</h2>
+          <p>
+            To deliver prompts reliably across your devices and verify subscription access, we
+            collect and store limited account, routing, billing, support, and operational data:
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Information processed</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Account &amp; sign-in</td>
+                  <td>
+                    Internal account identifier, Sign in with Apple team-scoped subject
+                    identifier, account key identifier, subscription status, and creation
+                    timestamp. We do not use passwords or third-party web sign-in.
+                  </td>
+                </tr>
+                <tr>
+                  <td>Paired devices &amp; CLI hosts</td>
+                  <td>
+                    Device and host identifiers, display names (stored in plaintext so the app
+                    can label your endpoints; defaults to your system hostname or device name
+                    unless customized), platform type, hashed bearer tokens, and mobile push
+                    notification tokens.
+                  </td>
+                </tr>
+                <tr>
+                  <td>Auth request routing</td>
+                  <td>
+                    Request identifiers, lifecycle state, scheduling and expiration timestamps
+                    (for 5-minute mobile escalation, Snooze, and expiry), active-device lock,
+                    and opaque encrypted payloads.
+                  </td>
+                </tr>
+                <tr>
+                  <td>Push notifications</td>
+                  <td>
+                    Generic wakeup notifications alerting you that a request is waiting, plus
+                    best-effort silent background updates to clear handled alerts on your other
+                    devices. Push payloads never contain host names, paths, commands, or URLs.
+                  </td>
+                </tr>
+                <tr>
+                  <td>Subscription &amp; billing</td>
+                  <td>
+                    App Store subscription entitlement records, including original transaction
+                    identifier, revocation status, and expiration or grace-period timestamps.
+                    Payment cards and billing details are handled directly by the app store
+                    billing provider; we never receive or store your card number or billing
+                    address.
+                  </td>
+                </tr>
+                <tr>
+                  <td>Support &amp; operational logs</td>
+                  <td>
+                    Messages and contact details you send when requesting support, plus minimal
+                    service logs (such as request IDs, state transitions, status codes, and
+                    standard network metadata like IP addresses and timestamps) used to operate
+                    and secure the Services. Operational logs never record decrypted payloads,
+                    OAuth URLs, authorization codes, or bearer tokens.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="analytics">4. Website analytics &amp; cookies</h2>
+          <p>
+            We use first-party website analytics on <code>agent-access.dev</code> to understand
+            how people find and use the website. These analytics use cookies and similar
+            technologies to collect information such as your IP address, approximate location,
+            device and browser characteristics, referring pages, campaign and referral
+            parameters, performance metrics, and interactions with this website (such as page
+            views and clicks).
+          </p>
+          <p>
+            You can control or delete cookies through your browser settings. This website does
+            not respond to browser Do Not Track signals.
+          </p>
+
+          <h2 id="sharing">5. Service providers &amp; disclosures</h2>
+          <p>
+            We do not sell your personal information for money. We disclose information only as
+            needed for the purposes described in this Policy to categories of recipients
+            including:
+          </p>
+          <ul>
+            <li>
+              <strong>Service providers</strong> that operate functions on our behalf, such as
+              cloud hosting, data storage, network edge delivery, email routing, platform
+              authentication, push notification delivery, app-store billing verification,
+              security, diagnostics, and website analytics.
+            </li>
+            <li>
+              <strong>Legal and safety disclosures,</strong> when reasonably necessary to comply
+              with applicable law or legal process, enforce our agreements, or protect our
+              users, rights, property, and Services.
+            </li>
+            <li>
+              <strong>Business transfers,</strong> in connection with a financing, merger,
+              acquisition, reorganization, or sale of assets.
+            </li>
+          </ul>
+          <p>
+            We use information to provide, secure, maintain, and improve the Services; deliver
+            authentication requests and notifications; verify subscriptions; respond to support
+            requests; measure website usage and campaigns; and prevent fraud or abuse. We never
+            use encrypted request contents for advertising or to train AI models.
+          </p>
+
+          <h2 id="retention">6. Data retention &amp; account deletion</h2>
+          <ul>
+            <li>
+              <strong>Authentication requests:</strong> Requests remain active for at most
+              <strong>24 hours</strong>. Encrypted payloads and request routing metadata expire
+              and purge automatically after a short cleanup window (approximately 8 days from
+              creation). Temporary host pairing sessions also expire automatically.
+            </li>
+            <li>
+              <strong>Account &amp; device records:</strong> Retained while your account is
+              active so your paired devices and hosts stay connected. You can revoke any paired
+              device or host at any time from the <strong>Devices</strong> tab in the app.
+            </li>
+            <li>
+              <strong>Permanent account deletion:</strong> You can permanently delete your
+              account at any time inside the Apple app under
+              <strong>Settings → Delete Account</strong>. After re-authenticating with Sign in
+              with Apple, we revoke your Sign in with Apple authorization and delete your
+              account record, paired devices and hosts, active request metadata, and token and
+              entitlement mappings.
+            </li>
+            <li>
+              <strong>Billing notice:</strong> Deleting your Agent Access account removes your
+              relay data, <strong>but does not automatically cancel an active Apple
+              subscription</strong>. Cancel future renewals in
+              <a href="https://apps.apple.com/account/subscriptions">Apple Account Settings</a>.
+            </li>
+            <li>
+              <strong>Website analytics &amp; support records:</strong> We retain website
+              analytics data for as long as it is useful for understanding website traffic, and
+              support or financial compliance records as reasonably necessary to respond,
+              maintain records, and meet legal obligations.
+            </li>
+          </ul>
+
+          <h2 id="rights">7. Your choices &amp; privacy rights</h2>
+          <p>
+            Depending on where you live and subject to applicable exceptions, you may have
+            rights to request access to, correction of, or deletion of personal information, or
+            to opt out of certain processing. We may need to verify your identity before
+            completing a request.
+          </p>
+          <ul>
+            <li>
+              Use <strong>Settings → Delete Account</strong> in the Apple app for immediate
+              self-service account deletion, or contact us via our
+              <a href="/support">Support page</a>.
+            </li>
+            <li>
+              Disable push notifications anytime in Apple Settings (pending requests remain
+              accessible whenever you open the app).
+            </li>
+            <li>
+              Clear in-app sign-in browser cookies on iOS or iPadOS via
+              <strong>Trouble signing in? → Clear Browser Data</strong> during a session.
+            </li>
+          </ul>
+
+          <h2 id="security">8. Security &amp; children’s privacy</h2>
+          <p>
+            We use administrative, technical, and organizational safeguards—including
+            end-to-end encryption for request contents, hashed bearer tokens, transport
+            encryption, and access controls—to protect information. No security measure is
+            perfect, and we cannot guarantee absolute security.
+          </p>
+          <p>
+            Agent Access is not directed to children, and our <a href="/terms">Terms of Service</a>
+            require users to be at least 18 years old. We do not knowingly collect personal
+            information from children under 13. If you believe a child has provided personal
+            information to us, please contact us so we can delete it.
+          </p>
+
+          <h2 id="contact">9. Changes &amp; contact</h2>
+          <p>
+            We may update this Privacy Policy as the Services or applicable laws change. When
+            we do, we will post the revised policy on this page and update the effective date.
+          </p>
+          <p>
+            For privacy questions or data requests, email
+            <a href="mailto:support@agent-access.dev">support@agent-access.dev</a> or visit our
+            <a href="/support">Support page</a>. See also our
+            <a href="/terms">Terms of Service</a> and <a href="/docs">CLI Documentation</a>.
+          </p>
+        </div>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="footer-main">
+          <div class="footer-brand">
+            <a class="footer-studio-mark" aria-label="Conn Castle Studios" href="https://conncastlestudios.com" target="_blank" rel="noopener noreferrer">
+              <img src="/images/conn-castle-logo.svg" alt="Conn Castle Studios" width="916" height="572" />
+            </a>
+            <p>Brought to you by Conn Castle Studios. Where innovation meets creativity in every product.</p>
+          </div>
+          <nav class="footer-navigation" aria-label="Footer">
+            <a href="/#how-it-works">How it works</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/docs">Docs</a>
+            <a href="/support">Support</a>
+            <a href="/privacy" aria-current="page">Privacy</a>
+            <a href="/terms">Terms</a>
+          </nav>
+        </div>
+        <div class="footer-meta">
+          <p>© 2026 Conn Castle Studios. All rights reserved.</p>
+          <a href="https://polyformproject.org/licenses/perimeter/1.0.1">PolyForm Perimeter License 1.0.1</a>
+          <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="Agent Access on GitHub">
+            <img src="/images/github.svg" width="18" height="18" alt="" />
+            GitHub <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
