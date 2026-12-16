@@ -1,12 +1,12 @@
 """Manual App Store archive and export on a clean GitHub-hosted Mac."""
 import base64
-import hashlib
 import json
 import os
 import plistlib
 import re
 import secrets
 import shlex
+import ssl
 import subprocess
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -112,6 +112,21 @@ def xcodebuild(private, scheme, action, *args):
         raise RuntimeError(f"{scheme} {action} failed (xcodebuild {result.returncode}). {hint}")
 
 
+def verify_identities(chain, profile, profile_key, team, ios):
+    # A certificate alone need not have a usable private key. Require a valid
+    # identity and exactly one Apple Distribution certificate in this keychain.
+    valid = run("/usr/bin/security", "find-identity", "-v", chain)
+    pem = run("/usr/bin/security", "find-certificate", "-a", "-c", "Apple Distribution:", "-p", chain)
+    if pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
+        raise RuntimeError("Expected exactly one Apple Distribution certificate in the signing keychain")
+    if (b'"Apple Distribution:' not in valid
+            or ssl.PEM_cert_to_DER_cert(pem.decode("ascii")) not in profile["DeveloperCertificates"]):
+        raise RuntimeError(f"No valid Apple Distribution identity matches {profile_key}")
+    if not ios and not any(b"3rd Party Mac Developer Installer:" in line and team.encode() in line
+                           for line in valid.splitlines()):
+        raise RuntimeError("Check Mac Installer Distribution identity, team and expiry")
+
+
 def package(platform, version, number, credentials, tmp):
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("App Store signing requires a fresh GitHub-hosted runner")
@@ -163,15 +178,7 @@ def package(platform, version, number, credentials, tmp):
                      "-P", credentials["APPLE_SIGNING_PASSWORD"], *access)
             p12.unlink()
         keychain("set-key-partition-list", "-s", "-S", "apple-tool:,apple:", "-k", password, chain)
-        # security lists SHA-1 certificate fingerprints. The codesigning policy
-        # would exclude installer identities, so query the private keychain directly.
-        valid = run("/usr/bin/security", "find-identity", "-v", chain)
-        if not any(hashlib.sha1(cert, usedforsecurity=False).hexdigest().upper().encode() in valid
-                   for cert in profile["DeveloperCertificates"]):
-            raise RuntimeError(f"No valid Apple Distribution identity matches {profile_key}")
-        if not ios and not any(b"3rd Party Mac Developer Installer:" in line and team.encode() in line
-                               for line in valid.splitlines()):
-            raise RuntimeError("Check Mac Installer Distribution identity, team and expiry")
+        verify_identities(chain, profile, profile_key, team, ios)
 
         xcodebuild(private, scheme, "archive", "-scheme", scheme, "-configuration", "Release",
                    "-destination", "generic/platform=" + destination, "-archivePath", archive,

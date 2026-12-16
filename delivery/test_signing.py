@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import apple
 import signing
@@ -28,6 +28,55 @@ class Signing(unittest.TestCase):
             profile["UUID"] = "../" + uuid
             with self.assertRaisesRegex(RuntimeError, "UUID"):
                 signing.export_options(profile, team, ios)
+
+    def test_distribution_requires_one_matching_certificate_and_valid_identity(self):
+        valid = b'"Apple Distribution: Example (TESTTEAM00)"'
+        pem = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+        profile = {"DeveloperCertificates": [b"abc"]}
+        with patch.object(signing, "run", side_effect=[valid, pem]):
+            signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", True)
+        for identity, cert in [(b"", pem), (valid, b""), (valid, pem * 2), (valid, pem.replace(b"YWJj", b"YWJk"))]:
+            with patch.object(signing, "run", side_effect=[identity, cert]), self.assertRaisesRegex(
+                    RuntimeError, "Apple Distribution"):
+                signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", True)
+
+    def test_package_restores_keychains_and_removes_signing_material(self):
+        credentials = dict(APPLE_TEAM_ID="TESTTEAM00", APPLE_SIGNING_PASSWORD="fixture",
+                           IOS_APP_STORE_PROFILE="cHJvZmlsZQ==", APPLE_DISTRIBUTION_P12="cDEy")
+        search = ("/usr/bin/security", "list-keychains", "-d", "user", "-s")
+
+        def keychain(command, *args):
+            if command == failure:
+                self.assertTrue(any(root.rglob("*.mobileprovision")))
+                raise RuntimeError(failure)
+
+        def build(private, scheme, action, *args):
+            if action == failure:
+                raise RuntimeError(failure)
+            if action == "-exportArchive":
+                (artifact.parent / "unpacked" / (scheme + ".app")).mkdir(parents=True)
+                artifact.touch()
+
+        for failure in (None, "import", "archive", "-exportArchive"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, clear=True, HOME=tmp, RUNNER_ENVIRONMENT="github-hosted"), \
+                 patch.object(signing, "generate_project"), patch.object(signing, "verify_identities"), \
+                 patch.object(signing, "export_options", return_value={}), patch.object(signing, "run") as run, \
+                 patch.object(signing, "keychain", side_effect=keychain) as keys, \
+                 patch.object(signing, "xcodebuild", side_effect=build), patch.object(signing, "verify_app"):
+                root = Path(tmp)
+                artifact = root / "AgentAccessiOS/app.ipa"
+                run.side_effect = [plistlib.dumps({"UUID": "fixture"}), b'"login keychain" "second"', None, None, None]
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        signing.package("IOS", "0.2.0", 9, credentials, root)
+                else:
+                    self.assertEqual(signing.package("IOS", "0.2.0", 9, credentials, root), artifact)
+                chain = keys.call_args_list[0].args[-1]
+                keys.assert_called_with("delete-keychain", chain)
+                run.assert_has_calls([call(*search, chain), call(*search, "login keychain", "second")])
+                self.assertFalse(chain.parent.exists())
+                self.assertFalse(list(root.rglob("*.mobileprovision")))
 
     def test_signed_ios_requires_profile_production_push_and_original_keychain(self):
         team, bundle = "TESTTEAM00", "com.conncastle.agentaccess"
