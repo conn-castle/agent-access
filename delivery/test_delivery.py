@@ -4,8 +4,10 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import apple
 import plan
@@ -168,6 +170,16 @@ class Planner(unittest.TestCase):
 
 
 class Apple(unittest.TestCase):
+    def test_api_http_error_redacts_resource_id_and_query(self):
+        path = "builds/sample-build/buildBetaDetail?cursor=sample-page"
+        body = BytesIO(b'{"errors":[{"code":"FORBIDDEN"},{"code":"NOT_AUTHORIZED"}]}')
+        error = HTTPError(path, 403, "Forbidden", {}, body)
+        with patch.dict("sys.modules", jwt=Mock(encode=Mock(return_value="offline"))), \
+             patch.object(apple, "urlopen", side_effect=error), self.assertRaises(RuntimeError) as raised:
+            apple.api(path)
+        self.assertEqual(str(raised.exception),
+                         "ASC GET builds/{id}/buildBetaDetail: 403 ['FORBIDDEN', 'NOT_AUTHORIZED']")
+
     def test_one_platform_or_mismatched_build_never_activates(self):
         with patch.dict(os.environ, FIRST_READERS="ios,mac"):
             for ios, mac, expected in [(None, "mac", False), ("ios", None, False),
