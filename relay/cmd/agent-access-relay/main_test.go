@@ -6,10 +6,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +170,22 @@ func TestBuildRelayRuntime(t *testing.T) {
 		}
 	})
 
+	t.Run("version_reports_configured_revision", func(t *testing.T) {
+		t.Setenv("RELEASE_REVISION", "ambient")
+		env := mapEnv(map[string]string{"RELEASE_REVISION": " deployed ", "LATEST_CLI_VERSION": "0.2.0"})
+		rt, err := buildRelayRuntime(t.Context(), true, env, logger, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := relay.NewServer(rt.store, nil, nil, logger, rt.cfg)
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/cli/version", nil))
+		var body struct{ Revision string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || body.Revision != "deployed" {
+			t.Fatalf("version response %d: %s", rec.Code, rec.Body)
+		}
+	})
+
 	t.Run("production_rejects_dev_auth", func(t *testing.T) {
 		env := validProdEnv()
 		_, err := buildRelayRuntime(context.Background(), true, mapEnv(env), logger, func(_ context.Context, _ string) (relay.Store, error) {
@@ -242,7 +261,7 @@ func TestBuildRelayRuntime(t *testing.T) {
 		if rt.store != fakeStore {
 			t.Fatalf("expected store from ddbFactory")
 		}
-		if !rt.isProd || rt.ddbTable != "AgentAccessRelayTable" {
+		if !rt.cfg.RequireSealedReader || !rt.isProd || rt.ddbTable != "AgentAccessRelayTable" {
 			t.Fatalf("unexpected runtime flags: isProd=%v ddbTable=%q", rt.isProd, rt.ddbTable)
 		}
 		if rt.cfg.ExpectedProductID != "dev.agentaccess.pro.custom" {

@@ -185,16 +185,18 @@ public struct RequestDetailCard: View {
     private var actionRow: some View {
         if confirmingDeny {
             VStack(alignment: .leading, spacing: 8) {
-                TextField("Reason for the agent (optional)", text: $denyReason)
-                    .textFieldStyle(.roundedBorder)
-                    .submitLabel(.done)
-                    .onSubmit(confirmDeny)
-                    .onChange(of: denyReason) { _, newValue in
-                        let bounded = Self.boundedDenyReason(newValue)
-                        if bounded != newValue {
-                            denyReason = bounded
+                if request.supportsDenyReason {
+                    TextField("Reason for the agent (optional)", text: $denyReason)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.done)
+                        .onSubmit(confirmDeny)
+                        .onChange(of: denyReason) { _, newValue in
+                            let bounded = Self.boundedDenyReason(newValue)
+                            if bounded != newValue {
+                                denyReason = bounded
+                            }
                         }
-                    }
+                }
 
                 HStack(spacing: 8) {
                     Text("Deny this request?")

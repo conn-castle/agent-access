@@ -630,6 +630,31 @@ private func parseHelperPingRTTs(
 @Suite("Cross-Stack E2E (Swift <-> Go Relay <-> CLI)", .serialized)
 struct CrossStackE2ETests {
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["RELEASED_CLI"] != nil)) @MainActor
+    func releasedRequestSurvivesReaderUpgrade() async throws {
+        let harness = try CrossStackHarness()
+        try await harness.startRelay()
+        let (coordinator, client) = try await harness.setupSignedInCoordinator()
+        _ = try await harness.pairHost(coordinator: coordinator, isLocalMacHost: false)
+        let id = try await harness.submitRequest(reason: "Released request", command: ["/usr/bin/true"])
+        try await coordinator.refreshRequests()
+        let request = try #require(coordinator.requests.first(where: { $0.id == id }))
+        #expect(request.reason == "Released request")
+        #expect(!request.supportsDenyReason)
+        await #expect(throws: RelayClientError.self) {
+            try await coordinator.deny(requestID: id, reason: "unsupported")
+        }
+        try await coordinator.deny(requestID: id)
+        let denied = try await client.getRequest(id: id, waitSeconds: nil)
+        #expect(denied.state == .denied && !denied.hasDenyReason)
+        #expect(try await harness.waitRequest(requestID: id) == "denied")
+        let upgraded = try #require(ProcessInfo.processInfo.environment["UPGRADED_CLI"])
+        let result = try await harness.runProcess(executable: upgraded, arguments: ["wait", "--timeout", "0", id],
+                                                  environment: harness.cliEnvironment())
+        #expect(result.status == 0 && result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "denied")
+        await harness.verifyCleanTeardown(context: "released request")
+    }
+
     // Scenario 1: Idle session survives bidirectional WebSocket keepalive on all 4 legs
     // (Swift->Relay, Relay->Swift, Relay->CLI, CLI->Relay) and completes via delayed stdin.
     @Test @MainActor
@@ -667,7 +692,7 @@ struct CrossStackE2ETests {
 
         let reqID = try await harness.submitRequest(
             reason: "Cross-stack idle keepalive test",
-            command: ["/usr/bin/python3", scriptURL.path]
+            command: ["/usr/bin/env", "python3", scriptURL.path]
         )
 
         let requestFound = await waitUntil(timeout: .seconds(10)) {
@@ -792,7 +817,7 @@ struct CrossStackE2ETests {
 
         let reqID = try await harness.submitRequest(
             reason: "Cross-stack same-Mac loopback test",
-            command: ["/usr/bin/python3", scriptURL.path, portFile.path]
+            command: ["/usr/bin/env", "python3", scriptURL.path, portFile.path]
         )
 
         let requestFound = await waitUntil(timeout: .seconds(10)) {
@@ -896,7 +921,7 @@ struct CrossStackE2ETests {
 
         let reqID = try await harness.submitRequest(
             reason: "Cross-stack pasted callback replay test",
-            command: ["/usr/bin/python3", scriptURL.path, portFile.path, receivedFile.path]
+            command: ["/usr/bin/env", "python3", scriptURL.path, portFile.path, receivedFile.path]
         )
 
         let requestFound = await waitUntil(timeout: .seconds(10)) {
@@ -971,7 +996,7 @@ struct CrossStackE2ETests {
 
         let reqID = try await harness.submitRequest(
             reason: "Cross-stack retry after failure test",
-            command: ["/usr/bin/python3", scriptURL.path, markerURL.path]
+            command: ["/usr/bin/env", "python3", scriptURL.path, markerURL.path]
         )
 
         let requestFound = await waitUntil(timeout: .seconds(10)) {

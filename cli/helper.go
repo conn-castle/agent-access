@@ -206,9 +206,24 @@ func sanitizeLogToken(s string) string {
 // new session with stdio attached to /dev/null so it survives parent exit and
 // reparents cleanly to PID 1 while inheriting the caller's cwd, user, and env.
 func SpawnDetachedHelper(requestID string) error {
-	exe, err := os.Executable()
+	exe, err := executablePathFn()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
+	}
+	// Keep the launch path stable when Homebrew switches versioned kegs.
+	if link, ok := homebrewLinkedBinaryPath(exe); ok && runtimeGOOS == "darwin" {
+		original, err := os.Stat(exe)
+		if err != nil {
+			return fmt.Errorf("stat running keg: %w", err)
+		}
+		linked, err := os.Stat(link)
+		if err != nil {
+			return fmt.Errorf("stat Homebrew link: %w", err)
+		}
+		if !os.SameFile(original, linked) {
+			return errors.New("Homebrew changed versions before helper launch; retry via the linked agent-access")
+		}
+		exe = link
 	}
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {

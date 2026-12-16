@@ -984,6 +984,7 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         var request = URLRequest(url: wsURL)
         request.timeoutInterval = 15
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-Agent-Access-Sealed-Requests")
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
 
         let wsTask = session.webSocketTask(with: request)
@@ -1121,6 +1122,7 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
             .flatMap { $0.value.flatMap(Int.init) } ?? 0
         let timeoutSeconds: TimeInterval = waitSeconds > 0 ? TimeInterval(waitSeconds + 15) : 25
         request.timeoutInterval = timeoutSeconds
+        request.setValue("1", forHTTPHeaderField: "X-Agent-Access-Sealed-Requests")
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
 
         if let bodyData {

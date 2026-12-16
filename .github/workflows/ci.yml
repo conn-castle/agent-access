@@ -18,6 +18,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with: {python-version: "3.12"}
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -35,6 +40,11 @@ jobs:
         working-directory: infra
         run: npm ci
 
+      - name: Check release policy
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          make check-release
+
       - name: Run Go tests
         run: make test
 
@@ -51,7 +61,7 @@ jobs:
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
-          version: "~> v2"
+          version: v2.20.6
           args: check
 
   macos-go-and-apple:
@@ -60,6 +70,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve published CLI before running checkout code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/conn-castle/agent-access/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "RELEASED_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with: {python-version: "3.12"}
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -114,6 +139,10 @@ jobs:
       - name: Run cross-stack E2E tests (Swift <-> Go Relay <-> CLI)
         run: make check-e2e
         timeout-minutes: 10
+
+      - name: Exercise released request formats and binaries
+        timeout-minutes: 15
+        run: make check-compatibility
 
       - name: Run Apple checks and tests
         run: make check-apple

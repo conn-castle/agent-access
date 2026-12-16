@@ -508,6 +508,12 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
   }
   assert.ok(!normalizedIndex.includes("brew install --cask"));
+  const appStoreLink = normalizedIndex.match(
+    /<a\b[^>]*\shref=["']([^"']+)["'][^>]*>[^<]*App Store for iPhone and iPad\s*<\/a>/,
+  );
+  assert.equal(appStoreLink?.[1], "https://apps.apple.com/us/app/agent-access-human-auth/id6846289072");
+  assert.match(normalizedIndex, /Mac testers.*TestFlight/);
+  assert.doesNotMatch(normalizedIndex, /coming (soon|to the App Store)/i);
 
   const notFoundHtml = readWebFile("404.html");
   assert.ok(notFoundHtml.includes("Page Not Found"), "404.html missing Page Not Found heading");
@@ -519,6 +525,8 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
   for (const snippet of [
     "https://relay.agent-access.dev",
     "darwin/arm64",
+    "Starting with version 0.2.0",
+    "deny_reason",
     "brew install conn-castle/tap/agent-access",
     "https://github.com/conn-castle/agent-access/releases/latest",
     "checksums.txt",

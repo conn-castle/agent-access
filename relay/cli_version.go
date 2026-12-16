@@ -25,8 +25,10 @@ const (
 )
 
 type cliVersionInfo struct {
-	Latest string `json:"latest,omitempty"`
-	Min    string `json:"min,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	Sealed   bool   `json:"sealed"`
+	Latest   string `json:"latest,omitempty"`
+	Min      string `json:"min,omitempty"`
 }
 
 type cliVersionTracker struct {
@@ -156,6 +158,11 @@ func (t *cliVersionTracker) fetchLatestTag(ctx context.Context) (string, bool) {
 	return v.String(), true
 }
 
+func (t *cliVersionTracker) acceptsLegacyRequest(header string) bool {
+	v, err := semver.Parse(header)
+	return err == nil && v.Major == 0 && v.Minor == 1 && v.Patch <= 4 && !t.isBelowMin(header)
+}
+
 func (t *cliVersionTracker) isBelowMin(clientVersionHeader string) bool {
 	if t == nil || t.minParsed == nil {
 		return false
@@ -174,8 +181,10 @@ func (t *cliVersionTracker) isBelowMin(clientVersionHeader string) bool {
 
 func (s *Server) handleCLIVersion(w http.ResponseWriter, r *http.Request) {
 	info := cliVersionInfo{
-		Latest: s.cliVersions.latest(r.Context()),
-		Min:    s.cliVersions.minVersion,
+		Revision: s.cfg.ReleaseRevision,
+		Sealed:   true,
+		Latest:   s.cliVersions.latest(r.Context()),
+		Min:      s.cliVersions.minVersion,
 	}
 	if info.Latest != "" {
 		w.Header().Set(HeaderLatestCLIVersion, info.Latest)

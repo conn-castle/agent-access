@@ -192,6 +192,7 @@ func buildRelayRuntime(
 
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = devAuth
+	cfg.RequireSealedReader = true
 	if wsKeepaliveInterval, err := parseOptionalPositiveDurationEnv("RELAY_WS_KEEPALIVE_INTERVAL", lookupEnv("RELAY_WS_KEEPALIVE_INTERVAL")); err != nil {
 		return nil, err
 	} else if wsKeepaliveInterval > 0 {
@@ -205,6 +206,7 @@ func buildRelayRuntime(
 	if productID != "" {
 		cfg.ExpectedProductID = productID
 	}
+	cfg.ReleaseRevision = strings.TrimSpace(lookupEnv("RELEASE_REVISION"))
 	cfg.MinCLIVersion = strings.TrimSpace(lookupEnv("MIN_CLI_VERSION"))
 	cfg.LatestCLIVersion = strings.TrimSpace(lookupEnv("LATEST_CLI_VERSION"))
 	if relURL := strings.TrimSpace(lookupEnv("CLI_RELEASES_LATEST_URL")); relURL != "" {

@@ -43,9 +43,11 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
     public let snoozeUntil: Date?
     public let activeDeviceID: String?
     public let attempt: UInt32
+    public let supportsDenyReason: Bool
     public let payload: Agentaccess_V1_RequestPayload
 
     public init(record: Agentaccess_V1_AuthRequestRecord, payload: Agentaccess_V1_RequestPayload) {
+        self.supportsDenyReason = record.payload.hasSalt
         self.id = record.id
         self.userID = record.userID
         self.hostID = record.hostID
@@ -74,6 +76,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
         snoozeUntil: Date? = nil,
         activeDeviceID: String? = nil,
         attempt: UInt32 = 0,
+        supportsDenyReason: Bool = false,
         payload: Agentaccess_V1_RequestPayload
     ) {
         self.id = id
@@ -87,6 +90,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
         self.snoozeUntil = snoozeUntil
         self.activeDeviceID = activeDeviceID
         self.attempt = attempt
+        self.supportsDenyReason = supportsDenyReason
         self.payload = payload
     }
 
@@ -212,6 +216,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
             snoozeUntil: snoozeUntil,
             activeDeviceID: activeDeviceID,
             attempt: attempt ?? self.attempt,
+            supportsDenyReason: supportsDenyReason,
             payload: payload
         )
     }

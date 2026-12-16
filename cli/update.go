@@ -82,6 +82,28 @@ var (
 	reexecSelfFn           = reexecSelf
 )
 
+// Capture the original keg before a concurrent Homebrew version switch.
+func init() {
+	if runtime.GOOS == "darwin" {
+		path, err := os.Executable()
+		if err == nil {
+			path, err = darwinLaunchPath(path)
+		}
+		executablePathFn = func() (string, error) { return path, err }
+	}
+}
+
+func darwinLaunchPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	if _, brew := homebrewLinkedBinaryPath(resolved); brew {
+		return resolved, nil
+	}
+	return path, nil
+}
+
 func isAutoUpdateDisabled() bool {
 	if _, err := semver.Parse(Version); err != nil {
 		return true
@@ -330,13 +352,13 @@ func performSelfUpdate(ctx context.Context, target semver.Version) (string, erro
 	}
 
 	if linkedBin, isBrew := homebrewLinkedBinaryPath(realPath); isBrew {
-		if onDisk, err := probeBinaryVersionFn(ctx, linkedBin); err == nil && onDisk.Compare(target) >= 0 {
+		if onDisk, err := probeLinkedVersion(ctx, linkedBin); err == nil && onDisk.Compare(target) >= 0 {
 			return linkedBin, nil
 		}
 		if err := brewUpgradeFormulaFn(ctx, filepath.Join(filepath.Dir(linkedBin), "brew")); err != nil {
 			return "", err
 		}
-		onDisk, err := probeBinaryVersionFn(ctx, linkedBin)
+		onDisk, err := probeLinkedVersion(ctx, linkedBin)
 		if err != nil {
 			return "", fmt.Errorf("verify Homebrew upgrade: %w", err)
 		}
@@ -355,6 +377,15 @@ func performSelfUpdate(ctx context.Context, target semver.Version) (string, erro
 		return "", err
 	}
 	return exePath, nil
+}
+
+func probeLinkedVersion(ctx context.Context, link string) (semver.Version, error) {
+	if runtimeGOOS == "darwin" {
+		if err := verifyDarwinCodeSignFn(ctx, link); err != nil {
+			return semver.Version{}, err
+		}
+	}
+	return probeBinaryVersionFn(ctx, link)
 }
 
 func runBrewUpgradeFormula(ctx context.Context, brewPath string) error {
@@ -555,18 +586,15 @@ func updateStandaloneBinary(ctx context.Context, realPath string, target semver.
 	return nil
 }
 
+const codesign = "/usr/bin/codesign"
+
 func verifyDarwinCodeSign(ctx context.Context, binPath string) error {
-	verifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(verifyCtx, "codesign", "--verify", "--strict", binPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("codesign verify failed: %w (%s)", err, summarizeCommandOutput(out))
-	}
-	out, err := exec.CommandContext(verifyCtx, "codesign", "-dv", "--verbose=2", binPath).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("codesign inspect failed: %w (%s)", err, summarizeCommandOutput(out))
-	}
-	if !strings.Contains(string(out), "TeamIdentifier="+expectedAppleTeamID) {
-		return fmt.Errorf("unexpected Apple TeamIdentifier in downloaded binary")
+	check := exec.CommandContext(verifyCtx, codesign, "--verify", "--strict", "--check-notarization", "-R", "-", binPath)
+	check.Stdin = strings.NewReader(fmt.Sprintf(`identifier "agent-access" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = %q`, expectedAppleTeamID))
+	if out, err := check.CombinedOutput(); err != nil {
+		return fmt.Errorf("verify CLI signature and notarization: %w (%s)", err, summarizeCommandOutput(out))
 	}
 	return nil
 }

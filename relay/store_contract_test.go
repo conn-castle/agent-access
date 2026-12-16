@@ -334,6 +334,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		} {
 			if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
 				Id:         tc.id,
+				Payload:    dummyEnvelope(t, make([]byte, e2ee.KeySize), tc.id, "host-c-1"),
 				UserId:     "user-req-c",
 				HostId:     "host-c-1",
 				State:      pb.RequestState_REQUEST_STATE_PENDING,

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -655,12 +656,39 @@ func TestGoSwiftWireGroupRejection(t *testing.T) {
 	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
 		args = append(args, "--scratch-path", filepath.Join(cacheDir, "agent-access-swift-protocol"))
 	}
-	args = append(args, "--filter", "strictProtobufRejectsWireGroupTags")
+	const test = "strictProtobufRejectsWireGroupTags"
+	reports := t.TempDir()
+	args = append(args, "--filter", test, "--xunit-output", filepath.Join(reports, "result.xml"))
 	out, err := exec.Command("swift", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("swift wire-group rejection test failed: %v\noutput:\n%s", err, string(out))
 	}
-	if !strings.Contains(string(out), "strictProtobufRejectsWireGroupTags") {
-		t.Fatalf("expected swift test output to confirm strictProtobufRejectsWireGroupTags ran, got:\n%s", string(out))
+	files, err := filepath.Glob(filepath.Join(reports, "*.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	passed := 0
+	for _, path := range files {
+		var report struct {
+			Cases []struct {
+				Name    string    `xml:"name,attr"`
+				Skipped *struct{} `xml:"skipped"`
+			} `xml:"testsuite>testcase"`
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := xml.Unmarshal(data, &report); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range report.Cases {
+			if c.Name == test+"()" && c.Skipped == nil {
+				passed++
+			}
+		}
+	}
+	if passed != 1 {
+		t.Fatalf("expected one passing Swift test for %s, got %d", test, passed)
 	}
 }

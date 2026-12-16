@@ -140,6 +140,8 @@ export class AgentAccessStack extends cdk.Stack {
           'cli/**',
           'dist',
           'dist/**',
+          'delivery',
+          'delivery/**',
           'docs',
           'docs/**',
           'e2e',
@@ -176,6 +178,8 @@ export class AgentAccessStack extends cdk.Stack {
       portMappings: [{ containerPort: 8080, protocol: ecs.Protocol.TCP }],
       environment: {
         RELAY_ENV: 'production',
+        RELEASE_REVISION: process.env.GITHUB_SHA ?? 'local',
+        MIN_CLI_VERSION: process.env.MIN_CLI_VERSION ?? '',
         RELAY_DYNAMODB_TABLE: table.tableName,
         PORT: '8080',
         APPLE_BUNDLE_ID: 'com.conncastle.agentaccess',

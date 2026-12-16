@@ -365,8 +365,15 @@ public nonisolated struct Agentaccess_V1_SealedEnvelope: Sendable {
   /// Required: 1.
   public var version: UInt32 = 0
 
-  /// Required: 32 random bytes, fresh per seal.
-  public var salt: Data = Data()
+  /// 32 fresh random bytes. Absent only for pre-0.2 request payloads (seq=0 omitted).
+  public var salt: Data {
+    get {_salt ?? Data()}
+    set {_salt = newValue}
+  }
+  /// Returns true if `salt` has been explicitly set.
+  public var hasSalt: Bool {self._salt != nil}
+  /// Clears the value of `salt`. Subsequent reads from it will return its default value.
+  public mutating func clearSalt() {self._salt = nil}
 
   /// AES-256-GCM ciphertext + 16-byte authentication tag.
   public var ciphertext: Data = Data()
@@ -374,6 +381,8 @@ public nonisolated struct Agentaccess_V1_SealedEnvelope: Sendable {
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _salt: Data? = nil
 }
 
 public nonisolated struct Agentaccess_V1_GitRepo: Sendable {
@@ -1614,7 +1623,7 @@ nonisolated extension Agentaccess_V1_SealedEnvelope: SwiftProtobuf.Message, Swif
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularUInt32Field(value: &self.version) }()
-      case 2: try { try decoder.decodeSingularBytesField(value: &self.salt) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self._salt) }()
       case 3: try { try decoder.decodeSingularBytesField(value: &self.ciphertext) }()
       default: break
       }
@@ -1622,12 +1631,16 @@ nonisolated extension Agentaccess_V1_SealedEnvelope: SwiftProtobuf.Message, Swif
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.version != 0 {
       try visitor.visitSingularUInt32Field(value: self.version, fieldNumber: 1)
     }
-    if !self.salt.isEmpty {
-      try visitor.visitSingularBytesField(value: self.salt, fieldNumber: 2)
-    }
+    try { if let v = self._salt {
+      try visitor.visitSingularBytesField(value: v, fieldNumber: 2)
+    } }()
     if !self.ciphertext.isEmpty {
       try visitor.visitSingularBytesField(value: self.ciphertext, fieldNumber: 3)
     }
@@ -1636,7 +1649,7 @@ nonisolated extension Agentaccess_V1_SealedEnvelope: SwiftProtobuf.Message, Swif
 
   public static func ==(lhs: Agentaccess_V1_SealedEnvelope, rhs: Agentaccess_V1_SealedEnvelope) -> Bool {
     if lhs.version != rhs.version {return false}
-    if lhs.salt != rhs.salt {return false}
+    if lhs._salt != rhs._salt {return false}
     if lhs.ciphertext != rhs.ciphertext {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true

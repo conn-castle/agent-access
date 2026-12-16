@@ -1113,6 +1113,9 @@ func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, d
 	if protocol.IsTerminalState(r.State) {
 		return nil, ErrInvalidState
 	}
+	if denyReason != nil && r.GetPayload().GetSalt() == nil {
+		return nil, ErrInvalidState
+	}
 	r.State = pb.RequestState_REQUEST_STATE_DENIED
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil

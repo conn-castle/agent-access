@@ -79,7 +79,7 @@ message EncryptedEnvelope {
 // Opaque AES-256-GCM envelope for standalone E2EE payloads.
 message SealedEnvelope {
   uint32 version = 1;   // Required: 1.
-  bytes salt = 2;       // Required: 32 random bytes, fresh per seal.
+  optional bytes salt = 2; // 32 fresh random bytes. Absent only for pre-0.2 request payloads (seq=0 omitted).
   bytes ciphertext = 3; // AES-256-GCM ciphertext + 16-byte authentication tag.
 }
 

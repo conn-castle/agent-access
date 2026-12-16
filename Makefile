@@ -16,6 +16,8 @@ help:
 	@echo "  make check-apple  Run Apple static checks, Swift package tests, and Xcode tests"
 	@echo "  make check-e2e    Run cross-stack E2E tests (Swift client <-> real Go relay <-> real CLI)"
 	@echo "  make check-infra  Run CDK TypeScript tests and synth verification"
+	@echo "  make check-release         Check delivery workflow, scripts and policy"
+	@echo "  make check-compatibility   Exercise released binaries and current code over loopback"
 	@echo "  make check-web    Run static website and Cloudflare Pages Function tests"
 	@echo "  make fmt          Format Go source files"
 	@echo "  make lint         Run formatting check, go vet, and proto drift check"
@@ -94,3 +96,16 @@ run-relay:
 
 clean:
 	rm -rf bin/ dist/
+
+.PHONY: check-release check-compatibility
+check-release:
+	actionlint
+	shellcheck delivery/*.sh
+	python3 -B -m unittest discover -s delivery
+
+check-compatibility:
+	./delivery/compatibility.sh
+
+.PHONY: verify-release
+verify-release:
+	./delivery/verify.sh
