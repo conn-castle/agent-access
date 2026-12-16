@@ -102,7 +102,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.plan.outputs.plan }}
           MAINTENANCE: ${{ github.event_name != 'workflow_run' }}
-          PROMOTE: ${{ inputs.promote || github.event.schedule == '17 9 * * 1' }}
+          PROMOTE: ${{ inputs.promote || (github.event.schedule == '17 9 * * 1' && !fromJSON(needs.plan.outputs.plan).first) }}
           RETRY_UPLOAD: ${{ inputs.retry_upload }}
           FIRST_READERS: ${{ vars.FIRST_READERS }}
           BETA_GROUP: ${{ vars.BETA_GROUP }}
