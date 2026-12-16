@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -140,29 +139,71 @@ func randomSessionNonce(t *testing.T) []byte {
 	return b
 }
 
-func (a *simulatedApp) dialAppSession(t *testing.T, ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte) {
-	t.Helper()
+func (a *simulatedApp) tryDialAppSession(ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte, bool, error) {
 	u, err := url.Parse(a.baseURL)
 	if err != nil {
-		t.Fatalf("parse baseURL: %v", err)
+		return nil, nil, false, err
 	}
 	u.Scheme = "ws"
-	u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-	u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
+	u.Path = "/"
+	u.RawQuery = fmt.Sprintf("role=app&request_id=%s&attempt=%d", reqID, attempt)
 	conn, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + a.deviceToken}},
 	})
 	if err != nil {
-		t.Fatalf("dial app ws: %v", err)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, nil, false, err
 	}
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
-	hostNonce, err := base64.RawURLEncoding.DecodeString(resp.Header.Get(protocol.HostNonceHeader))
-	if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-		t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, err, len(hostNonce))
+	conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+
+	joinRaw, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}},
+	})
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
 	}
-	conn.SetReadLimit(4 * 1024 * 1024)
+	if err := conn.Write(ctx, websocket.MessageText, joinRaw); err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	msgType, data, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	if msgType != websocket.MessageText {
+		_ = conn.CloseNow()
+		return nil, nil, false, fmt.Errorf("expected text frame, got %v", msgType)
+	}
+	frame, err := protocol.DecodeRelaySocketFrame(data)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	if closed := frame.GetSocketClosed(); closed != nil && closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		return nil, nil, true, nil
+	}
+	joined := frame.GetAppSessionJoined()
+	if joined == nil || len(joined.HostNonce) != protocol.SessionNonceSize {
+		_ = conn.CloseNow()
+		return nil, nil, false, fmt.Errorf("expected AppSessionJoined with 32-byte host_nonce, got %+v", frame)
+	}
+	return conn, joined.HostNonce, false, nil
+}
+
+func (a *simulatedApp) dialAppSession(t *testing.T, ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte) {
+	t.Helper()
+	conn, hostNonce, offline, err := a.tryDialAppSession(ctx, reqID, attempt)
+	if err != nil || offline {
+		t.Fatalf("dial app ws failed: offline=%v err=%v", offline, err)
+	}
 	return conn, hostNonce
 }
 
@@ -173,12 +214,9 @@ func startLocalRelay(t *testing.T) (*httptest.Server, *relay.MemoryStore, *locke
 	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = true
-	cfg.TickInterval = 50 * time.Millisecond
 
 	srv := relay.NewServer(store, relay.RealClock{}, nil, logger, cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	go srv.RunScheduler(ctx)
-	t.Cleanup(cancel)
+	t.Cleanup(srv.Shutdown)
 
 	httpSrv := httptest.NewServer(srv.Handler())
 	t.Cleanup(httpSrv.Close)
@@ -275,26 +313,35 @@ func sendAppFrame(t *testing.T, ctx context.Context, conn *websocket.Conn, ciphe
 	if err != nil {
 		t.Fatalf("seal app frame: %v", err)
 	}
-	raw, err := proto.Marshal(wf)
+	encoded, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+	})
 	if err != nil {
-		t.Fatalf("marshal wire frame: %v", err)
+		t.Fatalf("encode socket frame: %v", err)
 	}
-	if err := conn.Write(ctx, websocket.MessageBinary, raw); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, encoded); err != nil {
 		t.Fatalf("write app frame: %v", err)
 	}
 }
 
 func readHostFrame(t *testing.T, ctx context.Context, conn *websocket.Conn, cipher *e2ee.SessionCipher) *pb.SessionFrame {
 	t.Helper()
-	_, data, err := conn.Read(ctx)
+	msgType, data, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read host frame: %v", err)
 	}
-	var wf pb.WireFrame
-	if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
-		t.Fatalf("unmarshal host wire frame: %v", err)
+	if msgType != websocket.MessageText {
+		t.Fatalf("expected text frame from host, got %v", msgType)
 	}
-	frame, err := cipher.Open(&wf)
+	sf, err := protocol.DecodeRelaySocketFrame(data)
+	if err != nil {
+		t.Fatalf("decode host socket frame: %v", err)
+	}
+	wf := sf.GetWireFrame()
+	if wf == nil {
+		t.Fatalf("expected WireFrame from host, got %+v", sf)
+	}
+	frame, err := cipher.Open(wf)
 	if err != nil {
 		t.Fatalf("open host frame: %v", err)
 	}
@@ -869,34 +916,20 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 	}
 	reqID := strings.TrimSpace(string(out))
 
-	// 1. Host offline: Ready succeeds (attempt 1), but dialing app session returns 503 and releases lock back to pending.
+	// 1. Host offline: Ready succeeds (attempt 1), AppSessionJoin receives ATTEMPT_ABORTED and releases lock back to pending.
 	var ready1 pb.ReadyResponse
 	if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &ready1); st != http.StatusOK || ready1.Request.Attempt != 1 {
 		t.Fatalf("ready attempt 1 status=%d rec=%+v", st, ready1.Request)
 	}
-	u, err := url.Parse(app.baseURL)
-	if err != nil {
-		t.Fatalf("parse baseURL: %v", err)
-	}
-	u.Scheme = "ws"
-	u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-	u.RawQuery = "attempt=1"
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, resp, dialErr := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-	})
-	if dialErr == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
-		status := 0
-		if resp != nil {
-			status = resp.StatusCode
-		}
-		t.Fatalf("expected 503 when host offline, got err=%v status=%d", dialErr, status)
+	if _, _, offline, err := app.tryDialAppSession(ctx, reqID, 1); err != nil || !offline {
+		t.Fatalf("expected ATTEMPT_ABORTED when host offline, got offline=%v err=%v", offline, err)
 	}
 	var afterOffline pb.AuthRequestRecord
 	if st := app.doProto(t, http.MethodGet, "/v1/requests/"+reqID, nil, &afterOffline); st != http.StatusOK || afterOffline.State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected request returned to pending after 503, got status=%d state=%v", st, afterOffline.State)
+		t.Fatalf("expected request returned to pending after host offline, got status=%d state=%v", st, afterOffline.State)
 	}
 
 	// 2. Start host helper now and retry Ready until host session is online.
@@ -928,25 +961,14 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 			continue
 		}
 		attempt = readyResp.Request.Attempt
-		u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
-		conn, r, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-		})
-		if err == nil {
-			if r != nil && r.Body != nil {
-				_ = r.Body.Close()
-			}
-			hn, decErr := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-			if decErr != nil || len(hn) != protocol.SessionNonceSize {
-				t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, decErr, len(hn))
-			}
-			conn.SetReadLimit(4 * 1024 * 1024)
+		conn, hn, offline, err := app.tryDialAppSession(ctx, reqID, attempt)
+		if err == nil && !offline {
 			appWS = conn
 			hostNonce = hn
 			break
 		}
-		if r == nil || r.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("unexpected dial error waiting for host helper: %v (resp=%+v)", err, r)
+		if err != nil {
+			t.Fatalf("unexpected dial error waiting for host helper: %v", err)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -1129,28 +1151,14 @@ func TestEndToEndCancelAndDenyKillActiveCommandGroup(t *testing.T) {
 					continue
 				}
 				attempt = readyResp.Request.Attempt
-				u, _ := url.Parse(app.baseURL)
-				u.Scheme = "ws"
-				u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-				u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
-				conn, r, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-					HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-				})
-				if err == nil {
-					if r != nil && r.Body != nil {
-						_ = r.Body.Close()
-					}
-					hn, decErr := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-					if decErr != nil || len(hn) != protocol.SessionNonceSize {
-						t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, decErr, len(hn))
-					}
-					conn.SetReadLimit(4 * 1024 * 1024)
+				conn, hn, offline, err := app.tryDialAppSession(ctx, reqID, attempt)
+				if err == nil && !offline {
 					appWS = conn
 					hostNonce = hn
 					break
 				}
-				if r == nil || r.StatusCode != http.StatusServiceUnavailable {
-					t.Fatalf("unexpected dial error: %v (resp=%+v)", err, r)
+				if err != nil {
+					t.Fatalf("unexpected dial error: %v", err)
 				}
 				time.Sleep(25 * time.Millisecond)
 			}

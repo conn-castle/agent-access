@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	DefaultRelayURL = "https://relay.agent-access.dev"
+	DefaultRelayURL = "https://api.agent-access.dev"
+	DefaultWSURL    = "wss://ws.agent-access.dev"
 	EnvConfigDir    = "AGENT_ACCESS_CONFIG_DIR"
 	EnvRelayURL     = "AGENT_ACCESS_RELAY_URL"
+	EnvWSURL        = "AGENT_ACCESS_WS_URL"
 )
 
 // HostConfig holds the host's persisted pairing identity and per-host E2EE key.

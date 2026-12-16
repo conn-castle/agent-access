@@ -24,11 +24,10 @@ private final class BillingMockRelayClient: RelayClientProtocol, @unchecked Send
     func updateAPNsToken(deviceID: String, apnsToken: String) async throws {}
     func listDevices() async throws -> Agentaccess_V1_ListDevicesResponse { Agentaccess_V1_ListDevicesResponse() }
     func revokeDeviceOrHost(id: String) async throws {}
-    func updateMacPresence(deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {}
     func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView { Agentaccess_V1_PairingSessionView() }
     func approvePairing(lookupID: String, request: Agentaccess_V1_PairingApproveRequest) async throws -> Agentaccess_V1_PairingApproveResponse { Agentaccess_V1_PairingApproveResponse() }
-    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse { Agentaccess_V1_ListRequestsResponse() }
-    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
+    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse { Agentaccess_V1_ListRequestsResponse() }
+    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
     func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse { Agentaccess_V1_ReadyResponse() }
     func snoozeRequest(id: String, durationSeconds: UInt32) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }
     func denyRequest(id: String, denyReason: Agentaccess_V1_SealedEnvelope?) async throws -> Agentaccess_V1_AuthRequestRecord { Agentaccess_V1_AuthRequestRecord() }

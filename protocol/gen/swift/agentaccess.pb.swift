@@ -281,7 +281,6 @@ public nonisolated enum Agentaccess_V1_MacPresenceStatus: SwiftProtobuf.Enum, Sw
   case onlineUnlocked // = 1
   case locked // = 2
   case sleeping // = 3
-  case offline // = 4
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -294,7 +293,6 @@ public nonisolated enum Agentaccess_V1_MacPresenceStatus: SwiftProtobuf.Enum, Sw
     case 1: self = .onlineUnlocked
     case 2: self = .locked
     case 3: self = .sleeping
-    case 4: self = .offline
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -305,7 +303,6 @@ public nonisolated enum Agentaccess_V1_MacPresenceStatus: SwiftProtobuf.Enum, Sw
     case .onlineUnlocked: return 1
     case .locked: return 2
     case .sleeping: return 3
-    case .offline: return 4
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -316,7 +313,49 @@ public nonisolated enum Agentaccess_V1_MacPresenceStatus: SwiftProtobuf.Enum, Sw
     .onlineUnlocked,
     .locked,
     .sleeping,
-    .offline,
+  ]
+
+}
+
+/// Application-level WebSocket close reason carried inside SocketClosed frames.
+public nonisolated enum Agentaccess_V1_SocketCloseReason: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case unspecified // = 0
+  case attemptAborted // = 1
+  case requestTerminal // = 2
+  case replaced // = 3
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .attemptAborted
+    case 2: self = .requestTerminal
+    case 3: self = .replaced
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .attemptAborted: return 1
+    case .requestTerminal: return 2
+    case .replaced: return 3
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Agentaccess_V1_SocketCloseReason] = [
+    .unspecified,
+    .attemptAborted,
+    .requestTerminal,
+    .replaced,
   ]
 
 }
@@ -916,6 +955,247 @@ public nonisolated struct Agentaccess_V1_WireFrame: Sendable {
   fileprivate var _envelope: Agentaccess_V1_EncryptedEnvelope? = nil
 }
 
+/// Pointer to an encrypted WireFrame stored in S3 when raw serialized size exceeds
+/// the inline WebSocket cap (20 KiB). CommandExited is always sent inline.
+public nonisolated struct Agentaccess_V1_WireFrameBlobRef: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var requestID: String = String()
+
+  public var attempt: UInt32 = 0
+
+  public var direction: Agentaccess_V1_FrameDirection = .unspecified
+
+  public var seq: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_SocketPing: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_SocketPong: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_SocketClosed: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var reason: Agentaccess_V1_SocketCloseReason = .unspecified
+
+  public var detail: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_HostSessionJoin: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Exact 32 bytes.
+  public var hostNonce: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_HostSessionJoined: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_AppSessionJoin: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_AppSessionJoined: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Exact 32 bytes.
+  public var hostNonce: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_MacPresenceUpdate: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var status: Agentaccess_V1_MacPresenceStatus = .unspecified
+
+  public var shownRequestIds: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Empty poke signaling Mac clients to fetch authoritative state via GET /v1/requests.
+public nonisolated struct Agentaccess_V1_RequestsChanged: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Canonical WebSocket envelope encoded as standard Base64 UTF-8 text frames.
+public nonisolated struct Agentaccess_V1_RelaySocketFrame: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var kind: Agentaccess_V1_RelaySocketFrame.OneOf_Kind? = nil
+
+  public var socketPing: Agentaccess_V1_SocketPing {
+    get {
+      if case .socketPing(let v)? = kind {return v}
+      return Agentaccess_V1_SocketPing()
+    }
+    set {kind = .socketPing(newValue)}
+  }
+
+  public var socketPong: Agentaccess_V1_SocketPong {
+    get {
+      if case .socketPong(let v)? = kind {return v}
+      return Agentaccess_V1_SocketPong()
+    }
+    set {kind = .socketPong(newValue)}
+  }
+
+  public var socketClosed: Agentaccess_V1_SocketClosed {
+    get {
+      if case .socketClosed(let v)? = kind {return v}
+      return Agentaccess_V1_SocketClosed()
+    }
+    set {kind = .socketClosed(newValue)}
+  }
+
+  public var wireFrame: Agentaccess_V1_WireFrame {
+    get {
+      if case .wireFrame(let v)? = kind {return v}
+      return Agentaccess_V1_WireFrame()
+    }
+    set {kind = .wireFrame(newValue)}
+  }
+
+  public var wireFrameBlobRef: Agentaccess_V1_WireFrameBlobRef {
+    get {
+      if case .wireFrameBlobRef(let v)? = kind {return v}
+      return Agentaccess_V1_WireFrameBlobRef()
+    }
+    set {kind = .wireFrameBlobRef(newValue)}
+  }
+
+  public var hostSessionJoin: Agentaccess_V1_HostSessionJoin {
+    get {
+      if case .hostSessionJoin(let v)? = kind {return v}
+      return Agentaccess_V1_HostSessionJoin()
+    }
+    set {kind = .hostSessionJoin(newValue)}
+  }
+
+  public var hostSessionJoined: Agentaccess_V1_HostSessionJoined {
+    get {
+      if case .hostSessionJoined(let v)? = kind {return v}
+      return Agentaccess_V1_HostSessionJoined()
+    }
+    set {kind = .hostSessionJoined(newValue)}
+  }
+
+  public var appSessionJoin: Agentaccess_V1_AppSessionJoin {
+    get {
+      if case .appSessionJoin(let v)? = kind {return v}
+      return Agentaccess_V1_AppSessionJoin()
+    }
+    set {kind = .appSessionJoin(newValue)}
+  }
+
+  public var appSessionJoined: Agentaccess_V1_AppSessionJoined {
+    get {
+      if case .appSessionJoined(let v)? = kind {return v}
+      return Agentaccess_V1_AppSessionJoined()
+    }
+    set {kind = .appSessionJoined(newValue)}
+  }
+
+  public var macPresenceUpdate: Agentaccess_V1_MacPresenceUpdate {
+    get {
+      if case .macPresenceUpdate(let v)? = kind {return v}
+      return Agentaccess_V1_MacPresenceUpdate()
+    }
+    set {kind = .macPresenceUpdate(newValue)}
+  }
+
+  public var requestsChanged: Agentaccess_V1_RequestsChanged {
+    get {
+      if case .requestsChanged(let v)? = kind {return v}
+      return Agentaccess_V1_RequestsChanged()
+    }
+    set {kind = .requestsChanged(newValue)}
+  }
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum OneOf_Kind: Equatable, Sendable {
+    case socketPing(Agentaccess_V1_SocketPing)
+    case socketPong(Agentaccess_V1_SocketPong)
+    case socketClosed(Agentaccess_V1_SocketClosed)
+    case wireFrame(Agentaccess_V1_WireFrame)
+    case wireFrameBlobRef(Agentaccess_V1_WireFrameBlobRef)
+    case hostSessionJoin(Agentaccess_V1_HostSessionJoin)
+    case hostSessionJoined(Agentaccess_V1_HostSessionJoined)
+    case appSessionJoin(Agentaccess_V1_AppSessionJoin)
+    case appSessionJoined(Agentaccess_V1_AppSessionJoined)
+    case macPresenceUpdate(Agentaccess_V1_MacPresenceUpdate)
+    case requestsChanged(Agentaccess_V1_RequestsChanged)
+
+  }
+
+  public init() {}
+}
+
 public nonisolated struct Agentaccess_V1_AuthRequestRecord: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1239,20 +1519,6 @@ public nonisolated struct Agentaccess_V1_ListDevicesResponse: Sendable {
   public init() {}
 }
 
-public nonisolated struct Agentaccess_V1_UpdatePresenceRequest: Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var status: Agentaccess_V1_MacPresenceStatus = .unspecified
-
-  public var shownRequestIds: [String] = []
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public init() {}
-}
-
 /// Host Pairing HTTP messages.
 public nonisolated struct Agentaccess_V1_PairingInitRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -1534,7 +1800,11 @@ nonisolated extension Agentaccess_V1_DevicePlatform: SwiftProtobuf._ProtoNamePro
 }
 
 nonisolated extension Agentaccess_V1_MacPresenceStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MAC_PRESENCE_STATUS_UNSPECIFIED\0\u{1}MAC_PRESENCE_STATUS_ONLINE_UNLOCKED\0\u{1}MAC_PRESENCE_STATUS_LOCKED\0\u{1}MAC_PRESENCE_STATUS_SLEEPING\0\u{1}MAC_PRESENCE_STATUS_OFFLINE\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MAC_PRESENCE_STATUS_UNSPECIFIED\0\u{1}MAC_PRESENCE_STATUS_ONLINE_UNLOCKED\0\u{1}MAC_PRESENCE_STATUS_LOCKED\0\u{1}MAC_PRESENCE_STATUS_SLEEPING\0")
+}
+
+nonisolated extension Agentaccess_V1_SocketCloseReason: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SOCKET_CLOSE_REASON_UNSPECIFIED\0\u{1}SOCKET_CLOSE_REASON_ATTEMPT_ABORTED\0\u{1}SOCKET_CLOSE_REASON_REQUEST_TERMINAL\0\u{1}SOCKET_CLOSE_REASON_REPLACED\0")
 }
 
 nonisolated extension Agentaccess_V1_ErrorResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
@@ -2692,6 +2962,496 @@ nonisolated extension Agentaccess_V1_WireFrame: SwiftProtobuf.Message, SwiftProt
   }
 }
 
+nonisolated extension Agentaccess_V1_WireFrameBlobRef: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WireFrameBlobRef"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{1}attempt\0\u{1}direction\0\u{1}seq\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.requestID) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.attempt) }()
+      case 3: try { try decoder.decodeSingularEnumField(value: &self.direction) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.seq) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.requestID.isEmpty {
+      try visitor.visitSingularStringField(value: self.requestID, fieldNumber: 1)
+    }
+    if self.attempt != 0 {
+      try visitor.visitSingularUInt32Field(value: self.attempt, fieldNumber: 2)
+    }
+    if self.direction != .unspecified {
+      try visitor.visitSingularEnumField(value: self.direction, fieldNumber: 3)
+    }
+    if self.seq != 0 {
+      try visitor.visitSingularUInt64Field(value: self.seq, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_WireFrameBlobRef, rhs: Agentaccess_V1_WireFrameBlobRef) -> Bool {
+    if lhs.requestID != rhs.requestID {return false}
+    if lhs.attempt != rhs.attempt {return false}
+    if lhs.direction != rhs.direction {return false}
+    if lhs.seq != rhs.seq {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_SocketPing: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SocketPing"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_SocketPing, rhs: Agentaccess_V1_SocketPing) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_SocketPong: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SocketPong"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_SocketPong, rhs: Agentaccess_V1_SocketPong) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_SocketClosed: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SocketClosed"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}reason\0\u{1}detail\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.reason) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.detail) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.reason != .unspecified {
+      try visitor.visitSingularEnumField(value: self.reason, fieldNumber: 1)
+    }
+    if !self.detail.isEmpty {
+      try visitor.visitSingularStringField(value: self.detail, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_SocketClosed, rhs: Agentaccess_V1_SocketClosed) -> Bool {
+    if lhs.reason != rhs.reason {return false}
+    if lhs.detail != rhs.detail {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_HostSessionJoin: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HostSessionJoin"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_nonce\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.hostNonce) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.hostNonce.isEmpty {
+      try visitor.visitSingularBytesField(value: self.hostNonce, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_HostSessionJoin, rhs: Agentaccess_V1_HostSessionJoin) -> Bool {
+    if lhs.hostNonce != rhs.hostNonce {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_HostSessionJoined: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HostSessionJoined"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_HostSessionJoined, rhs: Agentaccess_V1_HostSessionJoined) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_AppSessionJoin: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".AppSessionJoin"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_AppSessionJoin, rhs: Agentaccess_V1_AppSessionJoin) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_AppSessionJoined: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".AppSessionJoined"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_nonce\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.hostNonce) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.hostNonce.isEmpty {
+      try visitor.visitSingularBytesField(value: self.hostNonce, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_AppSessionJoined, rhs: Agentaccess_V1_AppSessionJoined) -> Bool {
+    if lhs.hostNonce != rhs.hostNonce {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_MacPresenceUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".MacPresenceUpdate"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}status\0\u{3}shown_request_ids\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.status) }()
+      case 2: try { try decoder.decodeRepeatedStringField(value: &self.shownRequestIds) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.status != .unspecified {
+      try visitor.visitSingularEnumField(value: self.status, fieldNumber: 1)
+    }
+    if !self.shownRequestIds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.shownRequestIds, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_MacPresenceUpdate, rhs: Agentaccess_V1_MacPresenceUpdate) -> Bool {
+    if lhs.status != rhs.status {return false}
+    if lhs.shownRequestIds != rhs.shownRequestIds {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_RequestsChanged: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".RequestsChanged"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_RequestsChanged, rhs: Agentaccess_V1_RequestsChanged) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_RelaySocketFrame: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".RelaySocketFrame"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}socket_ping\0\u{3}socket_pong\0\u{3}socket_closed\0\u{3}wire_frame\0\u{3}wire_frame_blob_ref\0\u{3}host_session_join\0\u{3}host_session_joined\0\u{3}app_session_join\0\u{3}app_session_joined\0\u{3}mac_presence_update\0\u{3}requests_changed\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try {
+        var v: Agentaccess_V1_SocketPing?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .socketPing(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .socketPing(v)
+        }
+      }()
+      case 2: try {
+        var v: Agentaccess_V1_SocketPong?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .socketPong(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .socketPong(v)
+        }
+      }()
+      case 3: try {
+        var v: Agentaccess_V1_SocketClosed?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .socketClosed(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .socketClosed(v)
+        }
+      }()
+      case 4: try {
+        var v: Agentaccess_V1_WireFrame?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .wireFrame(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .wireFrame(v)
+        }
+      }()
+      case 5: try {
+        var v: Agentaccess_V1_WireFrameBlobRef?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .wireFrameBlobRef(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .wireFrameBlobRef(v)
+        }
+      }()
+      case 6: try {
+        var v: Agentaccess_V1_HostSessionJoin?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .hostSessionJoin(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .hostSessionJoin(v)
+        }
+      }()
+      case 7: try {
+        var v: Agentaccess_V1_HostSessionJoined?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .hostSessionJoined(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .hostSessionJoined(v)
+        }
+      }()
+      case 8: try {
+        var v: Agentaccess_V1_AppSessionJoin?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .appSessionJoin(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .appSessionJoin(v)
+        }
+      }()
+      case 9: try {
+        var v: Agentaccess_V1_AppSessionJoined?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .appSessionJoined(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .appSessionJoined(v)
+        }
+      }()
+      case 10: try {
+        var v: Agentaccess_V1_MacPresenceUpdate?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .macPresenceUpdate(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .macPresenceUpdate(v)
+        }
+      }()
+      case 11: try {
+        var v: Agentaccess_V1_RequestsChanged?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .requestsChanged(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .requestsChanged(v)
+        }
+      }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    switch self.kind {
+    case .socketPing?: try {
+      guard case .socketPing(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    }()
+    case .socketPong?: try {
+      guard case .socketPong(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    }()
+    case .socketClosed?: try {
+      guard case .socketClosed(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    }()
+    case .wireFrame?: try {
+      guard case .wireFrame(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    }()
+    case .wireFrameBlobRef?: try {
+      guard case .wireFrameBlobRef(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    }()
+    case .hostSessionJoin?: try {
+      guard case .hostSessionJoin(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    }()
+    case .hostSessionJoined?: try {
+      guard case .hostSessionJoined(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    }()
+    case .appSessionJoin?: try {
+      guard case .appSessionJoin(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    }()
+    case .appSessionJoined?: try {
+      guard case .appSessionJoined(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
+    }()
+    case .macPresenceUpdate?: try {
+      guard case .macPresenceUpdate(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
+    }()
+    case .requestsChanged?: try {
+      guard case .requestsChanged(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
+    }()
+    case nil: break
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_RelaySocketFrame, rhs: Agentaccess_V1_RelaySocketFrame) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AuthRequestRecord"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0")
@@ -3306,41 +4066,6 @@ nonisolated extension Agentaccess_V1_ListDevicesResponse: SwiftProtobuf.Message,
   public static func ==(lhs: Agentaccess_V1_ListDevicesResponse, rhs: Agentaccess_V1_ListDevicesResponse) -> Bool {
     if lhs.devices != rhs.devices {return false}
     if lhs.hosts != rhs.hosts {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
-nonisolated extension Agentaccess_V1_UpdatePresenceRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".UpdatePresenceRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}status\0\u{3}shown_request_ids\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularEnumField(value: &self.status) }()
-      case 2: try { try decoder.decodeRepeatedStringField(value: &self.shownRequestIds) }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if self.status != .unspecified {
-      try visitor.visitSingularEnumField(value: self.status, fieldNumber: 1)
-    }
-    if !self.shownRequestIds.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.shownRequestIds, fieldNumber: 2)
-    }
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: Agentaccess_V1_UpdatePresenceRequest, rhs: Agentaccess_V1_UpdatePresenceRequest) -> Bool {
-    if lhs.status != rhs.status {return false}
-    if lhs.shownRequestIds != rhs.shownRequestIds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -17,7 +17,96 @@ var (
 	ErrInvalidState      = errors.New("invalid state transition")
 	ErrConflict          = errors.New("conflict")
 	ErrExpired           = protocol.ErrExpired
+	ErrHostOffline       = errors.New("host offline")
 )
+
+// WSRole identifies the authenticated role of a WebSocket connection.
+type WSRole string
+
+const (
+	WSRoleMac  WSRole = "mac"
+	WSRoleHost WSRole = "host"
+	WSRoleApp  WSRole = "app"
+)
+
+// WSConnRecord stores authenticated WebSocket routing metadata written on $connect.
+type WSConnRecord struct {
+	ConnID    string
+	Role      WSRole
+	UserID    string
+	DeviceID  string
+	HostID    string
+	RequestID string
+	Attempt   uint32
+	ExpiresAt time.Time
+}
+
+// WSMacRecord stores an active parked macOS WebSocket connection and presence state.
+type WSMacRecord struct {
+	UserID    string
+	DeviceID  string
+	ConnID    string
+	Status    pb.MacPresenceStatus
+	ExpiresAt time.Time
+}
+
+// APNsJWTRecord stores the shared APNs ES256 provider JWT cached across Lambda instances.
+type APNsJWTRecord struct {
+	JWT      string
+	IssuedAt time.Time
+}
+
+// RequestMeta wraps AuthRequestRecord with relay-only session bindings and
+// delivery/timer state folded onto the REQUEST item (PK=REQ#<id>, SK=META).
+type RequestMeta struct {
+	Record *pb.AuthRequestRecord
+
+	HostConnID        string
+	HostNonce         []byte
+	AppConnID         string
+	AppAttempt        uint32
+	AttemptLeaseUntil int64 // unix seconds; 0 = none
+
+	MacNotifiedAt   int64 // unix seconds; 0 = not notified
+	MacAcked        bool
+	MobileEscalated bool
+	MacGraceUntil   int64 // unix seconds; 0 = none
+	APNsRetryAt     int64 // unix seconds; 0 = none
+	ScheduledFireAt int64 // unix seconds; 0 = none
+}
+
+// BindHostResult reports the atomic outcome of HostSessionJoin.
+type BindHostResult struct {
+	Meta            *RequestMeta
+	OldHostConnID   string
+	OldAppConnID    string
+	ReleasedAttempt uint32
+	WasTerminal     bool
+}
+
+// UnbindHostResult reports the atomic outcome of a host WebSocket disconnect/410.
+type UnbindHostResult struct {
+	Unbound         bool
+	Meta            *RequestMeta
+	OldAppConnID    string
+	ReleasedAttempt uint32
+}
+
+// BindAppResult reports the atomic outcome of AppSessionJoin.
+type BindAppResult struct {
+	Meta         *RequestMeta
+	HostNonce    []byte
+	HostConnID   string
+	OldAppConnID string
+}
+
+// UnbindAppResult reports the atomic outcome of an app WebSocket disconnect/410.
+type UnbindAppResult struct {
+	Unbound         bool
+	Meta            *RequestMeta
+	HostConnID      string
+	ReleasedAttempt uint32
+}
 
 type PrincipalKind int
 
@@ -133,19 +222,47 @@ type Store interface {
 
 	CreateRequest(ctx context.Context, rec *pb.AuthRequestRecord) error
 	GetRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
+	GetRequestMeta(ctx context.Context, requestID string) (*RequestMeta, error)
 	ListActiveRequests(ctx context.Context, userID string, now time.Time) ([]*pb.AuthRequestRecord, error)
-	ListAllNonTerminalRequests(ctx context.Context, now time.Time) ([]*pb.AuthRequestRecord, error)
-	TryAcquireReadyLock(ctx context.Context, userID, requestID, deviceID string, now time.Time) (*pb.AuthRequestRecord, error)
-	ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error)
-	ReadyAt(ctx context.Context, requestID string) (time.Time, bool, error)
+	ListActiveRequestMetas(ctx context.Context, userID string) ([]*RequestMeta, error)
+	TryAcquireReadyLock(ctx context.Context, userID, requestID, deviceID string, leaseUntil, now time.Time) (*pb.AuthRequestRecord, error)
+	ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error)
+	ReleaseExpiredAttemptLease(ctx context.Context, requestID string, attempt uint32, evalTime time.Time) (*RequestMeta, bool, error)
 	CompleteRequest(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error)
-	SnoozeRequest(ctx context.Context, userID, requestID string, triggerAt, escalateAt, now time.Time) (*pb.AuthRequestRecord, error)
+	SnoozeRequest(ctx context.Context, userID, requestID string, triggerAt, escalateAt, now time.Time) (*pb.AuthRequestRecord, bool, error)
 	ResumeSnoozedRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
 	// DenyRequest atomically transitions a request to DENIED and stores the
 	// optional opaque encrypted deny reason (nil for a denial without a reason).
 	DenyRequest(ctx context.Context, userID, requestID string, denyReason *pb.SealedEnvelope, now time.Time) (*pb.AuthRequestRecord, error)
 	CancelRequest(ctx context.Context, userID, hostID, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
 	ExpireRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
+
+	// Folded live-session binding & delivery/timer mutations on REQUEST.
+	BindHostSession(ctx context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error)
+	UnbindHostSession(ctx context.Context, requestID, deadConnID string, now time.Time) (*UnbindHostResult, error)
+	BindAppSession(ctx context.Context, requestID, userID, deviceID, connID string, attempt uint32, leaseUntil, now time.Time) (*BindAppResult, error)
+	RenewAppLease(ctx context.Context, requestID, connID string, attempt uint32, leaseUntil, now time.Time) (*RequestMeta, bool, error)
+	UnbindAppSession(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, now time.Time) (*UnbindAppResult, error)
+
+	MarkRequestMacNotified(ctx context.Context, requestID string, notifiedAt int64) (bool, error)
+	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)
+	SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error)
+	MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error)
+	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error)
+	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error
+
+	// WebSocket connection, parked Mac presence, and shared APNs JWT cache.
+	PutWSConn(ctx context.Context, conn *WSConnRecord) error
+	GetWSConn(ctx context.Context, connID string) (*WSConnRecord, error)
+	DeleteWSConn(ctx context.Context, connID string) error
+
+	PutWSMac(ctx context.Context, mac *WSMacRecord) error
+	ListWSMacs(ctx context.Context, userID string, now time.Time) ([]*WSMacRecord, error)
+	DeleteWSMac(ctx context.Context, userID, deviceID, connID string) error
+	DeleteWSMacsByDevice(ctx context.Context, userID, deviceID string) ([]*WSMacRecord, error)
+
+	GetAPNsJWT(ctx context.Context) (*APNsJWTRecord, error)
+	PutAPNsJWT(ctx context.Context, prevIssuedAt time.Time, rec *APNsJWTRecord) (bool, error)
 }
 
 func cloneChain(c *EntitlementChain) *EntitlementChain {

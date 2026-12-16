@@ -127,6 +127,9 @@ jobs:
     steps:
       - *checkout
       - *python
+      - &go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with: {go-version-file: go.mod}
       - *guard
       - &infra
         name: Verify applied relay infrastructure
@@ -167,8 +170,7 @@ jobs:
       - *checkout
       - *python
       - *infra
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
-        with: {go-version-file: go.mod}
+      - *go
       - name: Recheck published readers and deployed boundary before signing
         run: make check-compatibility RELEASED_TAG="$PREVIOUS" REQUIRE_READERS=1
         timeout-minutes: 15
@@ -250,6 +252,7 @@ jobs:
     steps:
       - *checkout
       - *python
+      - *go
       - *guard
       - *infra
       - *aws

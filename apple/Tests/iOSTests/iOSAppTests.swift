@@ -103,7 +103,6 @@ private final class TestRelayClient: RelayClientProtocol, @unchecked Sendable {
     }
 
     func revokeDeviceOrHost(id: String) async throws {}
-    func updateMacPresence(deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {}
 
     func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView {
         throw RelayClientError.notFound("unused")
@@ -113,11 +112,11 @@ private final class TestRelayClient: RelayClientProtocol, @unchecked Sendable {
         throw RelayClientError.notFound("unused")
     }
 
-    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
-        try await listRequestsHandler(waitSeconds)
+    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
+        try await listRequestsHandler(nil)
     }
 
-    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
+    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
         throw RelayClientError.notFound("unused")
     }
 

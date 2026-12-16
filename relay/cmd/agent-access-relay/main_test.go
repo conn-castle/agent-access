@@ -359,34 +359,4 @@ func TestBuildRelayRuntime(t *testing.T) {
 			t.Fatalf("expected default addr, got %q", got)
 		}
 	})
-
-	t.Run("ws_keepalive_env_overrides_and_validation", func(t *testing.T) {
-		ctx := context.Background()
-		rt, err := buildRelayRuntime(ctx, true, mapEnv(map[string]string{
-			"RELAY_WS_KEEPALIVE_INTERVAL": "1s",
-			"RELAY_WS_KEEPALIVE_TIMEOUT":  "5s",
-		}), logger, nil)
-		if err != nil {
-			t.Fatalf("expected valid ws keepalive env overrides to succeed, got %v", err)
-		}
-		if rt.cfg.WSKeepaliveInterval != time.Second {
-			t.Fatalf("WSKeepaliveInterval = %v, want 1s", rt.cfg.WSKeepaliveInterval)
-		}
-		if rt.cfg.WSKeepaliveTimeout != 5*time.Second {
-			t.Fatalf("WSKeepaliveTimeout = %v, want 5s", rt.cfg.WSKeepaliveTimeout)
-		}
-
-		for _, env := range []map[string]string{
-			{"RELAY_WS_KEEPALIVE_INTERVAL": "bogus"},
-			{"RELAY_WS_KEEPALIVE_INTERVAL": "0s"},
-			{"RELAY_WS_KEEPALIVE_INTERVAL": "-1s"},
-			{"RELAY_WS_KEEPALIVE_TIMEOUT": "not-a-duration"},
-			{"RELAY_WS_KEEPALIVE_TIMEOUT": "0"},
-			{"RELAY_WS_KEEPALIVE_TIMEOUT": "-500ms"},
-		} {
-			if _, err := buildRelayRuntime(ctx, true, mapEnv(env), logger, nil); err == nil {
-				t.Fatalf("expected startup failure for invalid ws keepalive env %+v", env)
-			}
-		}
-	})
 }

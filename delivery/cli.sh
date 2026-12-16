@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-url=https://relay.agent-access.dev
+url=https://api.agent-access.dev
 case "$1" in
   prepare)
     python3 delivery/plan.py guard

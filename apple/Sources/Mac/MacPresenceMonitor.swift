@@ -4,12 +4,19 @@ import AppKit
 import Foundation
 import Observation
 
+/// Maintains the macOS app's single parked `mac` WebSocket (`?role=mac`),
+/// reporting lock/sleep/wake state and coalesced shown-acks via
+/// `MacPresenceUpdate`, reconciling requests on `RequestsChanged` pokes and
+/// 5-minute `SocketPing` ticks, and proactively cycling the socket at 105 minutes.
 @MainActor
 @Observable
 public final class MacPresenceMonitor {
     public static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
     public static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
-    public static let defaultLeaseRenewalInterval: Duration = .seconds(30)
+    public static let defaultKeepaliveInterval: Duration = .seconds(5 * 60)
+    public static let defaultPingTimeout: Duration = .seconds(15)
+    public static let defaultProactiveReconnectInterval: Duration = .seconds(105 * 60)
+    public static let defaultProactiveReconnectJitter: Duration = .seconds(120)
     public static let defaultAckCoalesceDelay: Duration = .milliseconds(100)
 
     public private(set) var currentStatus: Agentaccess_V1_MacPresenceStatus = .onlineUnlocked
@@ -17,28 +24,32 @@ public final class MacPresenceMonitor {
     public private(set) var displayedRequestIDs: Set<String> = []
     public private(set) var lastReportedStatus: Agentaccess_V1_MacPresenceStatus?
     public private(set) var lastReportedAt: Date?
+    public private(set) var isSocketConnected: Bool = false
 
     private let isSignedIn: @MainActor () -> Bool
-    private let pendingRequestIDs: @MainActor () -> [String]
-    private let sendPresence: @MainActor (Agentaccess_V1_MacPresenceStatus, [String]) async throws -> Void
+    private let connectSocket: @MainActor () async throws -> MacPresenceSocket
+    private let onReconcileRequests: @MainActor () async -> Void
     private let workspaceCenter: NotificationCenter
     private let distributedCenter: NotificationCenter
     private let appCenter: NotificationCenter
-    private let leaseRenewalInterval: Duration
+    private let keepaliveInterval: Duration
+    private let pingTimeout: Duration
+    private let proactiveReconnectInterval: Duration
+    private let proactiveReconnectJitter: Duration
     private let ackCoalesceDelay: Duration
     private let clock: @Sendable () -> Date
 
     private var isScreenLocked = false
     private var isSleeping = false
     private var isTerminating = false
-    private var hasReportedOfflineForTermination = false
     private var isMonitoring = false
 
     private var workspaceTokens: [NSObjectProtocol] = []
     private var distributedTokens: [NSObjectProtocol] = []
     private var appTokens: [NSObjectProtocol] = []
 
-    private var leaseTask: Task<Void, Never>?
+    private var activeSocket: MacPresenceSocket?
+    private var connectionLoopTask: Task<Void, Never>?
     private var scheduledAckTask: Task<Void, Never>?
 
     public convenience init(
@@ -46,24 +57,43 @@ public final class MacPresenceMonitor {
         workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         distributedCenter: NotificationCenter = DistributedNotificationCenter.default(),
         appCenter: NotificationCenter = .default,
-        leaseRenewalInterval: Duration = defaultLeaseRenewalInterval,
+        keepaliveInterval: Duration = defaultKeepaliveInterval,
+        pingTimeout: Duration = defaultPingTimeout,
+        proactiveReconnectInterval: Duration = defaultProactiveReconnectInterval,
+        proactiveReconnectJitter: Duration = defaultProactiveReconnectJitter,
         ackCoalesceDelay: Duration = defaultAckCoalesceDelay,
         clock: @escaping @Sendable () -> Date = Date.init
     ) {
         self.init(
             isSignedIn: { coordinator.isSignedIn },
-            pendingRequestIDs: {
-                coordinator.requests
-                    .filter { $0.state == .pending || $0.state == .inProgress }
-                    .map(\.id)
+            connectSocket: {
+                try await coordinator.connectMacPresenceSocket()
             },
-            sendPresence: { status, shownIDs in
-                try await coordinator.updateMacPresence(status: status, shownRequestIDs: shownIDs)
+            onReconcileRequests: {
+                guard coordinator.isSignedIn else { return }
+                if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
+                    await coordinator.retryAccountKeySync()
+                    if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
+                        return
+                    }
+                }
+                do {
+                    try await coordinator.refreshRequests()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    DiagnosticLog.warning("mac.presence", "reconcile_requests_error", fields: [
+                        "error": error.localizedDescription,
+                    ])
+                }
             },
             workspaceCenter: workspaceCenter,
             distributedCenter: distributedCenter,
             appCenter: appCenter,
-            leaseRenewalInterval: leaseRenewalInterval,
+            keepaliveInterval: keepaliveInterval,
+            pingTimeout: pingTimeout,
+            proactiveReconnectInterval: proactiveReconnectInterval,
+            proactiveReconnectJitter: proactiveReconnectJitter,
             ackCoalesceDelay: ackCoalesceDelay,
             clock: clock
         )
@@ -71,22 +101,28 @@ public final class MacPresenceMonitor {
 
     public init(
         isSignedIn: @escaping @MainActor () -> Bool,
-        pendingRequestIDs: @escaping @MainActor () -> [String],
-        sendPresence: @escaping @MainActor (Agentaccess_V1_MacPresenceStatus, [String]) async throws -> Void,
+        connectSocket: @escaping @MainActor () async throws -> MacPresenceSocket,
+        onReconcileRequests: @escaping @MainActor () async -> Void,
         workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         distributedCenter: NotificationCenter = DistributedNotificationCenter.default(),
         appCenter: NotificationCenter = .default,
-        leaseRenewalInterval: Duration = defaultLeaseRenewalInterval,
+        keepaliveInterval: Duration = defaultKeepaliveInterval,
+        pingTimeout: Duration = defaultPingTimeout,
+        proactiveReconnectInterval: Duration = defaultProactiveReconnectInterval,
+        proactiveReconnectJitter: Duration = defaultProactiveReconnectJitter,
         ackCoalesceDelay: Duration = defaultAckCoalesceDelay,
         clock: @escaping @Sendable () -> Date = Date.init
     ) {
         self.isSignedIn = isSignedIn
-        self.pendingRequestIDs = pendingRequestIDs
-        self.sendPresence = sendPresence
+        self.connectSocket = connectSocket
+        self.onReconcileRequests = onReconcileRequests
         self.workspaceCenter = workspaceCenter
         self.distributedCenter = distributedCenter
         self.appCenter = appCenter
-        self.leaseRenewalInterval = leaseRenewalInterval
+        self.keepaliveInterval = keepaliveInterval
+        self.pingTimeout = pingTimeout
+        self.proactiveReconnectInterval = proactiveReconnectInterval
+        self.proactiveReconnectJitter = proactiveReconnectJitter
         self.ackCoalesceDelay = ackCoalesceDelay
         self.clock = clock
     }
@@ -94,17 +130,9 @@ public final class MacPresenceMonitor {
     public func startMonitoring() {
         guard !isMonitoring else { return }
         isMonitoring = true
-
+        isTerminating = false
         registerObservers()
-        startLeaseRenewalLoop()
-
-        if isSignedIn() {
-            let status = currentStatus
-            let toAck = status == .onlineUnlocked ? unacknowledgedDisplayedIDs() : []
-            Task { [weak self] in
-                await self?.dispatchPresence(status: status, shownRequestIDs: toAck)
-            }
-        }
+        updateConnectionLifecycle()
     }
 
     public func stopMonitoring() {
@@ -126,10 +154,30 @@ public final class MacPresenceMonitor {
         }
         appTokens.removeAll()
 
-        leaseTask?.cancel()
-        leaseTask = nil
-        scheduledAckTask?.cancel()
-        scheduledAckTask = nil
+        disconnectSocket(reason: "monitoring stopped")
+    }
+
+    /// Re-evaluates whether the parked `mac` WS should be running based on sign-in state.
+    public func updateConnectionLifecycle() {
+        guard isMonitoring, !isTerminating, isSignedIn() else {
+            disconnectSocket(reason: "signed out")
+            return
+        }
+        if connectionLoopTask == nil {
+            startConnectionLoop()
+        }
+    }
+
+    /// Forces a clean reconcile + reconnect (e.g., after macOS wake or foreground activation).
+    public func handleWakeOrActivation() {
+        guard isMonitoring, !isTerminating, isSignedIn() else { return }
+        if activeSocket == nil {
+            updateConnectionLifecycle()
+        } else {
+            Task { @MainActor [weak self] in
+                await self?.onReconcileRequests()
+            }
+        }
     }
 
     public func syncPendingRequests(_ requests: [DecryptedRequest]) {
@@ -149,10 +197,8 @@ public final class MacPresenceMonitor {
         guard currentStatus == .onlineUnlocked, isSignedIn() else {
             return
         }
-
         let unacked = unacknowledgedDisplayedIDs()
         guard !unacked.isEmpty else { return }
-
         scheduleAcknowledgment()
     }
 
@@ -165,88 +211,47 @@ public final class MacPresenceMonitor {
         await dispatchPresence(status: .onlineUnlocked, shownRequestIDs: unacked)
     }
 
-    public func reportOfflineForTermination(timeout: Duration = .seconds(2)) async {
+    /// Cleanly disconnects the parked Mac WebSocket on app termination so the relay
+    /// observes `$disconnect` without any legacy `.offline` HTTP request.
+    public func disconnectForTermination() {
         isTerminating = true
-        currentStatus = .offline
-        scheduledAckTask?.cancel()
-        scheduledAckTask = nil
-        leaseTask?.cancel()
-        leaseTask = nil
-
-        guard isSignedIn() else {
-            hasReportedOfflineForTermination = true
-            return
-        }
-
-        let reportTask = Task { @MainActor [weak self] () -> Bool in
-            guard let self else { return false }
-            await self.dispatchPresence(status: .offline, shownRequestIDs: [])
-            return self.lastReportedStatus == .offline
-        }
-        let completed = await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await reportTask.value
-            }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return false
-            }
-            let firstResult = await group.next() ?? false
-            reportTask.cancel()
-            group.cancelAll()
-            return firstResult
-        }
-        hasReportedOfflineForTermination = completed
+        disconnectSocket(reason: "app terminating")
     }
 
     public func reportCurrentStatusIfSignedIn() async {
-        guard isSignedIn() else { return }
+        updateConnectionLifecycle()
+        guard isSignedIn(), !isTerminating else { return }
         let status = currentStatus
         let toAck = status == .onlineUnlocked ? unacknowledgedDisplayedIDs() : []
         await dispatchPresence(status: status, shownRequestIDs: toAck)
     }
 
-    public func renewLeaseNow() async {
-        // Keep the relay's 45s Mac presence lease warm whenever the Mac is
-        // signed in and unlocked—even with zero pending requests—so the next
-        // incoming request routes Mac-first instead of escalating immediately.
-        guard isSignedIn(), currentStatus == .onlineUnlocked else { return }
-        let toAck = unacknowledgedDisplayedIDs()
-        await dispatchPresence(status: .onlineUnlocked, shownRequestIDs: toAck)
-    }
-
     // MARK: - Notification Observers
 
     private func registerObservers() {
-        let lockNames: [Notification.Name] = [
-            NSWorkspace.sessionDidResignActiveNotification,
-        ]
-        for name in lockNames {
-            let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleScreenLocked()
-                }
+        let lockToken = workspaceCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleScreenLocked()
             }
-            workspaceTokens.append(token)
         }
+        workspaceTokens.append(lockToken)
 
-        let unlockWorkspaceNames: [Notification.Name] = [
-            NSWorkspace.sessionDidBecomeActiveNotification,
-        ]
-        for name in unlockWorkspaceNames {
-            let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleScreenUnlocked()
-                }
+        let unlockToken = workspaceCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleScreenUnlocked()
             }
-            workspaceTokens.append(token)
         }
+        workspaceTokens.append(unlockToken)
 
-        let sleepNames: [Notification.Name] = [
-            NSWorkspace.screensDidSleepNotification,
-            NSWorkspace.willSleepNotification,
-        ]
-        for name in sleepNames {
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.handleSleep()
@@ -255,11 +260,7 @@ public final class MacPresenceMonitor {
             workspaceTokens.append(token)
         }
 
-        let wakeNames: [Notification.Name] = [
-            NSWorkspace.screensDidWakeNotification,
-            NSWorkspace.didWakeNotification,
-        ]
-        for name in wakeNames {
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
             let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.handleWake()
@@ -323,24 +324,16 @@ public final class MacPresenceMonitor {
     public func handleWake() {
         isSleeping = false
         updateEffectiveStatus()
+        handleWakeOrActivation()
     }
 
     public func handleWillTerminate() {
-        isTerminating = true
-        if hasReportedOfflineForTermination {
-            currentStatus = .offline
-            scheduledAckTask?.cancel()
-            scheduledAckTask = nil
-            return
-        }
-        updateEffectiveStatus()
+        disconnectForTermination()
     }
 
     private func updateEffectiveStatus() {
         let nextStatus: Agentaccess_V1_MacPresenceStatus
-        if isTerminating {
-            nextStatus = .offline
-        } else if isSleeping {
+        if isSleeping {
             nextStatus = .sleeping
         } else if isScreenLocked {
             nextStatus = .locked
@@ -356,8 +349,7 @@ public final class MacPresenceMonitor {
             scheduledAckTask = nil
         }
 
-        guard changed || nextStatus == .offline else { return }
-        guard isSignedIn() else { return }
+        guard changed, !isTerminating, isSignedIn() else { return }
 
         let toAck = nextStatus == .onlineUnlocked ? unacknowledgedDisplayedIDs() : []
         Task { [weak self] in
@@ -365,19 +357,166 @@ public final class MacPresenceMonitor {
         }
     }
 
-    // MARK: - Lease & Ack Scheduling
+    // MARK: - Parked WebSocket Lifecycle
 
-    private func startLeaseRenewalLoop() {
-        leaseTask?.cancel()
-        let interval = leaseRenewalInterval
-        leaseTask = Task { [weak self] in
+    private func disconnectSocket(reason: String) {
+        scheduledAckTask?.cancel()
+        scheduledAckTask = nil
+        connectionLoopTask?.cancel()
+        connectionLoopTask = nil
+        activeSocket?.close(reason: reason)
+        activeSocket = nil
+        isSocketConnected = false
+    }
+
+    private func startConnectionLoop() {
+        connectionLoopTask?.cancel()
+        connectionLoopTask = Task { @MainActor [weak self] in
+            var backoffSeconds: Double = 1
             while !Task.isCancelled {
-                try? await Task.sleep(for: interval)
-                guard !Task.isCancelled else { return }
-                await self?.renewLeaseNow()
+                guard let self, self.isMonitoring, !self.isTerminating, self.isSignedIn() else {
+                    return
+                }
+                let socket: MacPresenceSocket
+                do {
+                    socket = try await self.connectSocket()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    DiagnosticLog.warning("mac.presence", "ws_connect_failed", fields: [
+                        "error": error.localizedDescription,
+                        "backoff_s": "\(Int(backoffSeconds))",
+                    ])
+                    try? await Task.sleep(for: .seconds(backoffSeconds))
+                    backoffSeconds = min(backoffSeconds * 2, 30)
+                    continue
+                }
+
+                guard !Task.isCancelled, self.isMonitoring, !self.isTerminating, self.isSignedIn() else {
+                    socket.close(reason: "cancelled")
+                    return
+                }
+
+                self.activeSocket = socket
+                self.isSocketConnected = true
+                backoffSeconds = 1
+
+                // Register presence via first $default frame and reconcile authoritative list.
+                let initialStatus = self.currentStatus
+                let initialAck = initialStatus == .onlineUnlocked ? self.unacknowledgedDisplayedIDs() : []
+                do {
+                    try await socket.sendPresence(status: initialStatus, shownRequestIDs: initialAck)
+                    self.recordPresenceDelivered(status: initialStatus, shownRequestIDs: initialAck)
+                } catch is CancellationError {
+                    socket.close(reason: "cancelled")
+                    return
+                } catch {
+                    DiagnosticLog.warning("mac.presence", "initial_presence_failed", fields: [
+                        "error": error.localizedDescription,
+                    ])
+                    socket.close(reason: "initial presence failed")
+                    self.activeSocket = nil
+                    self.isSocketConnected = false
+                    try? await Task.sleep(for: .seconds(backoffSeconds))
+                    backoffSeconds = min(backoffSeconds * 2, 30)
+                    continue
+                }
+
+                await self.onReconcileRequests()
+
+                // Run receive loop, 5-min ping + reconcile tick, and 105-min proactive reconnect.
+                let shouldStop = await self.runSocketSession(socket: socket)
+                socket.close(reason: "reconnecting")
+                if self.activeSocket as AnyObject? === socket as AnyObject? {
+                    self.activeSocket = nil
+                    self.isSocketConnected = false
+                }
+                if shouldStop || Task.isCancelled || !self.isMonitoring || self.isTerminating || !self.isSignedIn() {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }
+
+    private func runSocketSession(socket: MacPresenceSocket) async -> Bool {
+        let keepalive = self.keepaliveInterval
+        let pingTimeout = self.pingTimeout
+        let proactiveBase = self.proactiveReconnectInterval
+        let proactiveJitter = self.proactiveReconnectJitter
+
+        let keepaliveTask = Task { @MainActor [weak self] in
+            guard keepalive > .zero else { return }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: keepalive)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                do {
+                    _ = try await socket.ping(timeout: pingTimeout)
+                    await self.onReconcileRequests()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    DiagnosticLog.warning("mac.presence", "ws_ping_failed", fields: [
+                        "error": error.localizedDescription,
+                    ])
+                    socket.close(reason: "keepalive ping failed")
+                    return
+                }
+            }
+        }
+
+        let proactiveTask = Task {
+            guard proactiveBase > .zero else { return }
+            let jitterSec = max(0, Double(proactiveJitter.components.seconds))
+            let extra = jitterSec > 0 ? Double.random(in: 0..<jitterSec) : 0
+            do {
+                try await Task.sleep(for: proactiveBase + .seconds(extra))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            DiagnosticLog.info("mac.presence", "ws_proactive_reconnect")
+            socket.close(reason: "proactive reconnect")
+        }
+
+        defer {
+            keepaliveTask.cancel()
+            proactiveTask.cancel()
+        }
+
+        while !Task.isCancelled {
+            do {
+                let event = try await socket.receive()
+                switch event {
+                case .requestsChanged:
+                    await self.onReconcileRequests()
+                case .socketClosed(let reason, let detail):
+                    DiagnosticLog.info("mac.presence", "ws_socket_closed", fields: [
+                        "reason": "\(reason)",
+                        "detail": detail,
+                    ])
+                    if reason == .requestTerminal && detail.lowercased().contains("revoked") {
+                        return true
+                    }
+                    return false
+                }
+            } catch is CancellationError {
+                return Task.isCancelled
+            } catch {
+                DiagnosticLog.info("mac.presence", "ws_receive_ended", fields: [
+                    "error": error.localizedDescription,
+                ])
+                return false
+            }
+        }
+        return true
+    }
+
+    // MARK: - Ack Coalescing & Dispatch
 
     private func scheduleAcknowledgment() {
         scheduledAckTask?.cancel()
@@ -404,16 +543,28 @@ public final class MacPresenceMonitor {
         status: Agentaccess_V1_MacPresenceStatus,
         shownRequestIDs: [String]
     ) async {
-        guard isSignedIn() else { return }
+        guard isSignedIn(), !isTerminating else { return }
+        guard let socket = activeSocket else { return }
         do {
-            try await sendPresence(status, shownRequestIDs)
-            lastReportedStatus = status
-            lastReportedAt = clock()
-            if status == .onlineUnlocked && !shownRequestIDs.isEmpty {
-                acknowledgedRequestIDs.formUnion(shownRequestIDs)
-            }
+            try await socket.sendPresence(status: status, shownRequestIDs: shownRequestIDs)
+            recordPresenceDelivered(status: status, shownRequestIDs: shownRequestIDs)
+        } catch is CancellationError {
+            return
         } catch {
-            // Presence is best-effort; relay lease timeout serves as fail-safe fallback.
+            DiagnosticLog.warning("mac.presence", "presence_send_failed", fields: [
+                "error": error.localizedDescription,
+            ])
+        }
+    }
+
+    private func recordPresenceDelivered(
+        status: Agentaccess_V1_MacPresenceStatus,
+        shownRequestIDs: [String]
+    ) {
+        lastReportedStatus = status
+        lastReportedAt = clock()
+        if status == .onlineUnlocked && !shownRequestIDs.isEmpty {
+            acknowledgedRequestIDs.formUnion(shownRequestIDs)
         }
     }
 }

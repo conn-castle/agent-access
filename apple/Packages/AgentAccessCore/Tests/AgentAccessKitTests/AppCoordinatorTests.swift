@@ -116,7 +116,12 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
         throw RelayClientError.serviceUnreachable("no mock socket")
     }
     var updateAPNsTokenHandler: @Sendable (String, String) async throws -> Void = { _, _ in }
-    var updateMacPresenceHandler: @Sendable (String, Agentaccess_V1_MacPresenceStatus, [String]) async throws -> Void = { _, _, _ in }
+    var getSessionBlobHandler: @Sendable (String, UInt32, Agentaccess_V1_FrameDirection, UInt64) async throws -> Agentaccess_V1_WireFrame = { _, _, _, _ in
+        throw RelayClientError.notFound("missing blob")
+    }
+    var connectMacPresenceSocketHandler: @Sendable () async throws -> MacPresenceSocket = {
+        throw RelayClientError.serviceUnreachable("no mock mac socket")
+    }
 
     func signInWithApple(identityToken: String, deviceName: String, platform: Agentaccess_V1_DevicePlatform) async throws -> Agentaccess_V1_AppleAuthResponse {
         try await appleAuthHandler(identityToken, deviceName, platform)
@@ -142,10 +147,6 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
         try await revokeHandler(id)
     }
 
-    func updateMacPresence(deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {
-        try await updateMacPresenceHandler(deviceID, status, shownRequestIDs)
-    }
-
     func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView {
         try await getPairingSessionHandler(lookupID)
     }
@@ -154,12 +155,25 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
         try await approvePairingHandler(lookupID, request)
     }
 
-    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
-        try await listRequestsHandler(waitSeconds)
+    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
+        try await listRequestsHandler(nil)
     }
 
-    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
-        try await getRequestHandler(id, waitSeconds)
+    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
+        try await getRequestHandler(id, nil)
+    }
+
+    func getSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64
+    ) async throws -> Agentaccess_V1_WireFrame {
+        try await getSessionBlobHandler(requestID, attempt, direction, seq)
+    }
+
+    func connectMacPresenceSocket() async throws -> MacPresenceSocket {
+        try await connectMacPresenceSocketHandler()
     }
 
     func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse {
@@ -237,11 +251,10 @@ private final class MockLoopbackHandler: LoopbackSessionHandling, @unchecked Sen
 private final class MockAppSessionSocket: AppSessionSocket, @unchecked Sendable {
     private let lock = NSLock()
     private var sentFrames: [Agentaccess_V1_WireFrame] = []
-    private var inboundQueue: [Result<Agentaccess_V1_WireFrame, Error>] = []
-    private var receiveContinuations: [CheckedContinuation<Agentaccess_V1_WireFrame, Error>] = []
+    private var inboundQueue: [Result<AppSessionInboundEvent, Error>] = []
+    private var receiveContinuations: [CheckedContinuation<AppSessionInboundEvent, Error>] = []
     private var onSentHook: (@Sendable (Agentaccess_V1_WireFrame) -> Void)?
     private(set) var closed = false
-    private(set) var closedCode: Int?
 
     func setOnSent(_ hook: @escaping @Sendable (Agentaccess_V1_WireFrame) -> Void) {
         lock.withLock { onSentHook = hook }
@@ -252,18 +265,22 @@ private final class MockAppSessionSocket: AppSessionSocket, @unchecked Sendable 
     }
 
     func pushInbound(_ frame: Agentaccess_V1_WireFrame) {
-        let cont: CheckedContinuation<Agentaccess_V1_WireFrame, Error>? = lock.withLock {
+        pushInboundEvent(.wireFrame(frame))
+    }
+
+    func pushInboundEvent(_ event: AppSessionInboundEvent) {
+        let cont: CheckedContinuation<AppSessionInboundEvent, Error>? = lock.withLock {
             if !receiveContinuations.isEmpty {
                 return receiveContinuations.removeFirst()
             }
-            inboundQueue.append(.success(frame))
+            inboundQueue.append(.success(event))
             return nil
         }
-        cont?.resume(returning: frame)
+        cont?.resume(returning: event)
     }
 
     func pushInboundError(_ error: Error) {
-        let cont: CheckedContinuation<Agentaccess_V1_WireFrame, Error>? = lock.withLock {
+        let cont: CheckedContinuation<AppSessionInboundEvent, Error>? = lock.withLock {
             if !receiveContinuations.isEmpty {
                 return receiveContinuations.removeFirst()
             }
@@ -281,8 +298,8 @@ private final class MockAppSessionSocket: AppSessionSocket, @unchecked Sendable 
         hook?(frame)
     }
 
-    func receive() async throws -> Agentaccess_V1_WireFrame {
-        let buffered: Result<Agentaccess_V1_WireFrame, Error>? = lock.withLock {
+    func receive() async throws -> AppSessionInboundEvent {
+        let buffered: Result<AppSessionInboundEvent, Error>? = lock.withLock {
             if !inboundQueue.isEmpty {
                 return inboundQueue.removeFirst()
             }
@@ -292,7 +309,7 @@ private final class MockAppSessionSocket: AppSessionSocket, @unchecked Sendable 
             return try buffered.get()
         }
         return try await withCheckedThrowingContinuation { continuation in
-            let immediate: Result<Agentaccess_V1_WireFrame, Error>? = lock.withLock {
+            let immediate: Result<AppSessionInboundEvent, Error>? = lock.withLock {
                 if !inboundQueue.isEmpty {
                     return inboundQueue.removeFirst()
                 }
@@ -305,16 +322,15 @@ private final class MockAppSessionSocket: AppSessionSocket, @unchecked Sendable 
         }
     }
 
-    func close(code: Int, reason: String?) {
-        let continuations: [CheckedContinuation<Agentaccess_V1_WireFrame, Error>] = lock.withLock {
+    func close(reason: String?) {
+        let continuations: [CheckedContinuation<AppSessionInboundEvent, Error>] = lock.withLock {
             closed = true
-            closedCode = code
             let pending = receiveContinuations
             receiveContinuations.removeAll()
             return pending
         }
         for c in continuations {
-            c.resume(throwing: RelayClientError.sessionClosed(closeCode: code, reason: reason))
+            c.resume(throwing: RelayClientError.sessionClosed(closeCode: 1000, reason: reason))
         }
     }
 }
@@ -465,11 +481,11 @@ private func makeCoordinator(
         return (resp, 200)
     }
 
-    let pendingRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-pending", state: .pending)
-    let completedRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-done", state: .completed)
+    let pendingRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000d", state: .pending)
+    let completedRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000006", state: .completed)
     let expiredRec = try makeEncryptedRecord(
         accountKey: accountKey,
-        requestID: "req-expired",
+        requestID: "req_00000000000000000000000000000008",
         state: .pending,
         createdAt: 1_600_000_000,
         expiresAt: 1_650_000_000
@@ -486,7 +502,7 @@ private func makeCoordinator(
 
     #expect(coordinator.requests.count == 1)
     let req = try #require(coordinator.requests.first)
-    #expect(req.id == "req-pending")
+    #expect(req.id == "req_0000000000000000000000000000000d")
     #expect(req.hostName == "linux-box")
     #expect(req.projectDisplay == "agent-access")
     #expect(req.agentMetadataDisplay == "codex / gpt-5 (high)")
@@ -633,8 +649,8 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec1 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-1", hostID: "host-1")
-    let rec2 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-2", hostID: "host-2")
+    let rec1 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000001", hostID: "host-1")
+    let rec2 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000002", hostID: "host-2")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec1, rec2]
@@ -645,7 +661,7 @@ private func waitUntil(
     let socket = MockAppSessionSocket()
 
     relay.getRequestHandler = { id, _ in
-        if id == "req-1" {
+        if id == "req_00000000000000000000000000000001" {
             return rec1
         }
         throw RelayClientError.notFound("missing")
@@ -673,7 +689,7 @@ private func waitUntil(
             if let first = socket.allSentFrames().first {
                 let cipher = try SessionCipher(
                     hostKey: hostKey,
-                    requestID: "req-1",
+                    requestID: "req_00000000000000000000000000000001",
                     attempt: 1,
                     sendDirection: .hostToApp,
                     hostNonce: hostNonce,
@@ -688,12 +704,12 @@ private func waitUntil(
         }
     }
 
-    try await coordinator.startReady(requestID: "req-1")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000001")
     #expect(coordinator.activeSession != nil)
 
     // Single in-progress guard blocks starting req-2 concurrently
     do {
-        try await coordinator.startReady(requestID: "req-2")
+        try await coordinator.startReady(requestID: "req_00000000000000000000000000000002")
         Issue.record("Expected sessionAlreadyActive guard")
     } catch let err as AppCoordinatorError {
         #expect(err == .sessionAlreadyActive)
@@ -742,17 +758,17 @@ private func waitUntil(
         coordinator.activeSession?.isCompleted == true
     }
     #expect(coordinator.activeSession?.isCompleted == true)
-    #expect(coordinator.requests.contains(where: { $0.id == "req-1" }) == false)
+    #expect(coordinator.requests.contains(where: { $0.id == "req_00000000000000000000000000000001" }) == false)
     coordinator.dismissCompletedSession()
     #expect(coordinator.activeSession == nil)
 
     // HighestAttempt replay rejection: if relay replays attempt 1 for req-1, AttemptTracker rejects it!
     do {
-        try await coordinator.startReady(requestID: "req-1")
+        try await coordinator.startReady(requestID: "req_00000000000000000000000000000001")
         Issue.record("Expected AttemptTracker to reject replayed attempt 1")
     } catch let e2eeErr as AgentAccessE2EEError {
         if case .attemptRejected(let reqID, let attempt, let highest) = e2eeErr {
-            #expect(reqID == "req-1")
+            #expect(reqID == "req_00000000000000000000000000000001")
             #expect(attempt == 1)
             #expect(highest == 1)
         } else {
@@ -768,7 +784,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-retry", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000012", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -805,10 +821,10 @@ private func waitUntil(
     try await coordinator.signInWithApple(identityToken: "tok")
 
     // Attempt 1 fails recoverably (e.g. AttemptAborted 4001 close)
-    try await coordinator.startReady(requestID: "req-retry")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000012")
     #expect(coordinator.activeSession?.attempt == 1)
 
-    socket1.pushInboundError(RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: "host disconnected"))
+    socket1.pushInboundEvent(.socketClosed(reason: .attemptAborted, detail: "host disconnected"))
     await waitUntil {
         coordinator.activeSession?.isFailed == true
     }
@@ -819,7 +835,7 @@ private func waitUntil(
     #expect(coordinator.requests.first?.state == .pending)
 
     // Attempt 2 can be retried cleanly directly from the failed session state
-    try await coordinator.startReady(requestID: "req-retry")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000012")
     #expect(coordinator.activeSession?.attempt == 2)
     #expect(coordinator.activeSession?.isFailed == false)
     await coordinator.abortActiveSession()
@@ -833,7 +849,7 @@ private func waitUntil(
     try keychain.saveAccountKey(accountKey, userID: userID)
 
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-1")
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-exit-255", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000007", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -869,11 +885,11 @@ private func waitUntil(
     let coordinator = makeCoordinator(keychain: keychain, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
 
-    try await coordinator.startReady(requestID: "req-exit-255")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000007")
     let startWire = try #require(socket1.allSentFrames().first)
     let hostCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-exit-255",
+        requestID: "req_00000000000000000000000000000007",
         attempt: 1,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -958,8 +974,8 @@ private func waitUntil(
         return rec
     }
 
-    let localRec = try makeRecord(requestID: "req-auto-local", hostID: "host-paired-via-iphone", machineID: thisMacFP)
-    let remoteRec = try makeRecord(requestID: "req-remote-mac", hostID: "host-other-mac", machineID: remoteMacFP)
+    let localRec = try makeRecord(requestID: "req_00000000000000000000000000000004", hostID: "host-paired-via-iphone", machineID: thisMacFP)
+    let remoteRec = try makeRecord(requestID: "req_00000000000000000000000000000011", hostID: "host-other-mac", machineID: remoteMacFP)
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [localRec, remoteRec]
@@ -970,7 +986,7 @@ private func waitUntil(
     let socket2 = MockAppSessionSocket()
     let hostNonce = Data(repeating: 0x33, count: 32)
     relay.readyRequestHandler = { reqID, devID in
-        var updated = (reqID == "req-auto-local") ? localRec : remoteRec
+        var updated = (reqID == "req_00000000000000000000000000000004") ? localRec : remoteRec
         updated.state = .inProgress
         updated.activeDeviceID = devID
         updated.attempt = 1
@@ -979,7 +995,7 @@ private func waitUntil(
         return resp
     }
     relay.connectAppSessionHandler = { reqID, _ in
-        (reqID == "req-auto-local" ? socket1 : socket2, hostNonce)
+        (reqID == "req_00000000000000000000000000000004" ? socket1 : socket2, hostNonce)
     }
 
     let coordinator = AppCoordinator(
@@ -1005,7 +1021,7 @@ private func waitUntil(
     #expect(!coordinator.localPairedHostIDs.contains("host-other-mac"))
 
     // Opening a link from the local Mac host passes isLocalMacHost == true.
-    try await coordinator.startReady(requestID: "req-auto-local")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000004")
     let authLink = CapturedLink(url: URL(string: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb")!, source: "terminal")
     coordinator.activeSession?.links = [authLink]
     await coordinator.openCapturedLink(authLink)
@@ -1013,7 +1029,7 @@ private func waitUntil(
     await coordinator.abortActiveSession()
 
     // Opening a link from the remote Mac host passes isLocalMacHost == false.
-    try await coordinator.startReady(requestID: "req-remote-mac")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000011")
     coordinator.activeSession?.links = [authLink]
     await coordinator.openCapturedLink(authLink)
     #expect(loopback.openedContexts.last?.context.isLocalMacHost == false)
@@ -1028,7 +1044,7 @@ private func waitUntil(
     try keychain.saveAccountKey(accountKey, userID: userID)
     try keychain.addLocalHostID("host-local")
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000001")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1073,15 +1089,15 @@ private func waitUntil(
     #expect(coordinator.activeSession == nil)
 
     // Snooze 15m (900s) and Deny
-    try await coordinator.snooze(requestID: "req-1", durationSeconds: AgentAccessConstants.snooze15MinutesSeconds)
+    try await coordinator.snooze(requestID: "req_00000000000000000000000000000001", durationSeconds: AgentAccessConstants.snooze15MinutesSeconds)
     #expect(coordinator.requests.first?.state == .snoozed)
     #expect(coordinator.requests.first?.snoozeUntil == Date(timeIntervalSince1970: 1_700_000_900))
 
     await #expect(throws: ProtocolValidationError.self) {
-        try await coordinator.deny(requestID: "req-1", reason: String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1))
+        try await coordinator.deny(requestID: "req_00000000000000000000000000000001", reason: String(repeating: "x", count: ProtocolConstants.maxReasonRunes + 1))
     }
-    #expect(coordinator.requests.first?.id == "req-1")
-    try await coordinator.deny(requestID: "req-1", reason: " \n\t ")
+    #expect(coordinator.requests.first?.id == "req_00000000000000000000000000000001")
+    try await coordinator.deny(requestID: "req_00000000000000000000000000000001", reason: " \n\t ")
     #expect(coordinator.requests.isEmpty)
 
     // Delete Account wipes Keychain, relay token, and coordinator state
@@ -1112,7 +1128,7 @@ private func waitUntil(
     try keychain.saveAccountKey(accountKey, userID: userID)
     try keychain.addLocalHostID("host-local-mac")
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-mac", hostID: "host-local-mac")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000a", hostID: "host-local-mac")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1132,7 +1148,7 @@ private func waitUntil(
         throw RelayClientError.alreadyInProgress("busy elsewhere")
     }
     do {
-        try await coordinator.startReady(requestID: "req-mac")
+        try await coordinator.startReady(requestID: "req_0000000000000000000000000000000a")
         Issue.record("Expected alreadyInProgress")
     } catch let err as RelayClientError {
         #expect(err == .alreadyInProgress("busy elsewhere"))
@@ -1154,7 +1170,7 @@ private func waitUntil(
     }
     relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
 
-    try await coordinator.startReady(requestID: "req-mac")
+    try await coordinator.startReady(requestID: "req_0000000000000000000000000000000a")
     let link = CapturedLink(
         url: URL(string: "https://auth.example.com/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb")!,
         source: "shim"
@@ -1192,16 +1208,17 @@ private func waitUntil(
 
     actor RecordedCalls {
         var apns: (deviceID: String, token: String)?
-        var presence: (deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownIDs: [String])?
+        var macSocketConnects = 0
         func recordAPNs(_ d: String, _ t: String) { apns = (d, t) }
-        func recordPresence(_ d: String, _ s: Agentaccess_V1_MacPresenceStatus, _ ids: [String]) { presence = (d, s, ids) }
+        func recordMacSocketConnect() { macSocketConnects += 1 }
     }
     let recorder = RecordedCalls()
     relay.updateAPNsTokenHandler = { d, t in
         await recorder.recordAPNs(d, t)
     }
-    relay.updateMacPresenceHandler = { d, s, ids in
-        await recorder.recordPresence(d, s, ids)
+    relay.connectMacPresenceSocketHandler = {
+        await recorder.recordMacSocketConnect()
+        throw RelayClientError.serviceUnreachable("mock")
     }
 
     let coordinator = makeCoordinator(keychain: keychain, relay: relay, platform: .macos)
@@ -1214,7 +1231,7 @@ private func waitUntil(
         #expect(err == .notSignedIn)
     }
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-paste", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000b", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1227,11 +1244,8 @@ private func waitUntil(
     #expect(recordedAPNs?.deviceID == "dev-1")
     #expect(recordedAPNs?.token == "apns-hex-token")
 
-    try await coordinator.updateMacPresence(status: .onlineUnlocked, shownRequestIDs: ["req-paste"])
-    let recordedPresence = await recorder.presence
-    #expect(recordedPresence?.deviceID == "dev-1")
-    #expect(recordedPresence?.status == .onlineUnlocked)
-    #expect(recordedPresence?.shownIDs == ["req-paste"])
+    _ = try? await coordinator.connectMacPresenceSocket()
+    #expect(await recorder.macSocketConnects == 1)
 
     // Reject non-loopback, https, or missing-port URLs
     for badURL in [
@@ -1266,7 +1280,7 @@ private func waitUntil(
     }
     relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
 
-    try await coordinator.startReady(requestID: "req-paste")
+    try await coordinator.startReady(requestID: "req_0000000000000000000000000000000b")
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-1")
     var startWire: Agentaccess_V1_WireFrame?
     for _ in 0..<20 {
@@ -1279,7 +1293,7 @@ private func waitUntil(
     let firstFrame = try #require(startWire)
     let hostCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-paste",
+        requestID: "req_0000000000000000000000000000000b",
         attempt: 1,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -1406,8 +1420,8 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec1 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-race-1", hostID: "host-1")
-    let rec2 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-race-2", hostID: "host-1")
+    let rec1 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000f", hostID: "host-1")
+    let rec2 = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000010", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec1, rec2]
@@ -1444,7 +1458,7 @@ private func waitUntil(
 
     relay.readyRequestHandler = { id, devID in
         await gate.pauseInsideReady()
-        var updated = (id == "req-race-1") ? rec1 : rec2
+        var updated = (id == "req_0000000000000000000000000000000f") ? rec1 : rec2
         updated.state = .inProgress
         updated.activeDeviceID = devID
         updated.attempt = 1
@@ -1458,14 +1472,14 @@ private func waitUntil(
     try await coordinator.signInWithApple(identityToken: "tok")
 
     let firstTask = Task {
-        try await coordinator.startReady(requestID: "req-race-1")
+        try await coordinator.startReady(requestID: "req_0000000000000000000000000000000f")
     }
     await gate.waitForArrival()
     #expect(coordinator.isStartingSession == true)
 
     // Second concurrent startReady while first is still awaiting readyRequest MUST fail immediately.
     do {
-        try await coordinator.startReady(requestID: "req-race-2")
+        try await coordinator.startReady(requestID: "req_00000000000000000000000000000010")
         Issue.record("Expected sessionAlreadyActive while startReady is in flight")
     } catch let err as AppCoordinatorError {
         #expect(err == .sessionAlreadyActive)
@@ -1473,7 +1487,7 @@ private func waitUntil(
 
     await gate.release()
     try await firstTask.value
-    #expect(coordinator.activeSession?.request.id == "req-race-1")
+    #expect(coordinator.activeSession?.request.id == "req_0000000000000000000000000000000f")
     #expect(coordinator.isStartingSession == false)
     await coordinator.abortActiveSession()
 }
@@ -1485,7 +1499,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-conn-fail", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000005", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1524,14 +1538,14 @@ private func waitUntil(
     try await coordinator.signInWithApple(identityToken: "tok")
 
     await #expect(throws: RelayClientError.self) {
-        try await coordinator.startReady(requestID: "req-conn-fail")
+        try await coordinator.startReady(requestID: "req_00000000000000000000000000000005")
     }
     #expect(coordinator.isStartingSession == false)
     #expect(coordinator.activeSession == nil)
     #expect(coordinator.requests.first?.state == .pending)
 
     // Retry succeeds cleanly on attempt 2.
-    try await coordinator.startReady(requestID: "req-conn-fail")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000005")
     #expect(coordinator.activeSession?.attempt == 2)
     await coordinator.abortActiveSession()
 }
@@ -1543,7 +1557,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-fifo", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000009", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1574,13 +1588,13 @@ private func waitUntil(
         testTranscriptStepDelay: .milliseconds(5)
     )
     try await coordinator.signInWithApple(identityToken: "tok")
-    try await coordinator.startReady(requestID: "req-fifo")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000009")
 
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: "host-1")
     let firstFrame = try #require(socket.allSentFrames().first)
     let hostCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-fifo",
+        requestID: "req_00000000000000000000000000000009",
         attempt: 1,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -1629,7 +1643,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-send-fail", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000013", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1652,12 +1666,12 @@ private func waitUntil(
             }
         }
 
-        func receive() async throws -> Agentaccess_V1_WireFrame {
+        func receive() async throws -> AppSessionInboundEvent {
             try await Task.sleep(for: .seconds(5))
             throw CancellationError()
         }
 
-        func close(code: Int, reason: String?) {
+        func close(reason: String?) {
             lock.withLock { closed = true }
         }
     }
@@ -1677,7 +1691,7 @@ private func waitUntil(
 
     let coordinator = makeCoordinator(keychain: keychain, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
-    try await coordinator.startReady(requestID: "req-send-fail")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000013")
     #expect(coordinator.activeSession != nil)
 
     socket.failAfterFirst = true
@@ -1702,7 +1716,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-stale", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000015", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1738,11 +1752,11 @@ private func waitUntil(
     let coordinator = makeCoordinator(keychain: keychain, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
 
-    try await coordinator.startReady(requestID: "req-stale")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000015")
     let firstSessionID = try #require(coordinator.activeSession?.sessionInstanceID)
     await coordinator.abortActiveSession()
 
-    try await coordinator.startReady(requestID: "req-stale")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000015")
     let secondSessionID = try #require(coordinator.activeSession?.sessionInstanceID)
     #expect(firstSessionID != secondSessionID)
 
@@ -1762,7 +1776,7 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-abort-replace", hostID: "host-1")
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000003", hostID: "host-1")
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -1809,12 +1823,12 @@ private func waitUntil(
             try await gate.pauseSend()
         }
 
-        func receive() async throws -> Agentaccess_V1_WireFrame {
+        func receive() async throws -> AppSessionInboundEvent {
             try await Task.sleep(for: .seconds(5))
             throw CancellationError()
         }
 
-        func close(code: Int, reason: String?) {
+        func close(reason: String?) {
             lock.withLock { closed = true }
         }
     }
@@ -1851,7 +1865,7 @@ private func waitUntil(
     try await coordinator.signInWithApple(identityToken: "tok")
 
     let abortedStartTask = Task {
-        try await coordinator.startReady(requestID: "req-abort-replace")
+        try await coordinator.startReady(requestID: "req_00000000000000000000000000000003")
     }
     await sendGate.waitForSendEntry()
     #expect(coordinator.isStartingSession == true)
@@ -1862,7 +1876,7 @@ private func waitUntil(
     #expect(coordinator.isStartingSession == false)
 
     // Start replacement Ready session before the aborted attempt's send finishes failing.
-    try await coordinator.startReady(requestID: "req-abort-replace")
+    try await coordinator.startReady(requestID: "req_00000000000000000000000000000003")
     let replacementID = try #require(coordinator.activeSession?.sessionInstanceID)
     #expect(coordinator.activeSession?.attempt == 2)
     #expect(coordinator.requests.first?.state == .inProgress)
@@ -2026,7 +2040,7 @@ private func waitUntil(
 
     let hostID = "host-prio"
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
-    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-prio", hostID: hostID)
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000e", hostID: hostID)
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [rec]
@@ -2048,13 +2062,13 @@ private func waitUntil(
 
     let coordinator = makeCoordinator(keychain: keychain, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
-    try await coordinator.startReady(requestID: "req-prio")
+    try await coordinator.startReady(requestID: "req_0000000000000000000000000000000e")
 
     let sent = socket.allSentFrames()
     let appNonce = try #require(sent.first?.appNonce)
     let hostSendCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-prio",
+        requestID: "req_0000000000000000000000000000000e",
         attempt: 1,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -2115,8 +2129,8 @@ private func waitUntil(
     let userID = "11111111-1111-1111-1111-111111111111"
     try keychain.saveAccountKey(accountKey, userID: userID)
 
-    let pendingRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-pend-1", hostID: "host-1", state: .pending)
-    let snoozedRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req-snooze-2", hostID: "host-1", state: .snoozed)
+    let pendingRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000c", hostID: "host-1", state: .pending)
+    let snoozedRec = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_00000000000000000000000000000014", hostID: "host-1", state: .snoozed)
     relay.listRequestsHandler = { _ in
         var resp = Agentaccess_V1_ListRequestsResponse()
         resp.requests = [pendingRec, snoozedRec]
@@ -2156,7 +2170,7 @@ private func waitUntil(
     }
     relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
 
-    try await coordinator.startReady(requestID: "req-pend-1")
+    try await coordinator.startReady(requestID: "req_0000000000000000000000000000000c")
     let link = CapturedLink(url: URL(string: "https://example.com/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb")!, source: "shim")
     let opened = await coordinator.openCapturedLink(link)
     #expect(opened == false)
@@ -2171,4 +2185,87 @@ private func waitUntil(
     #expect(coordinator.deviceID == nil)
     #expect(coordinator.requests.isEmpty)
     #expect(try keychain.loadAccountKey(userID: userID) == accountKey)
+}
+
+@Test @MainActor func sessionReceiveLoopReordersFetchesBlobsAndDrainsBeforeTerminalClose() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    let reqID = "req_000000000000000000000000000000f1"
+    let hostID = "host-reorder"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: reqID, hostID: hostID)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x33, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try await coordinator.startReady(requestID: reqID)
+
+    let startWire = try #require(socket.allSentFrames().first)
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+    let hostCipher = try SessionCipher(
+        hostKey: hostKey,
+        requestID: reqID,
+        attempt: 1,
+        sendDirection: .hostToApp,
+        hostNonce: hostNonce,
+        appNonce: startWire.appNonce
+    )
+
+    var outMsg = Agentaccess_V1_TerminalOutput()
+    outMsg.data = Data("LARGE_BLOB_OUTPUT_OK\n".utf8)
+    var f1 = Agentaccess_V1_SessionFrame()
+    f1.payload = .terminalOutput(outMsg)
+    let wf1 = try hostCipher.seal(f1, outcome: .unspecified)
+
+    var exitMsg = Agentaccess_V1_CommandExited()
+    exitMsg.exitCode = 0
+    var f2 = Agentaccess_V1_SessionFrame()
+    f2.payload = .commandExited(exitMsg)
+    let wf2 = try hostCipher.seal(f2, outcome: .completed)
+
+    relay.getSessionBlobHandler = { gotReq, gotAtt, gotDir, gotSeq in
+        #expect(gotReq == reqID && gotAtt == 1 && gotDir == .hostToApp && gotSeq == 1)
+        return wf1
+    }
+
+    // Deliver seq=2 CommandExited(0) AND SocketClosed(REQUEST_TERMINAL) BEFORE seq=1 BlobRef!
+    // Coordinator must NOT close prematurely; it must wait for seq=1, fetch blob, render output, and mark completed.
+    socket.pushInbound(wf2)
+    socket.pushInboundEvent(.socketClosed(reason: .requestTerminal, detail: "completed"))
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(coordinator.activeSession != nil)
+    #expect(coordinator.activeSession?.isCompleted == false)
+
+    var ref = Agentaccess_V1_WireFrameBlobRef()
+    ref.requestID = reqID
+    ref.attempt = 1
+    ref.direction = .hostToApp
+    ref.seq = 1
+    socket.pushInboundEvent(.blobRef(ref))
+
+    await waitUntil {
+        coordinator.activeSession?.isCompleted == true
+    }
+    #expect(coordinator.activeSession?.terminalText.contains("LARGE_BLOB_OUTPUT_OK") == true)
+    #expect(coordinator.activeSession?.isCompleted == true)
 }

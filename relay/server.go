@@ -27,7 +27,6 @@ import (
 const (
 	ContentTypeProtobuf = protocol.ContentTypeProtobuf
 	maxHTTPBodyBytes    = 1 * 1024 * 1024 // 1 MiB.
-	maxWaitSeconds      = 60
 )
 
 // AppleAuthVerifier verifies Sign in with Apple identity tokens and revokes
@@ -78,10 +77,8 @@ type Config struct {
 	RequestLifetime      time.Duration
 	PairingLifetime      time.Duration
 	ReadyLeaseTTL        time.Duration
-	TickInterval         time.Duration
-	WSKeepaliveInterval  time.Duration
-	WSKeepaliveTimeout   time.Duration
-	WSKeepaliveMaxMissed int
+	AttemptLeaseTTL      time.Duration
+	APNsRetryBackoff     time.Duration
 	EnableDevAuth        bool
 	RequireSealedReader  bool
 	ExpectedProductID    string
@@ -92,22 +89,23 @@ type Config struct {
 	CLIVersionCacheTTL   time.Duration
 	AppleAuthVerifier    AppleAuthVerifier
 	AppStoreVerifier     AppStoreVerifier
+	Gateway              SocketGateway
+	BlobStore            BlobStore
+	TimerScheduler       TimerScheduler
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MacLeaseTTL:          45 * time.Second,
-		MacAckTimeout:        10 * time.Second,
-		EscalateDelay:        5 * time.Minute,
-		RequestLifetime:      24 * time.Hour,
-		PairingLifetime:      10 * time.Minute,
-		ReadyLeaseTTL:        30 * time.Second,
-		TickInterval:         250 * time.Millisecond,
-		WSKeepaliveInterval:  30 * time.Second,
-		WSKeepaliveTimeout:   defaultWSPingTimeout,
-		WSKeepaliveMaxMissed: defaultWSMaxMissedPings,
-		EnableDevAuth:        false,
-		ExpectedProductID:    "com.conncastle.agentaccess.pro.yearly",
+		MacLeaseTTL:       45 * time.Second,
+		MacAckTimeout:     10 * time.Second,
+		EscalateDelay:     5 * time.Minute,
+		RequestLifetime:   24 * time.Hour,
+		PairingLifetime:   10 * time.Minute,
+		ReadyLeaseTTL:     30 * time.Second,
+		AttemptLeaseTTL:   45 * time.Second,
+		APNsRetryBackoff:  30 * time.Second,
+		EnableDevAuth:     false,
+		ExpectedProductID: "com.conncastle.agentaccess.pro.yearly",
 	}
 }
 
@@ -127,12 +125,12 @@ type Server struct {
 	appleVerifier    AppleAuthVerifier
 	appStoreVerifier AppStoreVerifier
 	cliVersions      *cliVersionTracker
-	hub              *sessionHub
-	scheduler        *Scheduler
+	gateway          SocketGateway
+	localGateway     *LocalGateway
+	blobStore        BlobStore
+	timerScheduler   TimerScheduler
+	localTimer       *LocalTimerScheduler
 	mux              *http.ServeMux
-
-	userWaitersMu sync.Mutex
-	userWaiters   map[string]map[chan struct{}]struct{}
 
 	requeryMu       sync.Mutex
 	requeryInFlight map[string]*requeryCall
@@ -173,17 +171,11 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 	if cfg.ReadyLeaseTTL <= 0 {
 		cfg.ReadyLeaseTTL = defaults.ReadyLeaseTTL
 	}
-	if cfg.TickInterval <= 0 {
-		cfg.TickInterval = defaults.TickInterval
+	if cfg.AttemptLeaseTTL <= 0 {
+		cfg.AttemptLeaseTTL = defaults.AttemptLeaseTTL
 	}
-	if cfg.WSKeepaliveInterval <= 0 {
-		cfg.WSKeepaliveInterval = defaults.WSKeepaliveInterval
-	}
-	if cfg.WSKeepaliveTimeout <= 0 {
-		cfg.WSKeepaliveTimeout = defaults.WSKeepaliveTimeout
-	}
-	if cfg.WSKeepaliveMaxMissed <= 0 {
-		cfg.WSKeepaliveMaxMissed = defaults.WSKeepaliveMaxMissed
+	if cfg.APNsRetryBackoff <= 0 {
+		cfg.APNsRetryBackoff = defaults.APNsRetryBackoff
 	}
 	if strings.TrimSpace(cfg.ExpectedProductID) == "" {
 		cfg.ExpectedProductID = defaults.ExpectedProductID
@@ -200,6 +192,11 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		appStoreVerifier = newDevAppStoreVerifier(devV.clock)
 	}
 
+	blobStore := cfg.BlobStore
+	if blobStore == nil {
+		blobStore = NewMemoryBlobStore()
+	}
+
 	s := &Server{
 		store:            store,
 		clock:            clock,
@@ -209,42 +206,66 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		appleVerifier:    appleVerifier,
 		appStoreVerifier: appStoreVerifier,
 		cliVersions:      newCLIVersionTracker(cfg, clock),
+		blobStore:        blobStore,
 		mux:              http.NewServeMux(),
-		userWaiters:      make(map[string]map[chan struct{}]struct{}),
 		requeryInFlight:  make(map[string]*requeryCall),
 		shuttingDown:     make(chan struct{}),
 	}
-	s.hub = newSessionHub(func(reqID string, attempt uint32) {
-		if released, err := store.ReleaseReadyLock(context.Background(), reqID, attempt, clock.Now()); err == nil && released != nil {
-			s.hub.notifyWaiters(reqID)
-			s.notifyUserWaiters(released.UserId)
-			s.scheduler.Step(context.Background())
+
+	if cfg.Gateway != nil {
+		s.gateway = cfg.Gateway
+		if lg, ok := cfg.Gateway.(*LocalGateway); ok {
+			lg.SetHandler(s)
+			s.localGateway = lg
 		}
-	})
-	s.scheduler = NewScheduler(store, clock, notifier, logger, cfg, s.hub.TryReleaseStaleAttempt, func(reqID string, rec *pb.AuthRequestRecord) {
-		s.hub.notifyWaiters(reqID)
-		if rec != nil {
-			s.notifyUserWaiters(rec.UserId)
+	} else {
+		lg := NewLocalGateway(s)
+		s.gateway = lg
+		s.localGateway = lg
+	}
+
+	if cfg.TimerScheduler != nil {
+		s.timerScheduler = cfg.TimerScheduler
+		if lt, ok := cfg.TimerScheduler.(*LocalTimerScheduler); ok {
+			s.localTimer = lt
 		}
-		if rec != nil && protocol.IsTerminalState(rec.State) {
-			s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, protocol.FormatRequestState(rec.State))
-		}
-	})
+	} else {
+		_, isRealClock := clock.(RealClock)
+		lt := NewLocalTimerScheduler(isRealClock, func(ctx context.Context, reqID string, fireAt time.Time) {
+			evalTime := s.clock.Now()
+			if fireAt.After(evalTime) {
+				evalTime = fireAt
+			}
+			s.EvaluateRequest(ctx, reqID, evalTime)
+		})
+		s.timerScheduler = lt
+		s.localTimer = lt
+	}
+
 	s.registerRoutes()
 	return s
+}
+
+// LocalGateway returns the attached LocalGateway when running in-process, or nil in Lambda.
+func (s *Server) LocalGateway() *LocalGateway {
+	return s.localGateway
 }
 
 func (s *Server) Handler() http.Handler {
 	return s.recoverMiddleware(s.cliVersionMiddleware(s.mux))
 }
 
-// Shutdown initiates graceful drain for ECS/rolling deploys: marks /healthz
-// unhealthy, wakes all active long-poll handlers to return current state
-// cleanly, and closes live WebSocket sessions with 1001 Going Away.
+// Shutdown initiates graceful drain for local server runs: marks /healthz
+// unhealthy, stops any in-process timers, and closes active local WebSockets.
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.shuttingDown)
-		s.hub.CloseAll(websocket.StatusGoingAway, "server shutting down")
+		if s.localTimer != nil {
+			s.localTimer.Stop()
+		}
+		if s.localGateway != nil {
+			s.localGateway.CloseAll(websocket.StatusGoingAway, "server shutting down")
+		}
 	})
 }
 
@@ -359,9 +380,6 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 			if clientCanceled {
 				attrs = append(attrs, slog.Bool("client_canceled", true))
 			}
-			if r.URL.Query().Get("wait_seconds") != "" {
-				attrs = append(attrs, slog.Bool("long_poll", true))
-			}
 			if status >= http.StatusInternalServerError || clientCanceled {
 				s.logger.Warn("http request", attrs...)
 			} else if route == "unmatched" && status == http.StatusNotFound && !panicked {
@@ -375,27 +393,10 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// StepScheduler runs one deterministic scheduler tick (also invoked periodically
-// by RunScheduler).
-func (s *Server) StepScheduler(ctx context.Context) {
-	s.scheduler.Step(ctx)
-}
-
-// RunScheduler runs the background timer sweep until ctx is cancelled.
-func (s *Server) RunScheduler(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.TickInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.scheduler.Step(ctx)
-		}
-	}
-}
-
 func (s *Server) registerRoutes() {
+	if s.localGateway != nil {
+		s.mux.HandleFunc("GET /{$}", s.localGateway.ServeWS)
+	}
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if s.isShuttingDown() {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -427,15 +428,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/pairings/{lookup_id}", s.requireAuth(s.handlePairingGet))
 	s.mux.HandleFunc("POST /v1/pairings/{lookup_id}/approve", s.requireAuth(s.handlePairingApprove))
 
-	// Account key, devices, presence.
+	// Account key and devices.
 	s.mux.HandleFunc("POST /v1/account/key", s.requireAuth(s.handleRegisterAccountKey))
 	s.mux.HandleFunc("POST /v1/devices", s.requireAuth(s.handleRegisterDevice))
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.handleListDevices))
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAuth(s.handleRevokeDeviceOrHost))
 	s.mux.HandleFunc("PUT /v1/devices/{id}/apns-token", s.requireAuth(s.handleUpdateAPNsToken))
-	s.mux.HandleFunc("POST /v1/devices/{id}/presence", s.requireAuth(s.handleUpdatePresence))
 
-	// Auth requests.
+	// Auth requests (always return immediately; no wait_seconds long-poll).
 	s.mux.HandleFunc("POST /v1/requests", s.requireAuth(s.handleCreateRequest))
 	s.mux.HandleFunc("GET /v1/requests", s.requireAuth(s.handleListRequests))
 	s.mux.HandleFunc("GET /v1/requests/{id}", s.requireAuth(s.handleGetRequest))
@@ -444,9 +444,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/requests/{id}/snooze", s.requireAuth(s.handleSnoozeRequest))
 	s.mux.HandleFunc("POST /v1/requests/{id}/deny", s.requireAuth(s.handleDenyRequest))
 
-	// Blind WebSocket session bridge.
-	s.mux.HandleFunc("GET /v1/sessions/{id}/host", s.requireAuth(s.handleHostSessionWS))
-	s.mux.HandleFunc("GET /v1/sessions/{id}/app", s.requireAuth(s.handleAppSessionWS))
+	// S3 E2EE blob side-channel for frames exceeding the 20 KiB inline WS cap.
+	s.mux.HandleFunc("PUT /v1/sessions/{id}/blobs/{attempt}/{direction}/{seq}", s.requireAuth(s.handlePutSessionBlob))
+	s.mux.HandleFunc("GET /v1/sessions/{id}/blobs/{attempt}/{direction}/{seq}", s.requireAuth(s.handleGetSessionBlob))
 }
 
 func randomID(prefix string) (string, error) {
@@ -625,18 +625,42 @@ func (s *Server) handleRegisterAccountKey(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs []*WSMacRecord, metas []*RequestMeta, devs []*StoredDevice) {
+	closed := socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "account deleted")
+	for _, mac := range macs {
+		_ = PostSocketFrame(ctx, s.gateway, mac.ConnID, closed)
+		_ = s.gateway.DeleteConnection(ctx, mac.ConnID)
+	}
+	mobile := mobileDevicesWithTokens(devs)
+	for _, m := range metas {
+		if m.HostConnID != "" {
+			_ = PostSocketFrame(ctx, s.gateway, m.HostConnID, closed)
+			_ = s.gateway.DeleteConnection(ctx, m.HostConnID)
+		}
+		if m.AppConnID != "" {
+			_ = PostSocketFrame(ctx, s.gateway, m.AppConnID, closed)
+			_ = s.gateway.DeleteConnection(ctx, m.AppConnID)
+		}
+		if m.MobileEscalated && len(mobile) > 0 && s.notifier != nil {
+			s.notifier.ClearNotifications(ctx, userID, m.Record.Id, mobile)
+		}
+	}
+}
+
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
 	if principal.Kind == PrincipalHost {
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
 		return
 	}
+	now := s.clock.Now()
+	macs, _ := s.store.ListWSMacs(r.Context(), principal.UserID, now)
+	metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
+	devs, _, _ := s.store.ListDevicesAndHosts(r.Context(), principal.UserID)
 	if err := s.store.DeleteAccount(r.Context(), principal.UserID); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.hub.CloseByUser(principal.UserID)
-	s.scheduler.ClearUser(principal.UserID)
-	s.notifyUserWaiters(principal.UserID)
+	s.disconnectAndClearUser(r.Context(), principal.UserID, macs, metas, devs)
 	s.logger.Info("account deleted", slog.String("user_id", principal.UserID))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -715,13 +739,15 @@ func (s *Server) handlePostDeleteAccount(w http.ResponseWriter, r *http.Request,
 		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "failed to revoke apple authorization code")
 		return
 	}
+	now := s.clock.Now()
+	macs, _ := s.store.ListWSMacs(r.Context(), principal.UserID, now)
+	metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
+	devs, _, _ := s.store.ListDevicesAndHosts(r.Context(), principal.UserID)
 	if err := s.store.DeleteAccount(r.Context(), principal.UserID); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.hub.CloseByUser(principal.UserID)
-	s.scheduler.ClearUser(principal.UserID)
-	s.notifyUserWaiters(principal.UserID)
+	s.disconnectAndClearUser(r.Context(), principal.UserID, macs, metas, devs)
 	s.logger.Info("account deleted with apple revocation", slog.String("user_id", principal.UserID))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1238,12 +1264,42 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 		s.writeStoreError(w, err)
 		return
 	}
+	now := s.clock.Now()
 	switch kind {
 	case PrincipalHost:
-		s.hub.CloseByHost(principal.UserID, targetID)
+		metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
+		for _, m := range metas {
+			if m.Record.HostId != targetID {
+				continue
+			}
+			if m.HostConnID != "" {
+				_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
+				_ = s.gateway.DeleteConnection(r.Context(), m.HostConnID)
+				s.handleHostGone(r.Context(), m.Record.Id, m.HostConnID, now)
+			}
+		}
 	case PrincipalDevice:
-		s.hub.CloseByDevice(principal.UserID, targetID)
-		s.scheduler.RemoveDeviceLease(r.Context(), principal.UserID, targetID)
+		deletedMacs, _ := s.store.DeleteWSMacsByDevice(r.Context(), principal.UserID, targetID)
+		for _, mac := range deletedMacs {
+			_ = PostSocketFrame(r.Context(), s.gateway, mac.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+			_ = s.gateway.DeleteConnection(r.Context(), mac.ConnID)
+		}
+		metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
+		for _, m := range metas {
+			if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && m.Record.GetActiveDeviceId() == targetID {
+				if m.AppConnID != "" && m.AppAttempt == m.Record.Attempt {
+					_ = PostSocketFrame(r.Context(), s.gateway, m.AppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "device revoked"))
+					_ = s.gateway.DeleteConnection(r.Context(), m.AppConnID)
+				}
+				if _, released, _ := s.store.ReleaseReadyLock(r.Context(), m.Record.Id, m.Record.Attempt, now); released {
+					if m.HostConnID != "" {
+						_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "device revoked"))
+					}
+					s.pokeMacs(r.Context(), principal.UserID, now, m.Record.Id)
+				}
+			}
+			s.EvaluateRequest(r.Context(), m.Record.Id, now)
+		}
 	default:
 		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "device or host not found")
 		return
@@ -1252,43 +1308,6 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 		slog.String("user_id", principal.UserID),
 		slog.String("target_id", targetID),
 	)
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleUpdatePresence(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
-	if principal.Kind != PrincipalDevice || principal.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS {
-		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "macOS device token required")
-		return
-	}
-	deviceID := r.PathValue("id")
-	if deviceID != principal.DeviceID {
-		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device_id mismatch")
-		return
-	}
-	var req pb.UpdatePresenceRequest
-	if err := readProtoBody(r, &req, protocol.ValidateUpdatePresenceRequest); err != nil {
-		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
-		return
-	}
-	var verifiedShownIDs []string
-	if len(req.ShownRequestIds) > 0 {
-		now := s.clock.Now()
-		for _, reqID := range req.ShownRequestIds {
-			rec, err := s.store.GetRequest(r.Context(), reqID, now)
-			if err != nil {
-				continue
-			}
-			if rec.UserId != principal.UserID {
-				s.logger.Warn("ignoring unauthorized shown_request_id",
-					slog.String("user_id", principal.UserID),
-					slog.String("request_id", reqID),
-				)
-				continue
-			}
-			verifiedShownIDs = append(verifiedShownIDs, reqID)
-		}
-	}
-	s.scheduler.UpdateMacPresence(r.Context(), principal.UserID, deviceID, req.Status, verifiedShownIDs)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1448,80 +1467,8 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("host_id", rec.HostId),
 		slog.String("state", protocol.FormatRequestState(rec.State)),
 	)
-	s.scheduler.Step(r.Context())
-	s.notifyUserWaiters(principal.UserID)
+	s.EvaluateRequest(r.Context(), rec.Id, now)
 	s.writeProto(w, http.StatusCreated, rec)
-}
-
-func parseWaitSeconds(r *http.Request) (int, error) {
-	raw := r.URL.Query().Get("wait_seconds")
-	if raw == "" {
-		return 0, nil
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed < 0 {
-		return 0, errors.New("invalid wait_seconds")
-	}
-	if parsed > maxWaitSeconds {
-		parsed = maxWaitSeconds
-	}
-	return parsed, nil
-}
-
-func (s *Server) subscribeUserWait(userID string) (chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	s.userWaitersMu.Lock()
-	if s.userWaiters[userID] == nil {
-		s.userWaiters[userID] = make(map[chan struct{}]struct{})
-	}
-	s.userWaiters[userID][ch] = struct{}{}
-	s.userWaitersMu.Unlock()
-
-	cancel := func() {
-		s.userWaitersMu.Lock()
-		if set := s.userWaiters[userID]; set != nil {
-			delete(set, ch)
-			if len(set) == 0 {
-				delete(s.userWaiters, userID)
-			}
-		}
-		s.userWaitersMu.Unlock()
-	}
-	return ch, cancel
-}
-
-func (s *Server) notifyUserWaiters(userID string) {
-	if userID == "" {
-		return
-	}
-	s.userWaitersMu.Lock()
-	set := s.userWaiters[userID]
-	for ch := range set {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	s.userWaitersMu.Unlock()
-}
-
-func requestListChanged(a, b []*pb.AuthRequestRecord) bool {
-	if len(a) != len(b) {
-		return true
-	}
-	for i := range a {
-		if a[i].Id != b[i].Id ||
-			a[i].State != b[i].State ||
-			a[i].Attempt != b[i].Attempt ||
-			a[i].TriggerAt != b[i].TriggerAt ||
-			a[i].EscalateAt != b[i].EscalateAt ||
-			a[i].GetActiveDeviceId() != b[i].GetActiveDeviceId() ||
-			(a[i].SnoozeUntil == nil) != (b[i].SnoozeUntil == nil) ||
-			a[i].GetSnoozeUntil() != b[i].GetSnoozeUntil() {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -1529,192 +1476,45 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, prin
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
 		return
 	}
-	waitSec, err := parseWaitSeconds(r)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
-		return
-	}
-
-	s.scheduler.Step(r.Context())
-	initial, err := s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	if waitSec == 0 {
-		s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: initial})
-		return
-	}
-
-	userCh, cancelUser := s.subscribeUserWait(principal.UserID)
-	defer cancelUser()
-
-	wakeCh := make(chan struct{}, 1)
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	cancelReqs := make([]func(), 0, len(initial))
-	defer func() {
-		close(done)
-		for _, cancel := range cancelReqs {
-			cancel()
+	now := s.clock.Now()
+	if metas, err := s.store.ListActiveRequestMetas(r.Context(), principal.UserID); err == nil {
+		for _, m := range metas {
+			s.EvaluateRequest(r.Context(), m.Record.Id, now)
 		}
-		wg.Wait()
-	}()
-	for _, rec := range initial {
-		reqCh, cancelReq := s.hub.subscribeWait(rec.Id)
-		cancelReqs = append(cancelReqs, cancelReq)
-		wg.Add(1)
-		go func(ch chan struct{}) {
-			defer wg.Done()
-			for {
-				select {
-				case <-ch:
-					select {
-					case wakeCh <- struct{}{}:
-					default:
-					}
-				case <-done:
-					return
-				}
-			}
-		}(reqCh)
 	}
-
-	// Re-check after subscribing to close any race window.
-	cur, err := s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
+	active, err := s.store.ListActiveRequests(r.Context(), principal.UserID, now)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	if requestListChanged(initial, cur) {
-		s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
-		return
-	}
-
-	timer := time.NewTimer(time.Duration(waitSec) * time.Second)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.shuttingDown:
-			cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
-			if err != nil {
-				s.writeStoreError(w, err)
-				return
-			}
-			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
-			return
-		case <-timer.C:
-			cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
-			if err != nil {
-				s.writeStoreError(w, err)
-				return
-			}
-			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
-			return
-		case <-userCh:
-		case <-wakeCh:
-		}
-		cur, err = s.store.ListActiveRequests(r.Context(), principal.UserID, s.clock.Now())
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
-		if requestListChanged(initial, cur) {
-			s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: cur})
-			return
-		}
-	}
+	s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: active})
 }
 
 func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
 	reqID := r.PathValue("id")
-	waitSec, err := parseWaitSeconds(r)
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return
+	}
+	now := s.clock.Now()
+	meta, err := s.store.GetRequestMeta(r.Context(), reqID)
 	if err != nil {
-		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		s.writeStoreError(w, err)
 		return
 	}
-
-	fetch := func() (*pb.AuthRequestRecord, bool) {
-		rec, err := s.store.GetRequest(r.Context(), reqID, s.clock.Now())
-		if err != nil {
-			s.writeStoreError(w, err)
-			return nil, false
-		}
-		if rec.UserId != principal.UserID || (principal.Kind == PrincipalHost && rec.HostId != principal.HostID) {
-			s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "request not found")
-			return nil, false
-		}
-		return rec, true
-	}
-
-	rec, ok := fetch()
-	if !ok {
+	if meta.Record.UserId != principal.UserID || (principal.Kind == PrincipalHost && meta.Record.HostId != principal.HostID) {
+		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "request not found")
 		return
 	}
-	if waitSec == 0 || protocol.IsTerminalState(rec.State) {
-		s.writeProto(w, http.StatusOK, rec)
+	if !protocol.IsTerminalState(meta.Record.State) {
+		s.EvaluateRequest(r.Context(), reqID, now)
+	}
+	rec, err := s.store.GetRequest(r.Context(), reqID, now)
+	if err != nil {
+		s.writeStoreError(w, err)
 		return
 	}
-
-	initialState := rec.State
-	initialTrigger := rec.TriggerAt
-	ch, cancel := s.hub.subscribeWait(reqID)
-	defer cancel()
-
-	// Re-check after subscribing to close any race window.
-	rec, ok = fetch()
-	if !ok {
-		return
-	}
-	if protocol.IsTerminalState(rec.State) || rec.State != initialState || rec.TriggerAt != initialTrigger {
-		s.writeProto(w, http.StatusOK, rec)
-		return
-	}
-
-	timer := time.NewTimer(time.Duration(waitSec) * time.Second)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.shuttingDown:
-			rec, ok = fetch()
-			if ok {
-				s.writeProto(w, http.StatusOK, rec)
-			}
-			return
-		case <-timer.C:
-			rec, ok = fetch()
-			if ok {
-				s.writeProto(w, http.StatusOK, rec)
-			}
-			return
-		case <-ch:
-			rec, ok = fetch()
-			if !ok {
-				return
-			}
-			if protocol.IsTerminalState(rec.State) || rec.State != initialState || rec.TriggerAt != initialTrigger {
-				s.writeProto(w, http.StatusOK, rec)
-				return
-			}
-		}
-	}
-}
-
-func (s *Server) cleanupExpiredRequest(userID, reqID string) {
-	if userID != "" {
-		s.scheduler.ClearDelivery(userID, reqID)
-	}
-	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "expired")
-	s.hub.notifyWaiters(reqID)
-	if userID != "" {
-		s.notifyUserWaiters(userID)
-	}
+	s.writeProto(w, http.StatusOK, rec)
 }
 
 func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
@@ -1723,10 +1523,14 @@ func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request, pri
 		return
 	}
 	reqID := r.PathValue("id")
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return
+	}
 	rec, err := s.store.CancelRequest(r.Context(), principal.UserID, principal.HostID, reqID, s.clock.Now())
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
-			s.cleanupExpiredRequest(principal.UserID, reqID)
+			s.NotifyRequestTerminal(r.Context(), reqID, true)
 		}
 		s.writeStoreError(w, err)
 		return
@@ -1735,10 +1539,7 @@ func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("request_id", reqID),
 		slog.String("host_id", principal.HostID),
 	)
-	s.scheduler.ClearDelivery(rec.UserId, reqID)
-	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "cancelled")
-	s.hub.notifyWaiters(reqID)
-	s.notifyUserWaiters(rec.UserId)
+	s.NotifyRequestTerminal(r.Context(), reqID, true)
 	s.writeProto(w, http.StatusOK, rec)
 }
 
@@ -1748,6 +1549,10 @@ func (s *Server) handleReadyRequest(w http.ResponseWriter, r *http.Request, prin
 		return
 	}
 	reqID := r.PathValue("id")
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return
+	}
 	var req pb.ReadyRequest
 	if err := readProtoBody(r, &req, protocol.ValidateReadyRequest); err != nil {
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
@@ -1757,10 +1562,12 @@ func (s *Server) handleReadyRequest(w http.ResponseWriter, r *http.Request, prin
 		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device_id mismatch")
 		return
 	}
-	rec, err := s.store.TryAcquireReadyLock(r.Context(), principal.UserID, reqID, principal.DeviceID, s.clock.Now())
+	now := s.clock.Now()
+	leaseUntil := now.Add(s.cfg.ReadyLeaseTTL)
+	rec, err := s.store.TryAcquireReadyLock(r.Context(), principal.UserID, reqID, principal.DeviceID, leaseUntil, now)
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
-			s.cleanupExpiredRequest(principal.UserID, reqID)
+			s.NotifyRequestTerminal(r.Context(), reqID, true)
 		}
 		s.writeStoreError(w, err)
 		return
@@ -1770,8 +1577,8 @@ func (s *Server) handleReadyRequest(w http.ResponseWriter, r *http.Request, prin
 		slog.String("device_id", principal.DeviceID),
 		slog.Uint64("attempt", uint64(rec.Attempt)),
 	)
-	s.hub.notifyWaiters(reqID)
-	s.notifyUserWaiters(principal.UserID)
+	s.pokeMacs(r.Context(), principal.UserID, now, reqID)
+	s.EvaluateRequest(r.Context(), reqID, now)
 	s.writeProto(w, http.StatusOK, &pb.ReadyResponse{Request: rec})
 }
 
@@ -1781,6 +1588,10 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 		return
 	}
 	reqID := r.PathValue("id")
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return
+	}
 	var req pb.SnoozeRequest
 	if err := readProtoBody(r, &req, protocol.ValidateSnoozeRequest); err != nil {
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
@@ -1790,10 +1601,10 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 	triggerAt := now.Add(time.Duration(req.DurationSeconds) * time.Second)
 	escalateAt := triggerAt.Add(s.cfg.EscalateDelay)
 
-	rec, err := s.store.SnoozeRequest(r.Context(), principal.UserID, reqID, triggerAt, escalateAt, now)
+	rec, wasMobileEscalated, err := s.store.SnoozeRequest(r.Context(), principal.UserID, reqID, triggerAt, escalateAt, now)
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
-			s.cleanupExpiredRequest(principal.UserID, reqID)
+			s.NotifyRequestTerminal(r.Context(), reqID, true)
 		}
 		s.writeStoreError(w, err)
 		return
@@ -1802,9 +1613,11 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("request_id", reqID),
 		slog.Int64("trigger_at", rec.TriggerAt),
 	)
-	s.scheduler.ClearDelivery(rec.UserId, reqID)
-	s.hub.notifyWaiters(reqID)
-	s.notifyUserWaiters(rec.UserId)
+	if wasMobileEscalated {
+		s.clearMobileNotifications(r.Context(), rec.UserId, reqID)
+	}
+	s.pokeMacs(r.Context(), rec.UserId, now, reqID)
+	s.EvaluateRequest(r.Context(), reqID, now)
 	s.writeProto(w, http.StatusOK, rec)
 }
 
@@ -1814,6 +1627,10 @@ func (s *Server) handleDenyRequest(w http.ResponseWriter, r *http.Request, princ
 		return
 	}
 	reqID := r.PathValue("id")
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return
+	}
 	// An empty body decodes to a denial without a reason. The relay stores the
 	// deny reason as an opaque envelope and never reads it.
 	var req pb.DenyRequestRequest
@@ -1824,7 +1641,7 @@ func (s *Server) handleDenyRequest(w http.ResponseWriter, r *http.Request, princ
 	rec, err := s.store.DenyRequest(r.Context(), principal.UserID, reqID, req.DenyReason, s.clock.Now())
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
-			s.cleanupExpiredRequest(principal.UserID, reqID)
+			s.NotifyRequestTerminal(r.Context(), reqID, true)
 		}
 		s.writeStoreError(w, err)
 		return
@@ -1833,10 +1650,7 @@ func (s *Server) handleDenyRequest(w http.ResponseWriter, r *http.Request, princ
 		slog.String("request_id", reqID),
 		slog.String("user_id", principal.UserID),
 	)
-	s.scheduler.ClearDelivery(rec.UserId, reqID)
-	s.hub.closeTerminal(reqID, CloseCodeRequestTerminal, "denied")
-	s.hub.notifyWaiters(reqID)
-	s.notifyUserWaiters(rec.UserId)
+	s.NotifyRequestTerminal(r.Context(), reqID, true)
 	s.writeProto(w, http.StatusOK, rec)
 }
 

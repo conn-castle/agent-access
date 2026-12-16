@@ -393,7 +393,7 @@ func TestClientHTTPTimeoutMapsToServiceUnreachable(t *testing.T) {
 	}
 	c.httpClient.Timeout = 40 * time.Millisecond
 
-	_, err = c.GetRequest(context.Background(), "req-timeout", 0)
+	_, err = c.GetRequest(context.Background(), "req_00000000000000000000000000000010")
 	if err == nil {
 		t.Fatal("expected error when httpClient.Timeout fires")
 	}
@@ -410,46 +410,51 @@ func TestClientHTTPTimeoutMapsToServiceUnreachable(t *testing.T) {
 	c2.httpClient.Timeout = 5 * time.Second
 	parentCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, err = c2.GetRequest(parentCtx, "req-parent-timeout", 0)
+	_, err = c2.GetRequest(parentCtx, "req_00000000000000000000000000000011")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded when parent ctx expires, got %v", err)
 	}
 }
 
 func TestWaitBoundedTimeoutPending(t *testing.T) {
+	origPoll := waitPollInterval
+	waitPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { waitPollInterval = origPoll })
+
+	const reqID = "req_00000000000000000000000000000012"
+	var polls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		waitSec := 0
-		if raw := r.URL.Query().Get("wait_seconds"); raw != "" {
-			waitSec, _ = strconv.Atoi(raw)
+		if r.URL.Query().Get("wait_seconds") != "" {
+			t.Errorf("unexpected wait_seconds query parameter on serverless GET: %s", r.URL.RawQuery)
 		}
-		if waitSec > 0 {
-			timer := time.NewTimer(time.Duration(waitSec) * time.Second)
-			defer timer.Stop()
-			select {
-			case <-r.Context().Done():
-				return
-			case <-timer.C:
-			}
-		}
-		raw, _ := proto.Marshal(validTestRecord("req-pending", pb.RequestState_REQUEST_STATE_PENDING))
+		polls.Add(1)
+		raw, _ := proto.Marshal(validTestRecord(reqID, pb.RequestState_REQUEST_STATE_PENDING))
 		w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
 		_, _ = w.Write(raw)
 	}))
 	defer srv.Close()
 
 	saveTestConfig(t, srv.URL)
-	for _, timeout := range []string{"200ms", "1s"} {
+	for _, timeout := range []string{"150ms", "300ms"} {
 		t.Run("timeout_"+timeout, func(t *testing.T) {
 			var out, errBuf bytes.Buffer
-			code := Run(context.Background(), []string{"wait", "--timeout", timeout, "req-pending"}, &out, &errBuf)
+			code := Run(context.Background(), []string{"wait", "--timeout", timeout, reqID}, &out, &errBuf)
 			if code != 0 || strings.TrimSpace(out.String()) != "pending" || errBuf.Len() != 0 {
 				t.Fatalf("wait --timeout %s failed: code=%d stdout=%q stderr=%q", timeout, code, out.String(), errBuf.String())
 			}
 		})
 	}
+	if polls.Load() < 3 {
+		t.Fatalf("expected multiple polling calls, got %d", polls.Load())
+	}
 }
 
 func TestWaitTransientNetworkFailureRecovers(t *testing.T) {
+	origPoll := waitPollInterval
+	waitPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { waitPollInterval = origPoll })
+
+	const reqID = "req_00000000000000000000000000000013"
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := calls.Add(1)
@@ -472,7 +477,7 @@ func TestWaitTransientNetworkFailureRecovers(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write(raw)
 		default:
-			raw, _ := proto.Marshal(validTestRecord("req-recover", pb.RequestState_REQUEST_STATE_COMPLETED))
+			raw, _ := proto.Marshal(validTestRecord(reqID, pb.RequestState_REQUEST_STATE_COMPLETED))
 			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
 			_, _ = w.Write(raw)
 		}
@@ -481,7 +486,7 @@ func TestWaitTransientNetworkFailureRecovers(t *testing.T) {
 
 	saveTestConfig(t, srv.URL)
 	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"wait", "--timeout", "5s", "req-recover"}, &out, &errBuf)
+	code := Run(context.Background(), []string{"wait", "--timeout", "5s", reqID}, &out, &errBuf)
 	if code != 0 || strings.TrimSpace(out.String()) != "completed" || errBuf.Len() != 0 {
 		t.Fatalf("expected wait recovery to succeed with completed, got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
@@ -570,7 +575,7 @@ func TestNewClientSecurityAndNoRedirects(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/target" {
 			targetHits.Add(1)
-			raw, _ := proto.Marshal(validTestRecord("req-1", pb.RequestState_REQUEST_STATE_COMPLETED))
+			raw, _ := proto.Marshal(validTestRecord("req_00000000000000000000000000000014", pb.RequestState_REQUEST_STATE_COMPLETED))
 			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
 			_, _ = w.Write(raw)
 			return
@@ -583,7 +588,7 @@ func TestNewClientSecurityAndNoRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := c.GetRequest(context.Background(), "req-1", 0); err == nil {
+	if _, err := c.GetRequest(context.Background(), "req_00000000000000000000000000000014"); err == nil {
 		t.Fatal("expected GetRequest to refuse HTTP redirect")
 	}
 	if targetHits.Load() != 0 {
@@ -640,7 +645,7 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 					return
 				}
 				if r.Method == http.MethodGet {
-					raw, _ := proto.Marshal(validTestRecord("req-term", tc.getState))
+					raw, _ := proto.Marshal(validTestRecord("req_00000000000000000000000000000015", tc.getState))
 					_, _ = w.Write(raw)
 					return
 				}
@@ -650,7 +655,7 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 
 			saveTestConfig(t, srv.URL)
 			var out, errBuf bytes.Buffer
-			code := Run(context.Background(), []string{"cancel", "req-term"}, &out, &errBuf)
+			code := Run(context.Background(), []string{"cancel", "req_00000000000000000000000000000015"}, &out, &errBuf)
 			if code != tc.wantExit {
 				t.Fatalf("got exit=%d want=%d (stdout=%q stderr=%q)", code, tc.wantExit, out.String(), errBuf.String())
 			}
@@ -665,9 +670,13 @@ func TestCancelAlreadyTerminalAndNotFound(t *testing.T) {
 }
 
 func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
+	const (
+		reqDenied = "req_00000000000000000000000000000016"
+		reqOther  = "req_00000000000000000000000000000017"
+	)
 	const reason = "Wrong AWS account; retry with --profile prod."
 	key := make([]byte, e2ee.KeySize) // Matches saveTestConfig.
-	rec := validTestRecord("req-denied", pb.RequestState_REQUEST_STATE_DENIED)
+	rec := validTestRecord(reqDenied, pb.RequestState_REQUEST_STATE_DENIED)
 	run := func(args []string, wantErr string) string {
 		t.Helper()
 		raw, err := proto.Marshal(rec)
@@ -698,8 +707,8 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 		return out.String()
 	}
 
-	wait := []string{"wait", "--json", "req-denied"}
-	cancel := []string{"cancel", "req-denied"}
+	wait := []string{"wait", "--json", reqDenied}
+	cancel := []string{"cancel", reqDenied}
 	var err error
 	rec.DenyReason, err = e2ee.SealDenyReason(key, rec.Id, rec.HostId, &pb.DenyReasonPayload{Reason: reason})
 	if err != nil {
@@ -714,7 +723,7 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 		t.Fatalf("unexpected cancel output %q", out)
 	}
 
-	const unreadable = "req-denied was denied, but its deny reason could not be read"
+	const unreadable = reqDenied + " was denied, but its deny reason could not be read"
 	// An empty protobuf payload decrypts successfully but has no required reason.
 	rec.DenyReason, err = e2ee.SealStandalone(key, e2ee.PurposeDenyReason, rec.Id, rec.HostId, nil)
 	if err != nil {
@@ -723,7 +732,7 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 	run(wait, unreadable)
 
 	// Reject both a replayed envelope and substitution of the entire valid record.
-	rec.DenyReason, err = e2ee.SealDenyReason(key, "req-other", rec.HostId, &pb.DenyReasonPayload{Reason: reason})
+	rec.DenyReason, err = e2ee.SealDenyReason(key, reqOther, rec.HostId, &pb.DenyReasonPayload{Reason: reason})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,8 +743,8 @@ func TestWaitAndCancelSurfaceEncryptedDenyReason(t *testing.T) {
 	rec.DenyReason.Salt = rec.DenyReason.Salt[:len(rec.DenyReason.Salt)-1]
 	run(wait, unreadable)
 	run(cancel, unreadable)
-	rec.Id = "req-other"
-	const wrongRecord = `relay returned request "req-other", expected "req-denied"`
+	rec.Id = reqOther
+	const wrongRecord = `relay returned request "` + reqOther + `", expected "` + reqDenied + `"`
 	run(wait, wrongRecord)
 	run(cancel, wrongRecord)
 }
@@ -1153,12 +1162,53 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 	}
 }
 
+func acceptTestHostSession(t *testing.T, w http.ResponseWriter, r *http.Request, wantReqID string) (*websocket.Conn, []byte) {
+	t.Helper()
+	if r.URL.Query().Get("role") != "host" || r.URL.Query().Get("request_id") != wantReqID {
+		http.Error(w, "bad host ws query", http.StatusBadRequest)
+		return nil, nil
+	}
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return nil, nil
+	}
+	conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+	msgType, raw, err := conn.Read(r.Context())
+	if err != nil || msgType != websocket.MessageText {
+		_ = conn.CloseNow()
+		return nil, nil
+	}
+	frame, err := protocol.DecodeRelaySocketFrame(raw)
+	if err != nil || frame.GetHostSessionJoin() == nil || len(frame.GetHostSessionJoin().HostNonce) != protocol.SessionNonceSize {
+		_ = conn.CloseNow()
+		return nil, nil
+	}
+	if err := writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}},
+	}); err != nil {
+		_ = conn.CloseNow()
+		return nil, nil
+	}
+	return conn, frame.GetHostSessionJoin().HostNonce
+}
+
+func readTestRelaySocketFrame(ctx context.Context, conn *websocket.Conn) (*pb.RelaySocketFrame, error) {
+	msgType, raw, err := conn.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if msgType != websocket.MessageText {
+		return nil, fmt.Errorf("expected text frame, got %v", msgType)
+	}
+	return protocol.DecodeRelaySocketFrame(raw)
+}
+
 func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv(EnvConfigDir, cfgDir)
 
 	const (
-		reqID  = "req-replay-check"
+		reqID  = "req_00000000000000000000000000000020"
 		hostID = "host-replay"
 		token  = "host-tok"
 	)
@@ -1193,40 +1243,31 @@ func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 			_, _ = w.Write(raw)
 			return
 		}
-		if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
-			hostNonce, err := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-			if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-				http.Error(w, "invalid host nonce", http.StatusBadRequest)
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
 				return
 			}
+			defer conn.CloseNow()
 			appNonce := make([]byte, protocol.SessionNonceSize)
 			if _, err := rand.Read(appNonce); err != nil {
 				t.Fatalf("rand appNonce: %v", err)
 			}
-
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
 			connNum := wsConns.Add(1)
 
 			if connNum == 1 {
 				// Attempt 1: fails with exit code 1, then relay closes WS to force reconnect.
 				c1, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 				wf1, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-				raw1, _ := proto.Marshal(wf1)
-				_ = conn.Write(r.Context(), websocket.MessageBinary, raw1)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf1}})
 
 				for {
-					_, data, err := conn.Read(r.Context())
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
 					if err != nil {
 						return
 					}
-					var wf pb.WireFrame
-					_ = proto.Unmarshal(data, &wf)
-					if wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
-						_ = conn.Close(protocol.CloseCodeAttemptAborted, "retry")
+					if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
+						_ = conn.Close(websocket.StatusNormalClosure, "retry")
 						return
 					}
 				}
@@ -1235,21 +1276,21 @@ func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 			// Connection 2: first replay attempt 1 (must be ignored!), then send attempt 2.
 			replayCipher, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 			wfReplay, _ := replayCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-			rawReplay, _ := proto.Marshal(wfReplay)
-			_ = conn.Write(r.Context(), websocket.MessageBinary, rawReplay)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wfReplay}})
 
 			c2, _ := e2ee.NewSessionCipher(hostKey, reqID, 2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 			wf2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-			raw2, _ := proto.Marshal(wf2)
-			_ = conn.Write(r.Context(), websocket.MessageBinary, raw2)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf2}})
 
 			for {
-				_, data, err := conn.Read(r.Context())
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
 				if err != nil {
 					return
 				}
-				var wf pb.WireFrame
-				_ = proto.Unmarshal(data, &wf)
+				wf := f.GetWireFrame()
+				if wf == nil {
+					continue
+				}
 				if wf.Attempt == 1 {
 					t.Errorf("helper executed replayed attempt 1 across reconnect!")
 				}
@@ -1314,7 +1355,7 @@ func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
 	t.Setenv(EnvConfigDir, cfgDir)
 
 	const (
-		reqID  = "req-confirm-completed"
+		reqID  = "req_00000000000000000000000000000021"
 		hostID = "host-confirm"
 		token  = "host-tok"
 	)
@@ -1348,40 +1389,30 @@ func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
 			_, _ = w.Write(raw)
 			return
 		}
-		if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
-			hostNonce, err := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-			if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-				http.Error(w, "invalid host nonce", http.StatusBadRequest)
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
 				return
 			}
+			defer conn.CloseNow()
 			appNonce := make([]byte, protocol.SessionNonceSize)
 			if _, err := rand.Read(appNonce); err != nil {
 				t.Fatalf("rand appNonce: %v", err)
 			}
-
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
 			connNum := wsConns.Add(1)
 
 			if connNum == 1 {
 				// Attempt 1: command exits 0, but relay drops / fails to persist COMPLETED state!
 				c1, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 				wf1, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-				raw1, _ := proto.Marshal(wf1)
-				_ = conn.Write(r.Context(), websocket.MessageBinary, raw1)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf1}})
 
 				for {
-					_, data, err := conn.Read(r.Context())
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
 					if err != nil {
 						return
 					}
-					var wf pb.WireFrame
-					_ = proto.Unmarshal(data, &wf)
-					if wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
-						// Intentionally do NOT mark state COMPLETED; helper must reconnect!
+					if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
 						_ = conn.Close(websocket.StatusInternalError, "dropped")
 						return
 					}
@@ -1391,17 +1422,14 @@ func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
 			// Attempt 2: relay confirms COMPLETED after receiving CommandExited(0).
 			c2, _ := e2ee.NewSessionCipher(hostKey, reqID, 2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 			wf2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-			raw2, _ := proto.Marshal(wf2)
-			_ = conn.Write(r.Context(), websocket.MessageBinary, raw2)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf2}})
 
 			for {
-				_, data, err := conn.Read(r.Context())
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
 				if err != nil {
 					return
 				}
-				var wf pb.WireFrame
-				_ = proto.Unmarshal(data, &wf)
-				if wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+				if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
 					mu.Lock()
 					state = pb.RequestState_REQUEST_STATE_COMPLETED
 					mu.Unlock()
@@ -1432,16 +1460,40 @@ func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
 	}
 }
 
-func TestDialHostSessionValidatesHostNonceLength(t *testing.T) {
-	c, err := NewClient("https://relay.example.com", "tok")
+func TestResolveWebSocketBaseURLAndDialValidation(t *testing.T) {
+	t.Setenv(EnvWSURL, "")
+	for _, tc := range []struct {
+		httpURL string
+		want    string
+	}{
+		{DefaultRelayURL, DefaultWSURL},
+		{"https://api.agent-access.dev/", DefaultWSURL},
+		{"http://127.0.0.1:8080", "ws://127.0.0.1:8080"},
+		{"http://localhost:9000/", "ws://localhost:9000"},
+		{"https://relay.example.com", "wss://relay.example.com"},
+	} {
+		got, err := ResolveWebSocketBaseURL(tc.httpURL)
+		if err != nil || got != tc.want {
+			t.Fatalf("ResolveWebSocketBaseURL(%q) = (%q, %v), want %q", tc.httpURL, got, err, tc.want)
+		}
+	}
+
+	t.Setenv(EnvWSURL, "wss://custom-ws.example.com/")
+	if got, err := ResolveWebSocketBaseURL(DefaultRelayURL); err != nil || got != "wss://custom-ws.example.com" {
+		t.Fatalf("override ResolveWebSocketBaseURL = (%q, %v)", got, err)
+	}
+	t.Setenv(EnvWSURL, "ws://insecure.example.com")
+	if _, err := ResolveWebSocketBaseURL(DefaultRelayURL); err == nil {
+		t.Fatal("expected non-loopback ws:// override to be rejected")
+	}
+	t.Setenv(EnvWSURL, "")
+
+	c, err := NewClient("https://api.agent-access.dev", "tok")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := c.DialHostSession(context.Background(), "req-1", []byte("short")); err == nil {
-		t.Fatal("expected DialHostSession to reject short host_nonce")
-	}
-	if _, err := c.DialHostSession(context.Background(), "req-1", nil); err == nil {
-		t.Fatal("expected DialHostSession to reject nil host_nonce")
+	if _, err := c.DialHostSession(context.Background(), "req-bad"); err == nil {
+		t.Fatal("expected DialHostSession to reject invalid request_id")
 	}
 }
 
@@ -1450,7 +1502,7 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 	t.Setenv(EnvConfigDir, cfgDir)
 
 	const (
-		reqID  = "req-second-helper"
+		reqID  = "req_00000000000000000000000000000022"
 		hostID = "host-second-helper"
 		token  = "host-tok"
 	)
@@ -1471,7 +1523,6 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 		mu             sync.Mutex
 		state          = pb.RequestState_REQUEST_STATE_PENDING
 		firstHostNonce []byte
-		firstStartRaw  []byte
 		firstWF        *pb.WireFrame
 		wsConns        atomic.Int32
 	)
@@ -1490,46 +1541,40 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 			_, _ = w.Write(raw)
 			return
 		}
-		if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
-			hostNonce, err := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-			if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-				http.Error(w, "invalid host nonce", http.StatusBadRequest)
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
 				return
 			}
+			defer conn.CloseNow()
 			appNonce := make([]byte, protocol.SessionNonceSize)
 			if _, err := rand.Read(appNonce); err != nil {
 				t.Fatalf("rand appNonce: %v", err)
 			}
-
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
 			connNum := wsConns.Add(1)
 
 			if connNum == 1 {
 				c1, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 				wf1, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-				raw1, _ := proto.Marshal(wf1)
 
 				mu.Lock()
 				firstHostNonce = append([]byte(nil), hostNonce...)
-				firstStartRaw = append([]byte(nil), raw1...)
 				firstWF = proto.Clone(wf1).(*pb.WireFrame)
 				mu.Unlock()
 
-				_ = conn.Write(r.Context(), websocket.MessageBinary, raw1)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf1}})
 				for {
-					_, data, err := conn.Read(r.Context())
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
 					if err != nil {
 						return
 					}
-					var wf pb.WireFrame
-					_ = proto.Unmarshal(data, &wf)
-					if wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
-						// Replace first helper cleanly so a fresh second helper starts with highestAttempt=0.
-						_ = conn.Close(protocol.CloseCodeReplaced, "replaced by second helper")
+					if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
+						_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+							Kind: &pb.RelaySocketFrame_SocketClosed{
+								SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, Detail: "replaced by second helper"},
+							},
+						})
+						_ = conn.Close(websocket.StatusNormalClosure, "replaced")
 						return
 					}
 				}
@@ -1538,7 +1583,7 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 			// Second helper connection: must generate a fresh, distinct host_nonce.
 			mu.Lock()
 			prevHostNonce := append([]byte(nil), firstHostNonce...)
-			replayRaw := append([]byte(nil), firstStartRaw...)
+			replayWF := proto.Clone(firstWF).(*pb.WireFrame)
 			tamperedWF := proto.Clone(firstWF).(*pb.WireFrame)
 			mu.Unlock()
 			if bytes.Equal(hostNonce, prevHostNonce) {
@@ -1546,14 +1591,12 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 			}
 
 			// (a1) Replay the exact StartCommand WireFrame from the first helper.
-			_ = conn.Write(r.Context(), websocket.MessageBinary, replayRaw)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: replayWF}})
 
 			// (a2) Also test rewriting plaintext WireFrame.HostNonce to hostNonce while keeping ciphertext bound to prevHostNonce.
 			tamperedWF.HostNonce = append([]byte(nil), hostNonce...)
-			tamperedRaw, _ := proto.Marshal(tamperedWF)
-			_ = conn.Write(r.Context(), websocket.MessageBinary, tamperedRaw)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: tamperedWF}})
 
-			// Wait briefly to prove neither replayed frame starts the command on the second helper.
 			time.Sleep(200 * time.Millisecond)
 			if runsData, err := os.ReadFile(runLogPath); err == nil {
 				if lines := strings.Count(string(runsData), "run"); lines != 1 {
@@ -1564,17 +1607,14 @@ func TestRunHelperSecondHelperRejectsReplayedStartCommandAndAcceptsFreshNonce(t 
 			// (b) Send a fresh StartCommand authenticated to the second helper's host_nonce.
 			c2, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 			wf2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-			raw2, _ := proto.Marshal(wf2)
-			_ = conn.Write(r.Context(), websocket.MessageBinary, raw2)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf2}})
 
 			for {
-				_, data, err := conn.Read(r.Context())
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
 				if err != nil {
 					return
 				}
-				var wf pb.WireFrame
-				_ = proto.Unmarshal(data, &wf)
-				if wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+				if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
 					mu.Lock()
 					state = pb.RequestState_REQUEST_STATE_COMPLETED
 					mu.Unlock()
@@ -1700,7 +1740,7 @@ read -r answer
 printf 'ANS=%s https://github.com/login/device\n' "$answer"
 `
 		hostKey := bytes.Repeat([]byte{0x51}, e2ee.KeySize)
-		const reqID = "req-pty-dsr"
+		const reqID = "req_00000000000000000000000000000023"
 		const hostID = "host-pty-dsr"
 		payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
 			Command:   []string{"/bin/bash", "-c", script},
@@ -1734,19 +1774,14 @@ printf 'ANS=%s https://github.com/login/device\n' "$answer"
 				_, _ = w.Write(raw)
 				return
 			}
-			if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
-				hostNonce, err := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-				if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-					http.Error(w, "invalid host nonce", http.StatusBadRequest)
-					return
-				}
-				appNonce := make([]byte, protocol.SessionNonceSize)
-				_, _ = rand.Read(appNonce)
-				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-				if err != nil {
+			if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+				conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+				if conn == nil {
 					return
 				}
 				defer conn.CloseNow()
+				appNonce := make([]byte, protocol.SessionNonceSize)
+				_, _ = rand.Read(appNonce)
 
 				appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 				if err != nil {
@@ -1754,20 +1789,19 @@ printf 'ANS=%s https://github.com/login/device\n' "$answer"
 					return
 				}
 				startWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-				rawStart, _ := proto.Marshal(startWF)
-				_ = conn.Write(r.Context(), websocket.MessageBinary, rawStart)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF}})
 
 				sentStdin := false
 				for {
-					_, data, err := conn.Read(r.Context())
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
 					if err != nil {
 						return
 					}
-					var wf pb.WireFrame
-					if err := proto.Unmarshal(data, &wf); err != nil {
-						return
+					wf := f.GetWireFrame()
+					if wf == nil {
+						continue
 					}
-					frame, err := appCipher.Open(&wf)
+					frame, err := appCipher.Open(wf)
 					if err != nil {
 						t.Errorf("appCipher.Open: %v", err)
 						return
@@ -1778,8 +1812,7 @@ printf 'ANS=%s https://github.com/login/device\n' "$answer"
 						if !sentStdin && strings.Contains(outputBuf.String(), "R2=24;80R") {
 							sentStdin = true
 							stdinWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("Y\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-							rawIn, _ := proto.Marshal(stdinWF)
-							_ = conn.Write(r.Context(), websocket.MessageBinary, rawIn)
+							_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: stdinWF}})
 						}
 					case *pb.SessionFrame_CapturedUrl:
 						capturedURLs = append(capturedURLs, p.CapturedUrl.Url)
@@ -1835,7 +1868,7 @@ sleep 60
 `, pidFile)
 
 		hostKey := bytes.Repeat([]byte{0x52}, e2ee.KeySize)
-		const reqID = "req-pty-pgid"
+		const reqID = "req_00000000000000000000000000000024"
 		const hostID = "host-pty-pgid"
 		payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
 			Command:   []string{"/bin/sh", "-c", script},
@@ -1865,15 +1898,14 @@ sleep 60
 				_, _ = w.Write(raw)
 				return
 			}
-			if r.URL.Path == "/v1/sessions/"+reqID+"/host" {
-				hostNonce, _ := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-				appNonce := make([]byte, protocol.SessionNonceSize)
-				_, _ = rand.Read(appNonce)
-				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-				if err != nil {
+			if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+				conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+				if conn == nil {
 					return
 				}
 				defer conn.CloseNow()
+				appNonce := make([]byte, protocol.SessionNonceSize)
+				_, _ = rand.Read(appNonce)
 
 				appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 				if err != nil {
@@ -1881,20 +1913,19 @@ sleep 60
 					return
 				}
 				startWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-				rawStart, _ := proto.Marshal(startWF)
-				_ = conn.Write(r.Context(), websocket.MessageBinary, rawStart)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF}})
 
 				aborted := false
 				for {
-					_, data, err := conn.Read(r.Context())
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
 					if err != nil {
 						return
 					}
-					var wf pb.WireFrame
-					if proto.Unmarshal(data, &wf) != nil {
-						return
+					wf := f.GetWireFrame()
+					if wf == nil {
+						continue
 					}
-					frame, err := appCipher.Open(&wf)
+					frame, err := appCipher.Open(wf)
 					if err != nil {
 						t.Errorf("appCipher.Open: %v", err)
 						return
@@ -1904,14 +1935,18 @@ sleep 60
 						if !aborted && strings.Contains(string(p.TerminalOutput.Data), "READY") {
 							aborted = true
 							abortWF, _ := appCipher.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_AbortAttempt{AbortAttempt: &pb.AbortAttempt{Reason: "test abort"}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
-							rawAbort, _ := proto.Marshal(abortWF)
-							_ = conn.Write(r.Context(), websocket.MessageBinary, rawAbort)
+							_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: abortWF}})
 						}
 					case *pb.SessionFrame_CommandExited:
 						stateMu.Lock()
 						state = pb.RequestState_REQUEST_STATE_CANCELLED
 						stateMu.Unlock()
-						_ = conn.Close(protocol.CloseCodeRequestTerminal, "cancelled")
+						_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+							Kind: &pb.RelaySocketFrame_SocketClosed{
+								SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, Detail: "cancelled"},
+							},
+						})
+						_ = conn.Close(websocket.StatusNormalClosure, "cancelled")
 						return
 					}
 				}
@@ -2052,7 +2087,7 @@ func TestWaitCommandHandlesExpiredError(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"wait", "req-expired"}, &out, &errBuf)
+	code := Run(context.Background(), []string{"wait", "req_00000000000000000000000000000025"}, &out, &errBuf)
 	if code != 0 || strings.TrimSpace(out.String()) != "expired" {
 		t.Fatalf("expected exit=0 stdout=expired, got exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
@@ -2075,7 +2110,9 @@ func TestSafeHelperErrorCodeClassifiesErrors(t *testing.T) {
 		want string
 	}{
 		{"nil", nil, ""},
-		{"ws_close", websocket.CloseError{Code: protocol.CloseCodeAttemptAborted, Reason: "abort"}, "ws_close_4001"},
+		{"socket_closed_aborted", &socketClosedError{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED}, "socket_closed_attempt_aborted"},
+		{"socket_closed_terminal", &socketClosedError{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL}, "socket_closed_request_terminal"},
+		{"ws_close", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "bye"}, "ws_close_1001"},
 		{"eof", io.EOF, "eof"},
 		{"unexpected_eof", io.ErrUnexpectedEOF, "unexpected_eof"},
 		{"conn_reset", syscall.ECONNRESET, "conn_reset"},
@@ -2183,5 +2220,256 @@ func TestResolveHostWSKeepaliveConfigValidation(t *testing.T) {
 		if _, _, err := resolveHostWSKeepaliveConfig(); err == nil {
 			t.Fatalf("expected error for invalid keepalive env %+v", tc)
 		}
+	}
+}
+
+func TestSessionReorderBufferOutOfOrderDuplicatesAndWindow(t *testing.T) {
+	buf := NewSessionReorderBuffer()
+	now := time.Now()
+	mk := func(seq uint64) ReorderEntry {
+		return ReorderEntry{WireFrame: &pb.WireFrame{Envelope: &pb.EncryptedEnvelope{Seq: seq}}}
+	}
+
+	// Out-of-order seq=3 and seq=2 buffer until seq=1 arrives.
+	if ready, err := buf.Push(mk(3), now); err != nil || len(ready) != 0 || !buf.HasGap() {
+		t.Fatalf("push 3: ready=%v err=%v gap=%v", ready, err, buf.HasGap())
+	}
+	// Duplicate seq=3 dropped silently.
+	if ready, err := buf.Push(mk(3), now); err != nil || len(ready) != 0 {
+		t.Fatalf("dup 3: ready=%v err=%v", ready, err)
+	}
+	if ready, err := buf.Push(mk(2), now); err != nil || len(ready) != 0 {
+		t.Fatalf("push 2: ready=%v err=%v", ready, err)
+	}
+	ready, err := buf.Push(mk(1), now)
+	if err != nil || len(ready) != 3 || ready[0].Seq() != 1 || ready[1].Seq() != 2 || ready[2].Seq() != 3 || buf.HasGap() {
+		t.Fatalf("push 1 drain: ready=%v err=%v gap=%v", ready, err, buf.HasGap())
+	}
+	// Already-delivered seq=2 dropped silently.
+	if ready, err := buf.Push(mk(2), now); err != nil || len(ready) != 0 {
+		t.Fatalf("stale 2: ready=%v err=%v", ready, err)
+	}
+	// Exceeding 64-frame window fails explicitly.
+	if _, err := buf.Push(mk(4+reorderMaxWindow), now); !errors.Is(err, errReorderWindowExceeded) {
+		t.Fatalf("expected errReorderWindowExceeded, got %v", err)
+	}
+}
+
+func TestRunHelperPreCipherReorderBlobSideChannelAndProactiveReconnect(t *testing.T) {
+	origProactive := hostWSProactiveReconnect
+	origJitter := hostWSProactiveReconnectJitter
+	origCoalesceBytes := ptyCoalesceMaxBytes
+	hostWSProactiveReconnect = 120 * time.Millisecond
+	hostWSProactiveReconnectJitter = 0
+	// Force >20KiB single PTY frame so host exercises S3 blob upload side-channel.
+	ptyCoalesceMaxBytes = 24 * 1024
+	t.Cleanup(func() {
+		hostWSProactiveReconnect = origProactive
+		hostWSProactiveReconnectJitter = origJitter
+		ptyCoalesceMaxBytes = origCoalesceBytes
+	})
+
+	cfgDir := t.TempDir()
+	t.Setenv(EnvConfigDir, cfgDir)
+
+	const (
+		reqID  = "req_00000000000000000000000000000030"
+		hostID = "host-serverless-cli"
+	)
+	hostKey := bytes.Repeat([]byte{0x61}, e2ee.KeySize)
+	// Reads one line from stdin, prints 26 KiB of output (triggers >20KiB blob upload), exits 0.
+	script := `read -r line; printf 'ECHO=%s\n' "$line"; head -c 26000 /dev/zero | tr '\0' 'Z'; printf '\nDONE\n'`
+	payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   []string{"/bin/sh", "-c", script},
+		Reason:    "verify reorder, blobs, JSON ignore, proactive reconnect",
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  "dev",
+	})
+	if err != nil {
+		t.Fatalf("SealRequestPayload: %v", err)
+	}
+
+	var (
+		mu           sync.Mutex
+		state        = pb.RequestState_REQUEST_STATE_PENDING
+		blobs        = make(map[string][]byte)
+		hostConns    atomic.Int32
+		firstConnCh  = make(chan *websocket.Conn, 1)
+		sawBlobRef   atomic.Bool
+		collectedOut bytes.Buffer
+		collectedMu  sync.Mutex
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/requests/"+reqID {
+			mu.Lock()
+			st := state
+			mu.Unlock()
+			rec := validTestRecord(reqID, st)
+			rec.HostId = hostID
+			rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+			rec.Payload = payload
+			raw, _ := proto.Marshal(rec)
+			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+			_, _ = w.Write(raw)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/sessions/"+reqID+"/blobs/") {
+			if r.Method == http.MethodPut {
+				data, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				blobs[r.URL.Path] = data
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if r.Method == http.MethodGet {
+				mu.Lock()
+				data, ok := blobs[r.URL.Path]
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+				_, _ = w.Write(data)
+				return
+			}
+		}
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
+				return
+			}
+			defer conn.CloseNow()
+			num := hostConns.Add(1)
+
+			if num == 1 {
+				// Inject non-protocol API Gateway JSON frame on connection 1 and stay idle until proactive swap!
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"message":"Internal server error","connectionId":"c1"}`))
+				firstConnCh <- conn
+				for {
+					if _, _, err := conn.Read(r.Context()); err != nil {
+						return
+					}
+				}
+			}
+
+			// Connection 2 (proactive reconnect!): send SocketClosed(REPLACED) on superseded conn 1!
+			select {
+			case oldConn := <-firstConnCh:
+				_ = writeSocketFrame(r.Context(), oldConn, &pb.RelaySocketFrame{
+					Kind: &pb.RelaySocketFrame_SocketClosed{
+						SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, Detail: "superseded"},
+					},
+				})
+				_ = oldConn.Close(websocket.StatusNormalClosure, "replaced")
+			default:
+			}
+
+			appNonce := make([]byte, protocol.SessionNonceSize)
+			_, _ = rand.Read(appNonce)
+			appCipher, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+
+			startWF, _ := appCipher.Seal(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			stdinWF, _ := appCipher.Seal(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("OUT_OF_ORDER_OK\n")}},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+
+			// Upload stdinWF (seq=2) as an app->host blob and send WireFrameBlobRef BEFORE seq=1 (StartCommand)!
+			rawStdin, _ := proto.Marshal(stdinWF)
+			mu.Lock()
+			blobs[fmt.Sprintf("/v1/sessions/%s/blobs/1/app_to_host/2", reqID)] = rawStdin
+			mu.Unlock()
+
+			// Send seq=2 BlobRef FIRST, duplicate it, then send seq=1 StartCommand!
+			blobRefFrame := &pb.RelaySocketFrame{
+				Kind: &pb.RelaySocketFrame_WireFrameBlobRef{
+					WireFrameBlobRef: &pb.WireFrameBlobRef{
+						RequestId: reqID,
+						Attempt:   1,
+						Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
+						Seq:       2,
+					},
+				},
+			}
+			_ = writeSocketFrame(r.Context(), conn, blobRefFrame)
+			_ = writeSocketFrame(r.Context(), conn, blobRefFrame)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF}})
+
+			for {
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil {
+					return
+				}
+				var wf *pb.WireFrame
+				if ref := f.GetWireFrameBlobRef(); ref != nil {
+					sawBlobRef.Store(true)
+					path := fmt.Sprintf("/v1/sessions/%s/blobs/%d/host_to_app/%d", ref.RequestId, ref.Attempt, ref.Seq)
+					mu.Lock()
+					blobData := blobs[path]
+					mu.Unlock()
+					var fetched pb.WireFrame
+					if err := proto.Unmarshal(blobData, &fetched); err != nil {
+						t.Errorf("unmarshal host blob: %v", err)
+						return
+					}
+					wf = &fetched
+				} else {
+					wf = f.GetWireFrame()
+				}
+				if wf == nil {
+					continue
+				}
+				frame, err := appCipher.Open(wf)
+				if err != nil {
+					t.Errorf("open frame seq=%d: %v", wf.GetEnvelope().GetSeq(), err)
+					return
+				}
+				switch p := frame.Payload.(type) {
+				case *pb.SessionFrame_TerminalOutput:
+					collectedMu.Lock()
+					collectedOut.Write(p.TerminalOutput.Data)
+					collectedMu.Unlock()
+				case *pb.SessionFrame_CommandExited:
+					mu.Lock()
+					state = pb.RequestState_REQUEST_STATE_COMPLETED
+					mu.Unlock()
+					_ = conn.Close(websocket.StatusNormalClosure, "done")
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := &HostConfig{
+		RelayURL:      srv.URL,
+		HostID:        hostID,
+		HostName:      "dev",
+		HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+		HostToken:     "host-tok",
+		UserID:        "user-test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := RunHelper(ctx, cfg, reqID); err != nil {
+		t.Fatalf("RunHelper: %v", err)
+	}
+	if hostConns.Load() < 2 {
+		t.Fatalf("expected proactive reconnect (>=2 host connections), got %d", hostConns.Load())
+	}
+	if !sawBlobRef.Load() {
+		t.Fatal("expected host to upload >20 KiB PTY output via S3 blob side-channel")
+	}
+	collectedMu.Lock()
+	outStr := collectedOut.String()
+	collectedMu.Unlock()
+	if !strings.Contains(outStr, "ECHO=OUT_OF_ORDER_OK") || !strings.Contains(outStr, "DONE") {
+		t.Fatalf("expected pre-cipher reordered stdin + full output, got len=%d", len(outStr))
 	}
 }

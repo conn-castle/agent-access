@@ -60,7 +60,14 @@ enum MacPresenceStatus {
   MAC_PRESENCE_STATUS_ONLINE_UNLOCKED = 1;
   MAC_PRESENCE_STATUS_LOCKED = 2;
   MAC_PRESENCE_STATUS_SLEEPING = 3;
-  MAC_PRESENCE_STATUS_OFFLINE = 4;
+}
+
+// Application-level WebSocket close reason carried inside SocketClosed frames.
+enum SocketCloseReason {
+  SOCKET_CLOSE_REASON_UNSPECIFIED = 0;
+  SOCKET_CLOSE_REASON_ATTEMPT_ABORTED = 1;
+  SOCKET_CLOSE_REASON_REQUEST_TERMINAL = 2;
+  SOCKET_CLOSE_REASON_REPLACED = 3;
 }
 
 // Standard error response body returned by the relay.
@@ -234,6 +241,61 @@ message WireFrame {
   bytes app_nonce = 7;
 }
 
+// Pointer to an encrypted WireFrame stored in S3 when raw serialized size exceeds
+// the inline WebSocket cap (20 KiB). CommandExited is always sent inline.
+message WireFrameBlobRef {
+  string request_id = 1;
+  uint32 attempt = 2;
+  FrameDirection direction = 3;
+  uint64 seq = 4;
+}
+
+message SocketPing {}
+
+message SocketPong {}
+
+message SocketClosed {
+  SocketCloseReason reason = 1;
+  string detail = 2;
+}
+
+message HostSessionJoin {
+  bytes host_nonce = 1; // Exact 32 bytes.
+}
+
+message HostSessionJoined {}
+
+message AppSessionJoin {}
+
+message AppSessionJoined {
+  bytes host_nonce = 1; // Exact 32 bytes.
+}
+
+message MacPresenceUpdate {
+  MacPresenceStatus status = 1;
+  repeated string shown_request_ids = 2;
+}
+
+// Empty poke signaling Mac clients to fetch authoritative state via GET /v1/requests.
+message RequestsChanged {}
+
+// Canonical WebSocket envelope encoded as standard Base64 UTF-8 text frames.
+message RelaySocketFrame {
+  oneof kind {
+    SocketPing socket_ping = 1;
+    SocketPong socket_pong = 2;
+    SocketClosed socket_closed = 3;
+    WireFrame wire_frame = 4;
+    WireFrameBlobRef wire_frame_blob_ref = 5;
+    HostSessionJoin host_session_join = 6;
+    HostSessionJoined host_session_joined = 7;
+    AppSessionJoin app_session_join = 8;
+    AppSessionJoined app_session_joined = 9;
+    MacPresenceUpdate mac_presence_update = 10;
+    RequestsChanged requests_changed = 11;
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Relay Storage & HTTP API Messages (plaintext routing/timing metadata only)
 // -----------------------------------------------------------------------------
@@ -318,11 +380,6 @@ message RegisterDeviceResponse {
 message ListDevicesResponse {
   repeated DeviceRecord devices = 1;
   repeated HostRecord hosts = 2;
-}
-
-message UpdatePresenceRequest {
-  MacPresenceStatus status = 1;
-  repeated string shown_request_ids = 2;
 }
 
 // Host Pairing HTTP messages.

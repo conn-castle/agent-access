@@ -385,11 +385,10 @@ public final class AppCoordinator {
         try await relayClient.deleteAccount(authorizationCode: authorizationCode)
 
         await tearDownActiveSessionState(
-            closeCode: RelayWebSocketCloseCode.requestTerminal,
             reason: "account deleted",
-            loopbackError: RelayClientError.sessionClosed(
-                closeCode: RelayWebSocketCloseCode.requestTerminal,
-                reason: "account deleted"
+            loopbackError: RelayClientError.socketClosed(
+                reason: .requestTerminal,
+                detail: "account deleted"
             )
         )
 
@@ -468,7 +467,7 @@ public final class AppCoordinator {
 
     // MARK: - Requests
 
-    public func refreshRequests(waitSeconds: Int? = nil) async throws {
+    public func refreshRequests() async throws {
         guard let userID, !userID.isEmpty else {
             throw AppCoordinatorError.notSignedIn
         }
@@ -507,7 +506,7 @@ public final class AppCoordinator {
 
         let response: Agentaccess_V1_ListRequestsResponse
         do {
-            response = try await relayClient.listRequests(waitSeconds: waitSeconds)
+            response = try await relayClient.listRequests()
         } catch let relayErr as RelayClientError {
             if case .subscriptionInactive = relayErr {
                 lastErrorIsSubscriptionInactive = true
@@ -644,7 +643,7 @@ public final class AppCoordinator {
         if let existing = requests.first(where: { $0.id == requestID }) {
             targetRequest = existing
         } else {
-            let record = try await relayClient.getRequest(id: requestID, waitSeconds: nil)
+            let record = try await relayClient.getRequest(id: requestID)
             try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
             let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
             let payload = try E2EE.openRequestPayload(
@@ -724,7 +723,7 @@ public final class AppCoordinator {
         do {
             try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
         } catch {
-            socket.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "session start cancelled")
+            socket.close(reason: "session start cancelled")
             if self.activeSessionInstanceID == nil {
                 revertRequestToPending(requestID: requestID)
             }
@@ -806,7 +805,7 @@ public final class AppCoordinator {
             if let frameSender {
                 await frameSender.close()
             }
-            socket.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "failed to initialize session")
+            socket.close(reason: "failed to initialize session")
             if self.activeSessionInstanceID == sessionInstanceID {
                 revertRequestToPending(requestID: requestID)
                 activeSocket = nil
@@ -895,7 +894,7 @@ public final class AppCoordinator {
             await sender.close()
         }
 
-        socket?.close(code: RelayWebSocketCloseCode.attemptAborted, reason: reason)
+        socket?.close(reason: reason)
 
         guard activeSessionInstanceID == sessionInstanceID || activeSession?.sessionInstanceID == sessionInstanceID else {
             return
@@ -914,7 +913,7 @@ public final class AppCoordinator {
         isStartingSession = false
         startingRequestID = nil
         cancelPendingLoopbackContinuations(
-            with: RelayClientError.sessionClosed(closeCode: RelayWebSocketCloseCode.attemptAborted, reason: reason)
+            with: RelayClientError.socketClosed(reason: .attemptAborted, detail: reason)
         )
         revertRequestToPending(requestID: session.request.id)
         activeSession = nil
@@ -1028,18 +1027,11 @@ public final class AppCoordinator {
         try await relayClient.updateAPNsToken(deviceID: deviceID, apnsToken: token)
     }
 
-    public func updateMacPresence(
-        status: Agentaccess_V1_MacPresenceStatus,
-        shownRequestIDs: [String] = []
-    ) async throws {
-        guard let deviceID, !deviceID.isEmpty else {
+    public func connectMacPresenceSocket() async throws -> MacPresenceSocket {
+        guard isSignedIn, let deviceID, !deviceID.isEmpty else {
             throw AppCoordinatorError.notSignedIn
         }
-        try await relayClient.updateMacPresence(
-            deviceID: deviceID,
-            status: status,
-            shownRequestIDs: shownRequestIDs
-        )
+        return try await relayClient.connectMacPresenceSocket()
     }
 
     public func clearBrowserSession() async {
@@ -1193,6 +1185,74 @@ public final class AppCoordinator {
         )
     }
 
+    private func receiveWithGapDeadline(
+        socket: AppSessionSocket,
+        reorderBuffer: SessionReorderBuffer,
+        gapTimeout: Duration
+    ) async throws -> AppSessionInboundEvent {
+        guard let gapSince = reorderBuffer.gapSince, reorderBuffer.hasGap else {
+            return try await socket.receive()
+        }
+        let elapsed = gapSince.duration(to: .now)
+        if elapsed >= gapTimeout {
+            throw SessionReorderError.gapTimeout
+        }
+        let remaining = gapTimeout - elapsed
+        return try await withThrowingTaskGroup(of: AppSessionInboundEvent.self) { group in
+            group.addTask {
+                try await socket.receive()
+            }
+            group.addTask {
+                try await Task.sleep(for: remaining)
+                throw SessionReorderError.gapTimeout
+            }
+            let event = try await group.next()!
+            group.cancelAll()
+            return event
+        }
+    }
+
+    private func fetchSessionBlobWithTimeout(
+        ref: Agentaccess_V1_WireFrameBlobRef,
+        timeout: Duration
+    ) async throws -> Agentaccess_V1_WireFrame {
+        let client = self.relayClient
+        return try await withThrowingTaskGroup(of: Agentaccess_V1_WireFrame.self) { group in
+            group.addTask {
+                try await client.getSessionBlob(
+                    requestID: ref.requestID,
+                    attempt: ref.attempt,
+                    direction: ref.direction,
+                    seq: ref.seq
+                )
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw SessionReorderError.blobFetchTimeout
+            }
+            let wf = try await group.next()!
+            group.cancelAll()
+            return wf
+        }
+    }
+
+    private func finalizeTerminalSessionClose(
+        requestID: String,
+        attempt: UInt32,
+        sessionInstanceID: UUID,
+        detail: String
+    ) {
+        DiagnosticLog.info("session", "session_terminal_close", fields: [
+            "attempt": "\(attempt)",
+            "detail": detail,
+        ])
+        requests.removeAll { $0.id == requestID }
+        cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
+        if activeSession?.isCompleted != true {
+            activeSession = nil
+        }
+    }
+
     private func runSessionReceiveLoop(
         requestID: String,
         attempt: UInt32,
@@ -1200,34 +1260,155 @@ public final class AppCoordinator {
         socket: AppSessionSocket,
         cipher: SessionCipher
     ) async {
+        var reorderBuffer = SessionReorderBuffer()
+        var sawTerminalClose = false
+        var terminalDetail = ""
+
         while !Task.isCancelled {
             guard activeSessionInstanceID == sessionInstanceID else { return }
             do {
-                let wireFrame = try await socket.receive()
-                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
-                let sessionFrame = try cipher.open(wireFrame)
-                handleInboundSessionFrame(
-                    sessionFrame,
-                    requestID: requestID,
-                    sessionInstanceID: sessionInstanceID
+                let event = try await receiveWithGapDeadline(
+                    socket: socket,
+                    reorderBuffer: reorderBuffer,
+                    gapTimeout: SessionReorderBuffer.defaultGapTimeout
                 )
-                if activeSession == nil || activeSession?.isCompleted == true || activeSession?.isFailed == true || activeSessionInstanceID != sessionInstanceID {
+                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+
+                let entry: ReorderEntry
+                switch event {
+                case .wireFrame(let wf):
+                    guard wf.requestID == requestID,
+                          wf.attempt == attempt,
+                          wf.direction == .hostToApp else {
+                        continue
+                    }
+                    entry = .wireFrame(wf)
+                case .blobRef(let ref):
+                    guard ref.requestID == requestID,
+                          ref.attempt == attempt,
+                          ref.direction == .hostToApp else {
+                        continue
+                    }
+                    entry = .blobRef(ref)
+                case .socketClosed(let reason, let detail):
+                    if reason == .requestTerminal {
+                        if reorderBuffer.hasGap {
+                            // Finish draining buffered frames & head-of-line blobs before closing UI.
+                            sawTerminalClose = true
+                            terminalDetail = detail
+                            continue
+                        }
+                        finalizeTerminalSessionClose(
+                            requestID: requestID,
+                            attempt: attempt,
+                            sessionInstanceID: sessionInstanceID,
+                            detail: detail
+                        )
+                        return
+                    }
+                    let msg = detail.isEmpty ? "Session interrupted (\(reason))." : detail
+                    handleRecoverableSessionFailure(
+                        requestID: requestID,
+                        sessionInstanceID: sessionInstanceID,
+                        message: msg,
+                        exitCode: nil,
+                        reasonKind: "socket_closed_\(reason)"
+                    )
+                    return
+                }
+
+                let ready = try reorderBuffer.push(entry, now: .now)
+                for item in ready {
+                    let wireFrame: Agentaccess_V1_WireFrame
+                    switch item {
+                    case .wireFrame(let wf):
+                        wireFrame = wf
+                    case .blobRef(let ref):
+                        wireFrame = try await fetchSessionBlobWithTimeout(
+                            ref: ref,
+                            timeout: SessionReorderBuffer.defaultBlobFetchTimeout
+                        )
+                        // Exclude blob download time from the 5s reorder gap timeout.
+                        reorderBuffer.resetGapClock(now: .now)
+                    }
+                    guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                    let sessionFrame = try cipher.open(wireFrame)
+                    handleInboundSessionFrame(
+                        sessionFrame,
+                        requestID: requestID,
+                        sessionInstanceID: sessionInstanceID
+                    )
+                    if activeSession == nil || activeSession?.isCompleted == true || activeSession?.isFailed == true || activeSessionInstanceID != sessionInstanceID {
+                        return
+                    }
+                }
+
+                if sawTerminalClose && !reorderBuffer.hasGap {
+                    finalizeTerminalSessionClose(
+                        requestID: requestID,
+                        attempt: attempt,
+                        sessionInstanceID: sessionInstanceID,
+                        detail: terminalDetail
+                    )
                     return
                 }
             } catch is CancellationError {
                 return
+            } catch let reorderErr as SessionReorderError {
+                guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                if sawTerminalClose {
+                    finalizeTerminalSessionClose(
+                        requestID: requestID,
+                        attempt: attempt,
+                        sessionInstanceID: sessionInstanceID,
+                        detail: terminalDetail
+                    )
+                    return
+                }
+                handleRecoverableSessionFailure(
+                    requestID: requestID,
+                    sessionInstanceID: sessionInstanceID,
+                    message: reorderErr.localizedDescription,
+                    exitCode: nil,
+                    reasonKind: "reorder_error"
+                )
+                return
             } catch let relayErr as RelayClientError {
                 guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
-                if case .sessionClosed(let code, _) = relayErr,
-                   code == RelayWebSocketCloseCode.requestTerminal {
-                    DiagnosticLog.info("session", "session_terminal_close", fields: [
-                        "attempt": "\(attempt)",
-                        "close_code": "\(code)",
-                    ])
-                    requests.removeAll { $0.id == requestID }
-                    cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
-                    if activeSession?.isCompleted != true {
-                        activeSession = nil
+                if sawTerminalClose {
+                    finalizeTerminalSessionClose(
+                        requestID: requestID,
+                        attempt: attempt,
+                        sessionInstanceID: sessionInstanceID,
+                        detail: terminalDetail
+                    )
+                    return
+                }
+                if case .socketClosed(let reason, let detail) = relayErr, reason == .requestTerminal {
+                    finalizeTerminalSessionClose(
+                        requestID: requestID,
+                        attempt: attempt,
+                        sessionInstanceID: sessionInstanceID,
+                        detail: detail ?? ""
+                    )
+                    return
+                }
+                // On unexplained WS close/network drop, re-derive authoritative state over HTTP.
+                if let authoritative = try? await relayClient.getRequest(id: requestID),
+                   isTerminalState(authoritative.state) {
+                    guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
+                    if authoritative.state == .completed {
+                        activeSession?.isCompleted = true
+                        requests.removeAll { $0.id == requestID }
+                        cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
+                        scheduleCompletedAutoDismiss(for: sessionInstanceID)
+                    } else {
+                        finalizeTerminalSessionClose(
+                            requestID: requestID,
+                            attempt: attempt,
+                            sessionInstanceID: sessionInstanceID,
+                            detail: formatRequestState(authoritative.state)
+                        )
                     }
                     return
                 }
@@ -1378,7 +1559,7 @@ public final class AppCoordinator {
                 await senderToClose.close()
             }
         }
-        activeSocket?.close(code: 1000, reason: closeReason)
+        activeSocket?.close(reason: closeReason)
         activeSocket = nil
         activeCipher = nil
         activeScanner = nil
@@ -1394,7 +1575,6 @@ public final class AppCoordinator {
     }
 
     private func tearDownActiveSessionState(
-        closeCode: Int,
         reason: String?,
         loopbackError: Error
     ) async {
@@ -1410,7 +1590,7 @@ public final class AppCoordinator {
             await sender.close()
         }
         activeFrameSender = nil
-        activeSocket?.close(code: closeCode, reason: reason)
+        activeSocket?.close(reason: reason)
         activeSocket = nil
         activeCipher = nil
         activeScanner = nil
@@ -1609,11 +1789,10 @@ public final class AppCoordinator {
         try await relayClient.revokeDeviceOrHost(id: id)
         if isSelfRevoke {
             await tearDownActiveSessionState(
-                closeCode: RelayWebSocketCloseCode.requestTerminal,
                 reason: "device revoked",
-                loopbackError: RelayClientError.sessionClosed(
-                    closeCode: RelayWebSocketCloseCode.requestTerminal,
-                    reason: "device revoked"
+                loopbackError: RelayClientError.socketClosed(
+                    reason: .requestTerminal,
+                    detail: "device revoked"
                 )
             )
             // Preserve the shared iCloud Keychain account key while clearing this device's session.
@@ -1662,7 +1841,7 @@ public final class AppCoordinator {
                 }
             }
             activeFrameSender = nil
-            activeSocket?.close(code: RelayWebSocketCloseCode.attemptAborted, reason: "relay origin changed")
+            activeSocket?.close(reason: "relay origin changed")
             activeSocket = nil
             activeCipher = nil
             activeScanner = nil

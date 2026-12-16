@@ -8,7 +8,7 @@ PROTO_FILES := protocol/agentaccess.proto
 GO_DIRS := cli e2e internal protocol relay
 GO_PKGS := ./cli/... ./e2e/... ./internal/... ./protocol/... ./relay/...
 
-.PHONY: help check check-apple check-e2e check-infra check-web fmt lint proto proto-check test build-cli build-relay run-relay clean
+.PHONY: help check check-apple check-e2e check-infra check-web fmt lint proto proto-check test build-cli build-relay build-lambda run-relay clean
 
 help:
 	@echo "Targets:"
@@ -26,6 +26,7 @@ help:
 	@echo "  make test         Run unit and integration tests (uncached)"
 	@echo "  make build-cli    Build local agent-access CLI binary"
 	@echo "  make build-relay  Build local relay server binary"
+	@echo "  make build-lambda Build ARM64 Linux AWS Lambda bootstrap binary"
 	@echo "  make run-relay    Run local relay server for development (--dev-auth)"
 	@echo "  make clean        Remove local build artifacts"
 
@@ -45,7 +46,10 @@ check-e2e:
 
 check-infra:
 	cd infra && npm test && CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 \
-		RELAY_IMAGE_DIGEST=sha256:$$(printf '%064d' 0) RELEASE_REVISION=$$(printf '%040d' 0) \
+		RELAY_IMAGE_DIGEST=sha256:$$(printf '%064d' 0) \
+		RELAY_ARTIFACT_KEY=releases/$$(printf '%040d' 0).zip \
+		RELAY_ARTIFACT_SHA256=$$(printf '%064d' 0) \
+		RELEASE_REVISION=$$(printf '%040d' 0) \
 		MIN_CLI_VERSION=0.2.0 npx cdk synth --quiet >/dev/null
 
 check-web:
@@ -92,6 +96,10 @@ build-cli:
 build-relay:
 	mkdir -p bin
 	go build -o bin/agent-access-relay ./relay/cmd/agent-access-relay
+
+build-lambda:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags lambda.norpc -o bin/bootstrap ./relay/cmd/agent-access-lambda
 
 run-relay:
 	go run ./relay/cmd/agent-access-relay --dev-auth

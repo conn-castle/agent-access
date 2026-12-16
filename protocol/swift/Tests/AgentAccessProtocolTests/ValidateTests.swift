@@ -3,6 +3,9 @@ import SwiftProtobuf
 import Testing
 @testable import AgentAccessProtocol
 
+private let testReqID1 = "req_0123456789abcdef0123456789abcdef"
+private let testReqID2 = "req_fedcba9876543210fedcba9876543210"
+
 private func makeSessionEnvelope(seq: UInt64 = 1) -> Agentaccess_V1_EncryptedEnvelope {
     var env = Agentaccess_V1_EncryptedEnvelope()
     env.version = ProtocolConstants.envelopeVersionV1
@@ -233,7 +236,7 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     #expect(throws: ProtocolValidationError.self) { try validateDenyRequestRequest(request) }
 
     var record = Agentaccess_V1_AuthRequestRecord()
-    record.id = "req-1"
+    record.id = testReqID1
     record.userID = "user-1"
     record.hostID = "host-1"
     record.state = .denied
@@ -298,7 +301,7 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     let env = makeSessionEnvelope(seq: 1)
 
     var wf = Agentaccess_V1_WireFrame()
-    wf.requestID = "req-1"
+    wf.requestID = testReqID1
     wf.attempt = 1
     wf.direction = .appToHost
     wf.envelope = env
@@ -553,4 +556,99 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     var denial = Agentaccess_V1_DenyRequestRequest()
     denial.denyReason = env
     #expect(throws: ProtocolValidationError.self) { try validateDenyRequestRequest(denial) }
+}
+
+@Test func requestIDAndRelaySocketFrameCodec() throws {
+    #expect(isValidRequestID(testReqID1))
+    #expect(isValidRequestID(testReqID2))
+    for bad in [
+        "",
+        "req-1",
+        "req_0123456789ABCDEF0123456789abcdef",
+        "req_0123456789abcdef0123456789abcde",
+        "req_0123456789abcdef0123456789abcdef0",
+        "req_0123456789abcdef0123456789abcdeg",
+        "req_../0123456789abcdef0123456789ab",
+    ] {
+        #expect(!isValidRequestID(bad))
+    }
+
+    #expect(try formatFrameDirection(.hostToApp) == "host_to_app")
+    #expect(try formatFrameDirection(.appToHost) == "app_to_host")
+    #expect(try parseFrameDirection("host_to_app") == .hostToApp)
+    #expect(try parseFrameDirection("app_to_host") == .appToHost)
+    #expect(throws: ProtocolValidationError.self) { _ = try parseFrameDirection("other") }
+
+    let hostNonce = Data(repeating: 0x11, count: ProtocolConstants.sessionNonceSize)
+    let appNonce = Data(repeating: 0x22, count: ProtocolConstants.sessionNonceSize)
+
+    var wf = Agentaccess_V1_WireFrame()
+    wf.requestID = testReqID1
+    wf.attempt = 1
+    wf.direction = .hostToApp
+    wf.envelope = makeSessionEnvelope(seq: 1)
+    wf.hostNonce = hostNonce
+    wf.appNonce = appNonce
+
+    var blobRef = Agentaccess_V1_WireFrameBlobRef()
+    blobRef.requestID = testReqID1
+    blobRef.attempt = 1
+    blobRef.direction = .hostToApp
+    blobRef.seq = 2
+
+    var hostJoin = Agentaccess_V1_HostSessionJoin()
+    hostJoin.hostNonce = hostNonce
+
+    var appJoined = Agentaccess_V1_AppSessionJoined()
+    appJoined.hostNonce = hostNonce
+
+    var presence = Agentaccess_V1_MacPresenceUpdate()
+    presence.status = .onlineUnlocked
+    presence.shownRequestIds = [testReqID1]
+
+    var closed = Agentaccess_V1_SocketClosed()
+    closed.reason = .requestTerminal
+    closed.detail = "done"
+
+    let validFrames: [Agentaccess_V1_RelaySocketFrame] = [
+        .with { $0.socketPing = Agentaccess_V1_SocketPing() },
+        .with { $0.socketPong = Agentaccess_V1_SocketPong() },
+        .with { $0.socketClosed = closed },
+        .with { $0.wireFrame = wf },
+        .with { $0.wireFrameBlobRef = blobRef },
+        .with { $0.hostSessionJoin = hostJoin },
+        .with { $0.hostSessionJoined = Agentaccess_V1_HostSessionJoined() },
+        .with { $0.appSessionJoin = Agentaccess_V1_AppSessionJoin() },
+        .with { $0.appSessionJoined = appJoined },
+        .with { $0.macPresenceUpdate = presence },
+        .with { $0.requestsChanged = Agentaccess_V1_RequestsChanged() },
+    ]
+    for frame in validFrames {
+        let encoded = try encodeRelaySocketFrame(frame)
+        let decoded = try decodeRelaySocketFrame(encoded)
+        #expect(decoded == frame)
+    }
+
+    // Reject API GW JSON error frame, empty frame, oversize frame, and conflicting oneofs.
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try decodeRelaySocketFrame("{\"message\":\"Internal server error\"}")
+    }
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try decodeRelaySocketFrame("")
+    }
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try decodeRelaySocketFrame(String(repeating: "A", count: ProtocolConstants.maxWebSocketFrameBytes + 1))
+    }
+    let pingRaw = try Agentaccess_V1_RelaySocketFrame.with { $0.socketPing = Agentaccess_V1_SocketPing() }.serializedData()
+    let pongRaw = try Agentaccess_V1_RelaySocketFrame.with { $0.socketPong = Agentaccess_V1_SocketPong() }.serializedData()
+    #expect(throws: ProtocolValidationError.self) {
+        _ = try StrictProtobuf.decode(Agentaccess_V1_RelaySocketFrame.self, from: pingRaw + pongRaw, validate: validateRelaySocketFrame)
+    }
+
+    // Reject removed OFFLINE (4) status on MacPresenceUpdate.
+    var offlinePresence = presence
+    offlinePresence.status = .UNRECOGNIZED(4)
+    #expect(throws: ProtocolValidationError.self) {
+        try validateMacPresenceUpdate(offlinePresence)
+    }
 }

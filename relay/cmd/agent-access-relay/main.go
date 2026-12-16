@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -193,16 +192,6 @@ func buildRelayRuntime(
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = devAuth
 	cfg.RequireSealedReader = true
-	if wsKeepaliveInterval, err := parseOptionalPositiveDurationEnv("RELAY_WS_KEEPALIVE_INTERVAL", lookupEnv("RELAY_WS_KEEPALIVE_INTERVAL")); err != nil {
-		return nil, err
-	} else if wsKeepaliveInterval > 0 {
-		cfg.WSKeepaliveInterval = wsKeepaliveInterval
-	}
-	if wsKeepaliveTimeout, err := parseOptionalPositiveDurationEnv("RELAY_WS_KEEPALIVE_TIMEOUT", lookupEnv("RELAY_WS_KEEPALIVE_TIMEOUT")); err != nil {
-		return nil, err
-	} else if wsKeepaliveTimeout > 0 {
-		cfg.WSKeepaliveTimeout = wsKeepaliveTimeout
-	}
 	if productID != "" {
 		cfg.ExpectedProductID = productID
 	}
@@ -250,6 +239,7 @@ func buildRelayRuntime(
 			PrivateKeyPEM:  apnsPrivateKey,
 			UseSandbox:     apnsUseSandbox,
 			Logger:         logger,
+			JWTStore:       store,
 			OnUnregistered: onUnregisteredDeviceToken(store, logger),
 		})
 		if err != nil {
@@ -311,12 +301,6 @@ func main() {
 
 	listenAddr := resolveListenAddr(*addr, addrExplicit, os.Getenv)
 	srv := relay.NewServer(rt.store, relay.RealClock{}, rt.notifier, logger, rt.cfg)
-	var schedulerWG sync.WaitGroup
-	schedulerWG.Add(1)
-	go func() {
-		defer schedulerWG.Done()
-		srv.RunScheduler(ctx)
-	}()
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
@@ -348,10 +332,8 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		cancel()
 		<-shutdownDone
-		schedulerWG.Wait()
 		logger.Error("relay server failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 	<-shutdownDone
-	schedulerWG.Wait()
 }

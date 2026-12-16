@@ -91,22 +91,43 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
         try URLSessionRelayClient(baseURL: URL(string: "http://agent-access.dev")!)
     }
     #expect(throws: RelayClientError.self) {
-        try RelayURLValidator.webSocketURL(baseURL: URL(string: "http://relay.example.com")!, path: "/v1/sessions/r1/app")
+        try RelayURLValidator.webSocketURL(baseURL: URL(string: "http://relay.example.com")!)
     }
+    #expect(throws: RelayClientError.self) {
+        try RelayURLValidator.validateWSBaseURL(URL(string: "ws://insecure.example.com")!)
+    }
+
+    let defaultWS = try RelayURLValidator.webSocketURL(
+        baseURL: AgentAccessConstants.defaultRelayURL,
+        queryItems: [URLQueryItem(name: "role", value: "mac")]
+    )
+    #expect(defaultWS.absoluteString == "wss://ws.agent-access.dev/?role=mac")
+
+    let overrideWS = try RelayURLValidator.webSocketURL(
+        baseURL: AgentAccessConstants.defaultRelayURL,
+        wsBaseURLOverride: URL(string: "wss://custom-ws.example.com/")!,
+        queryItems: [URLQueryItem(name: "role", value: "mac")]
+    )
+    #expect(overrideWS.absoluteString == "wss://custom-ws.example.com/?role=mac")
 
     let prodClient = try URLSessionRelayClient(baseURL: URL(string: "https://agent-access.dev/")!)
     #expect(prodClient.baseURL.absoluteString == "https://agent-access.dev")
 
     let prodWS = try RelayURLValidator.webSocketURL(
         baseURL: prodClient.baseURL,
-        path: "/v1/sessions/r1/app",
-        queryItems: [URLQueryItem(name: "attempt", value: "2")]
+        queryItems: [
+            URLQueryItem(name: "role", value: "app"),
+            URLQueryItem(name: "attempt", value: "2"),
+        ]
     )
-    #expect(prodWS.absoluteString == "wss://agent-access.dev/v1/sessions/r1/app?attempt=2")
+    #expect(prodWS.absoluteString == "wss://agent-access.dev/?role=app&attempt=2")
 
     for loopback in ["http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"] {
         let client = try URLSessionRelayClient(baseURL: URL(string: loopback)!)
-        let ws = try RelayURLValidator.webSocketURL(baseURL: client.baseURL, path: "/v1/sessions/r1/app")
+        let ws = try RelayURLValidator.webSocketURL(
+            baseURL: client.baseURL,
+            queryItems: [URLQueryItem(name: "role", value: "mac")]
+        )
         #expect(ws.scheme == "ws")
     }
 }
@@ -441,12 +462,23 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
     #expect(recordedPaths == ["/v1/billing/appstore/verify", "/v1/billing/appstore/restore"])
 }
 
-@Test func relayClientConnectAppSessionReadsHostNonceAndExchangesBinaryFrames() async throws {
+private func encodeServerTextWSFrame(_ text: String) -> Data {
+    let payload = Data(text.utf8)
+    var wsFrame = Data([0x81]) // FIN + Text frame
+    if payload.count < 126 {
+        wsFrame.append(UInt8(payload.count))
+    } else {
+        wsFrame.append(126)
+        var len = UInt16(payload.count).bigEndian
+        withUnsafeBytes(of: &len) { wsFrame.append(contentsOf: $0) }
+    }
+    wsFrame.append(payload)
+    return wsFrame
+}
+
+@Test func relayClientConnectAppSessionJoinsAndExchangesTextFramesAndIgnoresGatewayJSON() async throws {
+    let reqID = "req_000000000000000000000000000000a1"
     let expectedHostNonce = Data((0..<32).map { UInt8($0 + 1) })
-    let base64URLNonce = expectedHostNonce.base64EncodedString()
-        .replacingOccurrences(of: "+", with: "-")
-        .replacingOccurrences(of: "/", with: "_")
-        .replacingOccurrences(of: "=", with: "")
 
     let listener = try NWListener(using: .tcp, on: .any)
     let portQueue = DispatchQueue(label: "ws-test-listener")
@@ -486,37 +518,41 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
                     "Upgrade: websocket",
                     "Connection: Upgrade",
                     "Sec-WebSocket-Accept: \(accept)",
-                    "X-Host-Nonce: \(base64URLNonce)",
                     "",
                     "",
                 ].joined(separator: "\r\n")
 
                 conn.send(content: Data(handshake.utf8), completion: .contentProcessed { _ in
-                    // Send a binary WebSocket WireFrame from server -> client
-                    var env = Agentaccess_V1_EncryptedEnvelope()
-                    env.version = 1
-                    env.seq = 1
-                    env.ciphertext = Data(repeating: 0xAA, count: 24)
+                    // Wait for client's AppSessionJoin text frame, then send gateway JSON + AppSessionJoined + WireFrame.
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 8192) { _, _, _, _ in
+                        var joined = Agentaccess_V1_AppSessionJoined()
+                        joined.hostNonce = expectedHostNonce
+                        var joinedSF = Agentaccess_V1_RelaySocketFrame()
+                        joinedSF.kind = .appSessionJoined(joined)
+                        let joinedText = (try? encodeRelaySocketFrame(joinedSF)) ?? ""
 
-                    var wf = Agentaccess_V1_WireFrame()
-                    wf.requestID = "req-ws-1"
-                    wf.attempt = 2
-                    wf.direction = .hostToApp
-                    wf.envelope = env
-                    wf.hostNonce = expectedHostNonce
-                    wf.appNonce = Data(repeating: 0x22, count: 32)
+                        var env = Agentaccess_V1_EncryptedEnvelope()
+                        env.version = 1
+                        env.seq = 1
+                        env.ciphertext = Data(repeating: 0xAA, count: 24)
+                        var wf = Agentaccess_V1_WireFrame()
+                        wf.requestID = reqID
+                        wf.attempt = 2
+                        wf.direction = .hostToApp
+                        wf.envelope = env
+                        wf.hostNonce = expectedHostNonce
+                        wf.appNonce = Data(repeating: 0x22, count: 32)
+                        var wfSF = Agentaccess_V1_RelaySocketFrame()
+                        wfSF.kind = .wireFrame(wf)
+                        let wfText = (try? encodeRelaySocketFrame(wfSF)) ?? ""
 
-                    let payload = (try? wf.serializedData()) ?? Data()
-                    var wsFrame = Data([0x82]) // FIN + Binary frame
-                    if payload.count < 126 {
-                        wsFrame.append(UInt8(payload.count))
-                    } else {
-                        wsFrame.append(126)
-                        var len = UInt16(payload.count).bigEndian
-                        withUnsafeBytes(of: &len) { wsFrame.append(contentsOf: $0) }
+                        var out = Data()
+                        out.append(encodeServerTextWSFrame(#"{"message":"Internal server error","connectionId":"c1"}"#))
+                        out.append(encodeServerTextWSFrame(joinedText))
+                        out.append(encodeServerTextWSFrame(#"{"message":"Endpoint request timed out"}"#))
+                        out.append(encodeServerTextWSFrame(wfText))
+                        conn.send(content: out, completion: .contentProcessed { _ in })
                     }
-                    wsFrame.append(payload)
-                    conn.send(content: wsFrame, completion: .contentProcessed { _ in })
                 })
             }
         }
@@ -528,14 +564,18 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
         baseURL: URL(string: "http://127.0.0.1:\(boundPort)")!,
         deviceToken: "dev-tok"
     )
-    let (socket, receivedNonce) = try await client.connectAppSession(requestID: "req-ws-1", attempt: 2)
+    let (socket, receivedNonce) = try await client.connectAppSession(requestID: reqID, attempt: 2)
     #expect(receivedNonce == expectedHostNonce)
 
-    let frame = try await socket.receive()
-    #expect(frame.requestID == "req-ws-1")
+    let event = try await socket.receive()
+    guard case .wireFrame(let frame) = event else {
+        Issue.record("Expected wireFrame, got \(event)")
+        return
+    }
+    #expect(frame.requestID == reqID)
     #expect(frame.attempt == 2)
     #expect(frame.hostNonce == expectedHostNonce)
-    socket.close(code: 1000, reason: nil)
+    socket.close(reason: nil)
 }
 
 @Test func relayClientCurrentOriginAndAtomicConnectionSnapshot() async throws {
@@ -759,31 +799,24 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
             }
         }
 
-        func sendBinaryWireFrame(on conn: NWConnection) {
+        func sendTextWireFrame(on conn: NWConnection) {
             var env = Agentaccess_V1_EncryptedEnvelope()
             env.version = 1
             env.seq = 1
             env.ciphertext = Data(repeating: 0xCC, count: 24)
 
             var wf = Agentaccess_V1_WireFrame()
-            wf.requestID = "req-keepalive-ok"
+            wf.requestID = "req_000000000000000000000000000000a2"
             wf.attempt = 1
             wf.direction = .hostToApp
             wf.envelope = env
             wf.hostNonce = Data(repeating: 0x11, count: 32)
             wf.appNonce = Data(repeating: 0x22, count: 32)
 
-            let payload = (try? wf.serializedData()) ?? Data()
-            var wsFrame = Data([0x82])
-            if payload.count < 126 {
-                wsFrame.append(UInt8(payload.count))
-            } else {
-                wsFrame.append(126)
-                var len = UInt16(payload.count).bigEndian
-                withUnsafeBytes(of: &len) { wsFrame.append(contentsOf: $0) }
-            }
-            wsFrame.append(payload)
-            conn.send(content: wsFrame, completion: .contentProcessed { _ in })
+            var sf = Agentaccess_V1_RelaySocketFrame()
+            sf.kind = .wireFrame(wf)
+            let text = (try? encodeRelaySocketFrame(sf)) ?? ""
+            conn.send(content: encodeServerTextWSFrame(text), completion: .contentProcessed { _ in })
         }
 
         func readLoop(on conn: NWConnection, targetPongs: Int) {
@@ -792,14 +825,17 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
                 if let data, !data.isEmpty {
                     self.append(data)
                     for (opcode, payload) in self.drainFrames() {
-                        if opcode == 0x9 {
-                            // Reply with unmasked Pong frame containing the exact ping payload.
-                            var pong = Data([0x8A, UInt8(payload.count)])
-                            pong.append(payload)
+                        if opcode == 0x1,
+                           let text = String(data: payload, encoding: .utf8),
+                           let sf = try? decodeRelaySocketFrame(text),
+                           case .socketPing = sf.kind {
+                            var pongSF = Agentaccess_V1_RelaySocketFrame()
+                            pongSF.kind = .socketPong(Agentaccess_V1_SocketPong())
+                            let pongText = (try? encodeRelaySocketFrame(pongSF)) ?? ""
                             let count = self.incrementPongs()
-                            conn.send(content: pong, completion: .contentProcessed { _ in
+                            conn.send(content: encodeServerTextWSFrame(pongText), completion: .contentProcessed { _ in
                                 if count == targetPongs {
-                                    self.sendBinaryWireFrame(on: conn)
+                                    self.sendTextWireFrame(on: conn)
                                 }
                             })
                         } else if opcode == 0x8 {
@@ -814,7 +850,7 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
         }
     }
 
-    let targetPongs = 40
+    let targetPongs = 10
     let peer = PeerState()
 
     let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
@@ -870,20 +906,108 @@ private func makeMockClient(host: String, token: String? = "dev-tok") throws -> 
 
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
-    let wsTask = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(boundPort)/v1/sessions/req-keepalive-ok/app")!)
+    let wsTask = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(boundPort)/?role=app&request_id=req_000000000000000000000000000000a2&attempt=1")!)
     wsTask.resume()
 
-    // Use maxConsecutivePingFailures = 1 so even a single false timeout from
-    // timeoutTask cancellation racing with a healthy pong fails the test.
     let socket = URLSessionAppSessionSocket(
         task: wsTask,
-        keepaliveInterval: .milliseconds(5),
-        pingTimeout: .seconds(5),
-        maxConsecutivePingFailures: 1
+        keepaliveInterval: .milliseconds(10),
+        pingTimeout: .seconds(5)
     )
-    defer { socket.close(code: 1000, reason: nil) }
+    defer { socket.close(reason: nil) }
 
-    let frame = try await socket.receive()
-    #expect(frame.requestID == "req-keepalive-ok")
+    let event = try await socket.receive()
+    guard case .wireFrame(let frame) = event else {
+        Issue.record("Expected wireFrame, got \(event)")
+        return
+    }
+    #expect(frame.requestID == "req_000000000000000000000000000000a2")
     #expect(peer.currentPongs() >= targetPongs)
+}
+
+@Test func sessionReorderBufferOutOfOrderDuplicatesAndWindow() throws {
+    var buffer = SessionReorderBuffer()
+    func mk(_ seq: UInt64) -> ReorderEntry {
+        var env = Agentaccess_V1_EncryptedEnvelope()
+        env.version = 1
+        env.seq = seq
+        env.ciphertext = Data(repeating: 0x01, count: 16)
+        var wf = Agentaccess_V1_WireFrame()
+        wf.requestID = "req_000000000000000000000000000000a3"
+        wf.attempt = 1
+        wf.direction = .hostToApp
+        wf.envelope = env
+        wf.hostNonce = Data(repeating: 1, count: 32)
+        wf.appNonce = Data(repeating: 2, count: 32)
+        return .wireFrame(wf)
+    }
+
+    let now = ContinuousClock.now
+    #expect(try buffer.push(mk(3), now: now).isEmpty)
+    #expect(buffer.hasGap)
+    // Duplicate seq=3 dropped silently.
+    #expect(try buffer.push(mk(3), now: now).isEmpty)
+    #expect(try buffer.push(mk(2), now: now).isEmpty)
+    let drained = try buffer.push(mk(1), now: now)
+    #expect(drained.map(\.seq) == [1, 2, 3])
+    #expect(!buffer.hasGap)
+    // Already delivered seq=2 dropped silently.
+    #expect(try buffer.push(mk(2), now: now).isEmpty)
+    // Overflow 64-frame window throws explicitly.
+    #expect(throws: SessionReorderError.self) {
+        _ = try buffer.push(mk(4 + UInt64(SessionReorderBuffer.defaultMaxWindow)), now: now)
+    }
+}
+
+@Test func relayClientSessionBlobPutGetAndMetadataCheck() async throws {
+    let host = "blobs.agent-access.invalid"
+    defer { MockURLProtocol.unregister(host: host) }
+
+    let reqID = "req_000000000000000000000000000000a4"
+    var env = Agentaccess_V1_EncryptedEnvelope()
+    env.version = 1
+    env.seq = 9
+    env.ciphertext = Data(repeating: 0x55, count: 25 * 1024)
+    var wf = Agentaccess_V1_WireFrame()
+    wf.requestID = reqID
+    wf.attempt = 1
+    wf.direction = .hostToApp
+    wf.envelope = env
+    wf.hostNonce = Data(repeating: 1, count: 32)
+    wf.appNonce = Data(repeating: 2, count: 32)
+    let rawWF = try wf.serializedData()
+
+    actor BlobStoreBox {
+        var data: [String: Data] = [:]
+        func put(_ k: String, _ v: Data) { data[k] = v }
+        func get(_ k: String) -> Data? { data[k] }
+    }
+    let box = BlobStoreBox()
+
+    MockURLProtocol.register(host: host) { request in
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "PUT" {
+            let body = request.httpBody ?? Data()
+            Task { await box.put(path, body) }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+        let resp = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": ProtocolConstants.contentTypeProtobuf]
+        )!
+        return (resp, rawWF)
+    }
+
+    let client = try makeMockClient(host: host)
+    try await client.putSessionBlob(requestID: reqID, attempt: 1, direction: .appToHost, seq: 9, data: rawWF)
+    let fetched = try await client.getSessionBlob(requestID: reqID, attempt: 1, direction: .hostToApp, seq: 9)
+    #expect(fetched == wf)
+
+    // Metadata mismatch (asking for seq=10 while blob carries seq=9) fails explicitly!
+    await #expect(throws: SessionReorderError.blobMetadataMismatch) {
+        _ = try await client.getSessionBlob(requestID: reqID, attempt: 1, direction: .hostToApp, seq: 10)
+    }
 }

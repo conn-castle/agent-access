@@ -2,12 +2,6 @@ import AgentAccessProtocol
 import Foundation
 import SwiftProtobuf
 
-public enum RelayWebSocketCloseCode {
-    public static let attemptAborted = 4001
-    public static let requestTerminal = 4002
-    public static let replaced = 4003
-}
-
 public enum RelayClientError: Error, LocalizedError, Equatable, Sendable {
     case invalidRelayURL(String)
     case insecureRelayURL(String)
@@ -28,6 +22,8 @@ public enum RelayClientError: Error, LocalizedError, Equatable, Sendable {
     case missingHostNonce
     case invalidHostNonce
     case missingDeviceToken
+    case handshakeTimeout
+    case socketClosed(reason: Agentaccess_V1_SocketCloseReason, detail: String?)
     case sessionClosed(closeCode: Int, reason: String?)
 
     public var errorDescription: String? {
@@ -65,11 +61,18 @@ public enum RelayClientError: Error, LocalizedError, Equatable, Sendable {
         case .notPaired(let message):
             return message.isEmpty ? "Device or host is not paired." : message
         case .missingHostNonce:
-            return "Missing X-Host-Nonce header on session WebSocket handshake."
+            return "Missing host_nonce in AppSessionJoined response."
         case .invalidHostNonce:
-            return "Invalid X-Host-Nonce header on session WebSocket handshake."
+            return "Invalid host_nonce in AppSessionJoined response."
         case .missingDeviceToken:
             return "Device session token is missing."
+        case .handshakeTimeout:
+            return "Timed out waiting for relay session join acknowledgment."
+        case .socketClosed(let reason, let detail):
+            if let detail, !detail.isEmpty {
+                return "Session closed (\(reason)): \(detail)"
+            }
+            return "Session closed (\(reason))."
         case .sessionClosed(let closeCode, let reason):
             if let reason, !reason.isEmpty {
                 return "Session closed (\(closeCode)): \(reason)"
@@ -79,10 +82,43 @@ public enum RelayClientError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum AppSessionInboundEvent: Sendable, Equatable {
+    case wireFrame(Agentaccess_V1_WireFrame)
+    case blobRef(Agentaccess_V1_WireFrameBlobRef)
+    case socketClosed(reason: Agentaccess_V1_SocketCloseReason, detail: String)
+}
+
+public enum MacSocketInboundEvent: Sendable, Equatable {
+    case requestsChanged
+    case socketClosed(reason: Agentaccess_V1_SocketCloseReason, detail: String)
+}
+
 public protocol AppSessionSocket: Sendable {
     func send(_ frame: Agentaccess_V1_WireFrame) async throws
-    func receive() async throws -> Agentaccess_V1_WireFrame
-    func close(code: Int, reason: String?)
+    func receive() async throws -> AppSessionInboundEvent
+    func close(reason: String?)
+}
+
+public extension AppSessionSocket {
+    func close() {
+        close(reason: nil)
+    }
+}
+
+public protocol MacPresenceSocket: Sendable {
+    func sendPresence(
+        status: Agentaccess_V1_MacPresenceStatus,
+        shownRequestIDs: [String]
+    ) async throws
+    func ping(timeout: Duration) async throws -> Int
+    func receive() async throws -> MacSocketInboundEvent
+    func close(reason: String?)
+}
+
+public extension MacPresenceSocket {
+    func close() {
+        close(reason: nil)
+    }
 }
 
 public protocol RelayClientProtocol: Sendable {
@@ -107,12 +143,6 @@ public protocol RelayClientProtocol: Sendable {
 
     func revokeDeviceOrHost(id: String) async throws
 
-    func updateMacPresence(
-        deviceID: String,
-        status: Agentaccess_V1_MacPresenceStatus,
-        shownRequestIDs: [String]
-    ) async throws
-
     func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView
 
     func approvePairing(
@@ -120,9 +150,9 @@ public protocol RelayClientProtocol: Sendable {
         request: Agentaccess_V1_PairingApproveRequest
     ) async throws -> Agentaccess_V1_PairingApproveResponse
 
-    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse
+    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse
 
-    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord
+    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord
 
     func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse
 
@@ -139,6 +169,23 @@ public protocol RelayClientProtocol: Sendable {
 
     func getBillingStatus() async throws -> Agentaccess_V1_EntitlementStatus
 
+    func putSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64,
+        data: Data
+    ) async throws
+
+    func getSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64
+    ) async throws -> Agentaccess_V1_WireFrame
+
+    func connectMacPresenceSocket() async throws -> MacPresenceSocket
+
     func connectAppSession(
         requestID: String,
         attempt: UInt32
@@ -150,12 +197,27 @@ public extension RelayClientProtocol {
         URLUtilities.relayOrigin(for: baseURL)
     }
 
-    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
-        try await listRequests(waitSeconds: nil)
+    func putSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64,
+        data: Data
+    ) async throws {
+        throw RelayClientError.serviceUnreachable("session blob upload not configured")
     }
 
-    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
-        try await getRequest(id: id, waitSeconds: nil)
+    func getSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64
+    ) async throws -> Agentaccess_V1_WireFrame {
+        throw RelayClientError.serviceUnreachable("session blob download not configured")
+    }
+
+    func connectMacPresenceSocket() async throws -> MacPresenceSocket {
+        throw RelayClientError.serviceUnreachable("mac presence socket not configured")
     }
 
     func connectAppSession(requestID: String) async throws -> (socket: AppSessionSocket, hostNonce: Data) {
@@ -196,36 +258,92 @@ public enum RelayURLValidator {
         return normalized
     }
 
+    public static func validateWSBaseURL(_ url: URL) throws -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw RelayClientError.invalidRelayURL(url.absoluteString)
+        }
+        guard let scheme = components.scheme?.lowercased(), !scheme.isEmpty else {
+            throw RelayClientError.invalidRelayURL("WebSocket URL scheme is required")
+        }
+        guard let host = components.host, !host.isEmpty else {
+            throw RelayClientError.invalidRelayURL("WebSocket URL host is required")
+        }
+        switch scheme {
+        case "wss":
+            break
+        case "ws":
+            guard URLUtilities.isLoopbackHost(host) else {
+                throw RelayClientError.insecureRelayURL("ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)")
+            }
+        default:
+            throw RelayClientError.invalidRelayURL("unsupported WebSocket scheme \(scheme)")
+        }
+        while components.path.hasSuffix("/") {
+            components.path.removeLast()
+        }
+        components.query = nil
+        components.fragment = nil
+        guard let normalized = components.url else {
+            throw RelayClientError.invalidRelayURL(url.absoluteString)
+        }
+        return normalized
+    }
+
     public static func origin(for url: URL) -> String {
         URLUtilities.relayOrigin(for: url)
     }
 
-    public static func webSocketURL(baseURL: URL, path: String, queryItems: [URLQueryItem] = []) throws -> URL {
-        let normalizedBase = try validateHTTPBaseURL(baseURL)
-        guard var components = URLComponents(url: normalizedBase, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host else {
-            throw RelayClientError.invalidRelayURL(baseURL.absoluteString)
-        }
-        switch scheme {
-        case "https":
-            components.scheme = "wss"
-        case "http":
-            guard URLUtilities.isLoopbackHost(host) else {
-                throw RelayClientError.insecureRelayURL("ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)")
+    /// Resolves the serverless WebSocket endpoint for an HTTP relay base URL:
+    /// - Optional `wsBaseURLOverride` (validated `wss://` or loopback `ws://`)
+    /// - Loopback HTTP URLs share the same host:port with `ws://` (or `wss://`)
+    /// - Production default `https://api.agent-access.dev` maps to `wss://ws.agent-access.dev`
+    /// - Any other `https://` URL swaps scheme to `wss://`
+    public static func webSocketURL(
+        baseURL: URL,
+        wsBaseURLOverride: URL? = nil,
+        queryItems: [URLQueryItem] = []
+    ) throws -> URL {
+        let wsBase: URL
+        if let override = wsBaseURLOverride {
+            wsBase = try validateWSBaseURL(override)
+        } else {
+            let normalizedHTTP = try validateHTTPBaseURL(baseURL)
+            guard var httpComponents = URLComponents(url: normalizedHTTP, resolvingAgainstBaseURL: false),
+                  let scheme = httpComponents.scheme?.lowercased(),
+                  let host = httpComponents.host else {
+                throw RelayClientError.invalidRelayURL(baseURL.absoluteString)
             }
-            components.scheme = "ws"
-        default:
-            throw RelayClientError.invalidRelayURL("unsupported scheme \(scheme)")
+            if URLUtilities.isLoopbackHost(host) {
+                httpComponents.scheme = scheme == "https" ? "wss" : "ws"
+                guard let url = httpComponents.url else {
+                    throw RelayClientError.invalidRelayURL(baseURL.absoluteString)
+                }
+                wsBase = url
+            } else if host.lowercased() == "api.agent-access.dev" {
+                wsBase = AgentAccessConstants.defaultWSURL
+            } else {
+                guard scheme == "https" else {
+                    throw RelayClientError.insecureRelayURL("ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)")
+                }
+                httpComponents.scheme = "wss"
+                guard let url = httpComponents.url else {
+                    throw RelayClientError.invalidRelayURL(baseURL.absoluteString)
+                }
+                wsBase = url
+            }
         }
 
-        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
-        components.path += cleanPath
+        guard var components = URLComponents(url: wsBase, resolvingAgainstBaseURL: false) else {
+            throw RelayClientError.invalidRelayURL(wsBase.absoluteString)
+        }
+        if components.path.isEmpty {
+            components.path = "/"
+        }
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }
         guard let wsURL = components.url else {
-            throw RelayClientError.invalidRelayURL(baseURL.absoluteString)
+            throw RelayClientError.invalidRelayURL(wsBase.absoluteString)
         }
         return wsURL
     }
@@ -233,7 +351,7 @@ public enum RelayURLValidator {
 
 public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var wsOpenContinuations: [Int: CheckedContinuation<Data, Error>] = [:]
+    private var wsOpenContinuations: [Int: CheckedContinuation<Void, Error>] = [:]
 
     public override init() {
         super.init()
@@ -241,14 +359,14 @@ public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, U
 
     public func registerWebSocketHandshake(
         taskID: Int,
-        continuation: CheckedContinuation<Data, Error>
+        continuation: CheckedContinuation<Void, Error>
     ) {
         lock.lock()
         wsOpenContinuations[taskID] = continuation
         lock.unlock()
     }
 
-    private func takeWebSocketContinuation(taskID: Int) -> CheckedContinuation<Data, Error>? {
+    private func takeWebSocketContinuation(taskID: Int) -> CheckedContinuation<Void, Error>? {
         lock.lock()
         defer { lock.unlock() }
         return wsOpenContinuations.removeValue(forKey: taskID)
@@ -273,21 +391,7 @@ public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, U
         guard let continuation = takeWebSocketContinuation(taskID: webSocketTask.taskIdentifier) else {
             return
         }
-        guard let httpResponse = webSocketTask.response as? HTTPURLResponse else {
-            continuation.resume(throwing: RelayClientError.missingHostNonce)
-            return
-        }
-        guard let rawNonce = httpResponse.value(forHTTPHeaderField: ProtocolConstants.hostNonceHeader),
-              !rawNonce.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            continuation.resume(throwing: RelayClientError.missingHostNonce)
-            return
-        }
-        guard let decoded = URLSessionRelayClient.decodeBase64URL(rawNonce),
-              decoded.count == ProtocolConstants.sessionNonceSize else {
-            continuation.resume(throwing: RelayClientError.invalidHostNonce)
-            return
-        }
-        continuation.resume(returning: decoded)
+        continuation.resume(returning: ())
     }
 
     public func urlSession(
@@ -370,64 +474,140 @@ public final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, U
     }
 }
 
-private final class KeepalivePingGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var claimed = false
+private func isGatewayJSONText(_ text: String) -> Bool {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+}
 
-    func claim() -> Bool {
-        lock.withLock {
-            guard !claimed else { return false }
-            claimed = true
-            return true
+private final class PongWaiterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var closedError: Error?
+
+    func wait(timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let alreadyClosed: Error? = lock.withLock {
+                if let err = closedError {
+                    return err
+                }
+                waiters.append(cont)
+                return nil
+            }
+            if let alreadyClosed {
+                cont.resume(throwing: alreadyClosed)
+                return
+            }
+            Task { [weak self] in
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                self?.failOldestIfStillWaiting()
+            }
+        }
+    }
+
+    private func failOldestIfStillWaiting() {
+        let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard !waiters.isEmpty else { return nil }
+            return waiters.removeFirst()
+        }
+        waiter?.resume(throwing: RelayClientError.networkError("WebSocket SocketPing timed out"))
+    }
+
+    func resolveOne() {
+        let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard !waiters.isEmpty else { return nil }
+            return waiters.removeFirst()
+        }
+        waiter?.resume(returning: ())
+    }
+
+    func failAll(_ error: Error) {
+        let pending: [CheckedContinuation<Void, Error>] = lock.withLock {
+            closedError = error
+            let current = waiters
+            waiters.removeAll()
+            return current
+        }
+        for waiter in pending {
+            waiter.resume(throwing: error)
         }
     }
 }
 
+/// Active app live-session socket speaking Base64-encoded `RelaySocketFrame`
+/// UTF-8 text messages over API Gateway WebSocket (with >20 KiB S3 blob upload
+/// and 15s application-level `SocketPing` lease renewal).
 public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Sendable {
-    public static let defaultKeepaliveInterval: Duration = .seconds(25)
-    public static let defaultPingTimeout: Duration = .seconds(15)
-    public static let defaultMaxConsecutivePingFailures = 3
-
-    private enum PingOutcome: Sendable {
-        case pong
-        case timeout
-        case error(domain: String, code: Int)
-    }
+    public static let defaultKeepaliveInterval: Duration = .seconds(15)
+    public static let defaultPingTimeout: Duration = .seconds(10)
 
     private let task: URLSessionWebSocketTask
-    private let keepaliveLock = NSLock()
+    private let blobUploader: (@Sendable (Agentaccess_V1_WireFrame, Data) async throws -> Void)?
+    private let pongBox = PongWaiterBox()
+    private let stream: AsyncThrowingStream<AppSessionInboundEvent, Error>
+    private let iteratorLock = NSLock()
+    private var streamIterator: AsyncThrowingStream<AppSessionInboundEvent, Error>.AsyncIterator
+    private let lifecycleLock = NSLock()
+    private var readerTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
-    private var consecutivePingFailures = 0
 
     public init(
         task: URLSessionWebSocketTask,
         keepaliveInterval: Duration? = defaultKeepaliveInterval,
         pingTimeout: Duration = defaultPingTimeout,
-        maxConsecutivePingFailures: Int = defaultMaxConsecutivePingFailures
+        blobUploader: (@Sendable (Agentaccess_V1_WireFrame, Data) async throws -> Void)? = nil
     ) {
         self.task = task
+        self.blobUploader = blobUploader
+        var capturedContinuation: AsyncThrowingStream<AppSessionInboundEvent, Error>.Continuation!
+        let stream = AsyncThrowingStream<AppSessionInboundEvent, Error> { continuation in
+            capturedContinuation = continuation
+        }
+        self.stream = stream
+        self.streamIterator = stream.makeAsyncIterator()
+
+        let cont = capturedContinuation!
+        self.readerTask = Task { [weak self] in
+            await self?.runReadLoop(continuation: cont)
+        }
+
         if let keepaliveInterval, keepaliveInterval > .zero {
             let timeout = pingTimeout > .zero ? pingTimeout : Self.defaultPingTimeout
-            let maxFailures = max(1, maxConsecutivePingFailures)
             self.keepaliveTask = Task { [weak self] in
-                await self?.runKeepaliveLoop(
-                    interval: keepaliveInterval,
-                    timeout: timeout,
-                    maxConsecutiveFailures: maxFailures
-                )
+                await self?.runKeepaliveLoop(interval: keepaliveInterval, timeout: timeout)
             }
         }
     }
 
     deinit {
-        stopKeepalive()
+        stopBackgroundTasks()
     }
 
     public func send(_ frame: Agentaccess_V1_WireFrame) async throws {
         try validateWireFrame(frame)
-        let data = try frame.serializedData()
+        let rawWireFrame = try frame.serializedData()
+
+        var socketFrame = Agentaccess_V1_RelaySocketFrame()
+        if frame.terminalOutcome == .unspecified && rawWireFrame.count > ProtocolConstants.maxInlineWireFrameBytes {
+            guard let blobUploader else {
+                throw RelayClientError.invalidRequest("Frame exceeds inline 20 KiB cap and blob upload is unavailable.")
+            }
+            try await blobUploader(frame, rawWireFrame)
+            var ref = Agentaccess_V1_WireFrameBlobRef()
+            ref.requestID = frame.requestID
+            ref.attempt = frame.attempt
+            ref.direction = frame.direction
+            ref.seq = frame.envelope.seq
+            socketFrame.kind = .wireFrameBlobRef(ref)
+        } else {
+            socketFrame.kind = .wireFrame(frame)
+        }
+
+        let text = try encodeRelaySocketFrame(socketFrame)
         do {
-            try await task.send(.data(data))
+            try await task.send(.string(text))
         } catch {
             let nsErr = error as NSError
             DiagnosticLog.warning("relay.ws", "ws_send_error", fields: [
@@ -438,182 +618,304 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
         }
     }
 
-    public func receive() async throws -> Agentaccess_V1_WireFrame {
-        let message: URLSessionWebSocketTask.Message
-        do {
-            message = try await task.receive()
-        } catch {
-            stopKeepalive()
-            let code = task.closeCode
-            if code != .invalid {
-                let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
-                DiagnosticLog.info("relay.ws", "ws_receive_closed", fields: [
-                    "close_code": "\(code.rawValue)",
-                ])
-                throw RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
-            }
-            let nsErr = error as NSError
-            DiagnosticLog.warning("relay.ws", "ws_receive_error", fields: [
-                "domain": nsErr.domain,
-                "code": "\(nsErr.code)",
-                "desc": error.localizedDescription,
-            ])
-            throw RelayClientError.networkError(error.localizedDescription)
+    public func receive() async throws -> AppSessionInboundEvent {
+        // AppCoordinator owns the single sequential receive loop on this socket.
+        var iter = iteratorLock.withLock { streamIterator }
+        let next = try await iter.next()
+        iteratorLock.withLock { streamIterator = iter }
+        if let event = next {
+            return event
         }
-        resetPingFailures()
-        switch message {
-        case .data(let data):
-            do {
-                return try StrictProtobuf.decode(
-                    Agentaccess_V1_WireFrame.self,
-                    from: data,
-                    validate: validateWireFrame
-                )
-            } catch {
-                throw RelayClientError.protobufDecodeError("\(error)")
-            }
-        case .string:
-            throw RelayClientError.invalidResponse("expected binary protobuf WebSocket frame")
-        @unknown default:
-            throw RelayClientError.invalidResponse("unsupported WebSocket frame type")
-        }
+        throw RelayClientError.sessionClosed(closeCode: URLSessionWebSocketTask.CloseCode.normalClosure.rawValue, reason: nil)
     }
 
-    public func close(code: Int, reason: String?) {
+    public func close(reason: String?) {
         DiagnosticLog.info("relay.ws", "ws_client_close", fields: [
-            "close_code": "\(code)",
+            "close_code": "1000",
         ])
-        stopKeepalive()
-        let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
+        stopBackgroundTasks()
+        pongBox.failAll(CancellationError())
         let reasonData = reason.map { Data($0.utf8) }
-        task.cancel(with: closeCode, reason: reasonData)
+        task.cancel(with: .normalClosure, reason: reasonData)
     }
 
-    private func resetPingFailures() {
-        keepaliveLock.withLock {
-            consecutivePingFailures = 0
-        }
-    }
-
-    private func recordPingFailure() -> Int {
-        keepaliveLock.withLock {
-            consecutivePingFailures += 1
-            return consecutivePingFailures
-        }
-    }
-
-    private func stopKeepalive() {
-        let existing: Task<Void, Never>? = keepaliveLock.withLock {
-            let current = keepaliveTask
+    private func stopBackgroundTasks() {
+        let (reader, keepalive): (Task<Void, Never>?, Task<Void, Never>?) = lifecycleLock.withLock {
+            let r = readerTask
+            let k = keepaliveTask
+            readerTask = nil
             keepaliveTask = nil
-            return current
+            return (r, k)
         }
-        existing?.cancel()
+        keepalive?.cancel()
+        reader?.cancel()
     }
 
-    private func runKeepaliveLoop(interval: Duration, timeout: Duration, maxConsecutiveFailures: Int) async {
-        var sleepDuration = interval
+    private func runReadLoop(continuation: AsyncThrowingStream<AppSessionInboundEvent, Error>.Continuation) async {
+        while !Task.isCancelled {
+            let message: URLSessionWebSocketTask.Message
+            do {
+                message = try await task.receive()
+            } catch {
+                stopKeepaliveOnly()
+                let mappedError: Error
+                let code = task.closeCode
+                if code != .invalid {
+                    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                    DiagnosticLog.info("relay.ws", "ws_receive_closed", fields: [
+                        "close_code": "\(code.rawValue)",
+                    ])
+                    mappedError = RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
+                } else {
+                    let nsErr = error as NSError
+                    DiagnosticLog.warning("relay.ws", "ws_receive_error", fields: [
+                        "domain": nsErr.domain,
+                        "code": "\(nsErr.code)",
+                        "desc": error.localizedDescription,
+                    ])
+                    mappedError = RelayClientError.networkError(error.localizedDescription)
+                }
+                pongBox.failAll(mappedError)
+                continuation.finish(throwing: mappedError)
+                return
+            }
+
+            switch message {
+            case .string(let text):
+                if isGatewayJSONText(text) {
+                    DiagnosticLog.warning("relay.ws", "ws_gateway_json_ignored")
+                    continue
+                }
+                let frame: Agentaccess_V1_RelaySocketFrame
+                do {
+                    frame = try decodeRelaySocketFrame(text)
+                } catch {
+                    DiagnosticLog.warning("relay.ws", "ws_decode_error", fields: ["error": "\(error)"])
+                    continue
+                }
+                switch frame.kind {
+                case .socketPong:
+                    pongBox.resolveOne()
+                case .wireFrame(let wf):
+                    continuation.yield(.wireFrame(wf))
+                case .wireFrameBlobRef(let ref):
+                    continuation.yield(.blobRef(ref))
+                case .socketClosed(let closed):
+                    continuation.yield(.socketClosed(reason: closed.reason, detail: closed.detail))
+                    if closed.reason == .attemptAborted || closed.reason == .replaced {
+                        stopKeepaliveOnly()
+                        pongBox.failAll(RelayClientError.socketClosed(reason: closed.reason, detail: closed.detail))
+                        continuation.finish()
+                        return
+                    }
+                    // For .requestTerminal keep reading until peer closes or coordinator drains & closes.
+                default:
+                    break
+                }
+            case .data:
+                DiagnosticLog.warning("relay.ws", "ws_unexpected_binary_ignored")
+            @unknown default:
+                break
+            }
+        }
+        continuation.finish()
+    }
+
+    private func stopKeepaliveOnly() {
+        let keepalive: Task<Void, Never>? = lifecycleLock.withLock {
+            let k = keepaliveTask
+            keepaliveTask = nil
+            return k
+        }
+        keepalive?.cancel()
+    }
+
+    private func runKeepaliveLoop(interval: Duration, timeout: Duration) async {
         while !Task.isCancelled {
             do {
-                try await Task.sleep(for: sleepDuration)
+                try await Task.sleep(for: interval)
             } catch {
                 return
             }
             guard !Task.isCancelled else { return }
 
-            let wsTask = self.task
             let pingStart = ContinuousClock.now
-            let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<PingOutcome, Never>) in
-                let gate = KeepalivePingGate()
-                let timeoutTask = Task {
-                    do {
-                        try await Task.sleep(for: timeout)
-                    } catch {
-                        return
-                    }
-                    guard !Task.isCancelled else { return }
-                    if gate.claim() {
-                        continuation.resume(returning: .timeout)
-                    }
-                }
-                wsTask.sendPing { error in
-                    let claimed = gate.claim()
-                    timeoutTask.cancel()
-                    if claimed {
-                        if let error {
-                            let nsErr = error as NSError
-                            continuation.resume(returning: .error(domain: nsErr.domain, code: nsErr.code))
-                        } else {
-                            continuation.resume(returning: .pong)
-                        }
-                    }
-                }
-            }
-            guard !Task.isCancelled else { return }
-
-            switch outcome {
-            case .pong:
+            var pingFrame = Agentaccess_V1_RelaySocketFrame()
+            pingFrame.kind = .socketPing(Agentaccess_V1_SocketPing())
+            do {
+                let text = try encodeRelaySocketFrame(pingFrame)
+                try await task.send(.string(text))
+                try await pongBox.wait(timeout: timeout)
                 let elapsed = pingStart.duration(to: .now)
                 let rttMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded()))
                 DiagnosticLog.info("relay.ws", "ws_ping_ok", fields: [
                     "rtt_ms": "\(rttMs)",
                 ])
-                resetPingFailures()
-                sleepDuration = interval
-            case .timeout:
-                let failures = recordPingFailure()
-                DiagnosticLog.warning("relay.ws", "ws_ping_timeout", fields: [
-                    "missed": "\(failures)",
-                    "max": "\(maxConsecutiveFailures)",
+            } catch is CancellationError {
+                return
+            } catch {
+                DiagnosticLog.warning("relay.ws", "ws_keepalive_failed", fields: [
+                    "error": error.localizedDescription,
                 ])
-                if failures >= maxConsecutiveFailures {
-                    DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
-                        "reason": "timeout",
-                        "missed": "\(failures)",
-                    ])
-                    wsTask.cancel(
-                        with: .goingAway,
-                        reason: Data("keepalive ping failed".utf8)
-                    )
-                    return
-                }
-                sleepDuration = min(interval, .seconds(5))
-            case .error(let domain, let code):
-                let failures = recordPingFailure()
-                DiagnosticLog.warning("relay.ws", "ws_ping_error", fields: [
-                    "domain": domain,
-                    "code": "\(code)",
-                    "missed": "\(failures)",
-                    "max": "\(maxConsecutiveFailures)",
-                ])
-                if failures >= maxConsecutiveFailures || wsTask.closeCode != .invalid {
-                    DiagnosticLog.error("relay.ws", "ws_keepalive_failed", fields: [
-                        "reason": "error",
-                        "domain": domain,
-                        "code": "\(code)",
-                        "missed": "\(failures)",
-                    ])
-                    wsTask.cancel(
-                        with: .goingAway,
-                        reason: Data("keepalive ping failed".utf8)
-                    )
-                    return
-                }
-                sleepDuration = min(interval, .seconds(5))
+                task.cancel(with: .goingAway, reason: Data("keepalive ping failed".utf8))
+                return
             }
         }
     }
 }
 
+/// Parked macOS presence & wake-poke WebSocket (`?role=mac`).
+public final class URLSessionMacPresenceSocket: MacPresenceSocket, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+    private let pongBox = PongWaiterBox()
+    private let stream: AsyncThrowingStream<MacSocketInboundEvent, Error>
+    private let iteratorLock = NSLock()
+    private var streamIterator: AsyncThrowingStream<MacSocketInboundEvent, Error>.AsyncIterator
+    private let lifecycleLock = NSLock()
+    private var readerTask: Task<Void, Never>?
+
+    public init(task: URLSessionWebSocketTask) {
+        self.task = task
+        var capturedContinuation: AsyncThrowingStream<MacSocketInboundEvent, Error>.Continuation!
+        let stream = AsyncThrowingStream<MacSocketInboundEvent, Error> { continuation in
+            capturedContinuation = continuation
+        }
+        self.stream = stream
+        self.streamIterator = stream.makeAsyncIterator()
+
+        let cont = capturedContinuation!
+        self.readerTask = Task { [weak self] in
+            await self?.runReadLoop(continuation: cont)
+        }
+    }
+
+    deinit {
+        stopReader()
+    }
+
+    public func sendPresence(
+        status: Agentaccess_V1_MacPresenceStatus,
+        shownRequestIDs: [String]
+    ) async throws {
+        var update = Agentaccess_V1_MacPresenceUpdate()
+        update.status = status
+        update.shownRequestIds = shownRequestIDs
+        try validateMacPresenceUpdate(update)
+
+        var frame = Agentaccess_V1_RelaySocketFrame()
+        frame.kind = .macPresenceUpdate(update)
+        let text = try encodeRelaySocketFrame(frame)
+        try await task.send(.string(text))
+        try await pongBox.wait(timeout: .seconds(10))
+    }
+
+    public func ping(timeout: Duration = .seconds(15)) async throws -> Int {
+        let pingStart = ContinuousClock.now
+        var frame = Agentaccess_V1_RelaySocketFrame()
+        frame.kind = .socketPing(Agentaccess_V1_SocketPing())
+        let text = try encodeRelaySocketFrame(frame)
+        try await task.send(.string(text))
+        try await pongBox.wait(timeout: timeout)
+        let elapsed = pingStart.duration(to: .now)
+        let rttMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded()))
+        DiagnosticLog.info("relay.ws", "ws_ping_ok", fields: [
+            "role": "mac",
+            "rtt_ms": "\(rttMs)",
+        ])
+        return rttMs
+    }
+
+    public func receive() async throws -> MacSocketInboundEvent {
+        var iter = iteratorLock.withLock { streamIterator }
+        let next = try await iter.next()
+        iteratorLock.withLock { streamIterator = iter }
+        if let event = next {
+            return event
+        }
+        throw RelayClientError.sessionClosed(closeCode: URLSessionWebSocketTask.CloseCode.normalClosure.rawValue, reason: nil)
+    }
+
+    public func close(reason: String?) {
+        stopReader()
+        pongBox.failAll(CancellationError())
+        let reasonData = reason.map { Data($0.utf8) }
+        task.cancel(with: .normalClosure, reason: reasonData)
+    }
+
+    private func stopReader() {
+        let r: Task<Void, Never>? = lifecycleLock.withLock {
+            let current = readerTask
+            readerTask = nil
+            return current
+        }
+        r?.cancel()
+    }
+
+    private func runReadLoop(continuation: AsyncThrowingStream<MacSocketInboundEvent, Error>.Continuation) async {
+        while !Task.isCancelled {
+            let message: URLSessionWebSocketTask.Message
+            do {
+                message = try await task.receive()
+            } catch {
+                let code = task.closeCode
+                let mapped: Error
+                if code != .invalid {
+                    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                    mapped = RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
+                } else {
+                    mapped = RelayClientError.networkError(error.localizedDescription)
+                }
+                pongBox.failAll(mapped)
+                continuation.finish(throwing: mapped)
+                return
+            }
+
+            switch message {
+            case .string(let text):
+                if isGatewayJSONText(text) {
+                    DiagnosticLog.warning("relay.ws", "ws_gateway_json_ignored", fields: ["role": "mac"])
+                    continue
+                }
+                guard let frame = try? decodeRelaySocketFrame(text) else {
+                    DiagnosticLog.warning("relay.ws", "ws_decode_error", fields: ["role": "mac"])
+                    continue
+                }
+                switch frame.kind {
+                case .socketPong:
+                    pongBox.resolveOne()
+                case .requestsChanged:
+                    continuation.yield(.requestsChanged)
+                case .socketClosed(let closed):
+                    continuation.yield(.socketClosed(reason: closed.reason, detail: closed.detail))
+                    pongBox.failAll(RelayClientError.socketClosed(reason: closed.reason, detail: closed.detail))
+                    continuation.finish()
+                    return
+                default:
+                    break
+                }
+            case .data:
+                DiagnosticLog.warning("relay.ws", "ws_unexpected_binary_ignored", fields: ["role": "mac"])
+            @unknown default:
+                break
+            }
+        }
+        continuation.finish()
+    }
+}
+
 public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendable {
+    public static let defaultJoinTimeout: Duration = .seconds(10)
+
     private let stateLock = NSLock()
     private var _baseURL: URL
+    private var _wsBaseURLOverride: URL?
     private var _deviceToken: String?
 
     private let session: URLSession
     private let delegate: RedirectBlockingDelegate
     private let wsKeepaliveInterval: Duration?
     private let wsPingTimeout: Duration
+    private let wsJoinTimeout: Duration
 
     public var baseURL: URL {
         stateLock.lock()
@@ -625,23 +927,31 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         URLUtilities.relayOrigin(for: connectionSnapshot().baseURL)
     }
 
-    func connectionSnapshot() -> (baseURL: URL, deviceToken: String?) {
+    func connectionSnapshot() -> (baseURL: URL, wsBaseURLOverride: URL?, deviceToken: String?) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (_baseURL, _deviceToken)
+        return (_baseURL, _wsBaseURLOverride, _deviceToken)
     }
 
     public init(
         baseURL: URL = AgentAccessConstants.defaultRelayURL,
+        wsBaseURLOverride: URL? = nil,
         deviceToken: String? = nil,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
         keepaliveInterval: Duration? = URLSessionAppSessionSocket.defaultKeepaliveInterval,
-        pingTimeout: Duration = URLSessionAppSessionSocket.defaultPingTimeout
+        pingTimeout: Duration = URLSessionAppSessionSocket.defaultPingTimeout,
+        joinTimeout: Duration = defaultJoinTimeout
     ) throws {
         self._baseURL = try RelayURLValidator.validateHTTPBaseURL(baseURL)
+        if let wsBaseURLOverride {
+            self._wsBaseURLOverride = try RelayURLValidator.validateWSBaseURL(wsBaseURLOverride)
+        } else {
+            self._wsBaseURLOverride = nil
+        }
         self._deviceToken = deviceToken
         self.wsKeepaliveInterval = keepaliveInterval
         self.wsPingTimeout = pingTimeout
+        self.wsJoinTimeout = joinTimeout > .zero ? joinTimeout : Self.defaultJoinTimeout
         let delegate = RedirectBlockingDelegate()
         self.delegate = delegate
         self.session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
@@ -659,6 +969,7 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         _baseURL = validated
         if oldOrigin != newOrigin {
             _deviceToken = nil
+            _wsBaseURLOverride = nil
         }
         stateLock.unlock()
     }
@@ -752,7 +1063,7 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         return (response: decoded, statusCode: data.statusCode)
     }
 
-    // MARK: - Devices & Presence
+    // MARK: - Devices
 
     public func updateAPNsToken(deviceID: String, apnsToken: String) async throws {
         var req = Agentaccess_V1_UpdateAPNsTokenRequest()
@@ -787,25 +1098,6 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         )
     }
 
-    public func updateMacPresence(
-        deviceID: String,
-        status: Agentaccess_V1_MacPresenceStatus,
-        shownRequestIDs: [String]
-    ) async throws {
-        var req = Agentaccess_V1_UpdatePresenceRequest()
-        req.status = status
-        req.shownRequestIds = shownRequestIDs
-        try validateUpdatePresenceRequest(req)
-
-        let escapedID = try escapePathComponent(deviceID)
-        try await performNoContent(
-            method: "POST",
-            path: "/v1/devices/\(escapedID)/presence",
-            requiresAuth: true,
-            body: req
-        )
-    }
-
     // MARK: - Pairing
 
     public func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView {
@@ -837,31 +1129,21 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
 
     // MARK: - Auth Requests
 
-    public func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
-        var queryItems: [URLQueryItem] = []
-        if let waitSeconds, waitSeconds > 0 {
-            queryItems.append(URLQueryItem(name: "wait_seconds", value: String(waitSeconds)))
-        }
-        return try await performProto(
+    public func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
+        try await performProto(
             method: "GET",
             path: "/v1/requests",
-            queryItems: queryItems,
             requiresAuth: true,
             responseType: Agentaccess_V1_ListRequestsResponse.self,
             validate: validateListRequestsResponse
         )
     }
 
-    public func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
+    public func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
         let escapedID = try escapePathComponent(id)
-        var queryItems: [URLQueryItem] = []
-        if let waitSeconds, waitSeconds > 0 {
-            queryItems.append(URLQueryItem(name: "wait_seconds", value: String(waitSeconds)))
-        }
         return try await performProto(
             method: "GET",
             path: "/v1/requests/\(escapedID)",
-            queryItems: queryItems,
             requiresAuth: true,
             responseType: Agentaccess_V1_AuthRequestRecord.self,
             validate: validateAuthRequestRecord
@@ -904,7 +1186,6 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         id: String,
         denyReason: Agentaccess_V1_SealedEnvelope?
     ) async throws -> Agentaccess_V1_AuthRequestRecord {
-        // Without a reason this serializes to an empty body: a bare denial.
         var req = Agentaccess_V1_DenyRequestRequest()
         if let denyReason {
             req.denyReason = denyReason
@@ -964,21 +1245,147 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         )
     }
 
-    // MARK: - Live Session WebSocket
+    // MARK: - S3 E2EE Session Blobs
+
+    public func putSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64,
+        data: Data
+    ) async throws {
+        guard !data.isEmpty, data.count <= ProtocolConstants.maxBlobBytes else {
+            throw RelayClientError.invalidRequest("Session blob exceeds \(ProtocolConstants.maxBlobBytes) byte limit.")
+        }
+        let escapedID = try escapePathComponent(requestID)
+        let dirStr = try formatFrameDirection(direction)
+        _ = try await sendRawRequest(
+            method: "PUT",
+            path: "/v1/sessions/\(escapedID)/blobs/\(attempt)/\(dirStr)/\(seq)",
+            requiresAuth: true,
+            bodyData: data,
+            timeoutSeconds: 15
+        )
+    }
+
+    public func getSessionBlob(
+        requestID: String,
+        attempt: UInt32,
+        direction: Agentaccess_V1_FrameDirection,
+        seq: UInt64
+    ) async throws -> Agentaccess_V1_WireFrame {
+        let escapedID = try escapePathComponent(requestID)
+        let dirStr = try formatFrameDirection(direction)
+        let result = try await sendRawRequest(
+            method: "GET",
+            path: "/v1/sessions/\(escapedID)/blobs/\(attempt)/\(dirStr)/\(seq)",
+            requiresAuth: true,
+            bodyData: nil,
+            timeoutSeconds: 15
+        )
+        guard result.body.count <= ProtocolConstants.maxBlobBytes else {
+            throw RelayClientError.invalidResponse("Session blob exceeds maximum size.")
+        }
+        let wf: Agentaccess_V1_WireFrame
+        do {
+            wf = try StrictProtobuf.decode(
+                Agentaccess_V1_WireFrame.self,
+                from: result.body,
+                validate: validateWireFrame
+            )
+        } catch {
+            throw RelayClientError.protobufDecodeError("\(error)")
+        }
+        guard wf.requestID == requestID,
+              wf.attempt == attempt,
+              wf.direction == direction,
+              wf.envelope.seq == seq,
+              wf.terminalOutcome == .unspecified else {
+            throw SessionReorderError.blobMetadataMismatch
+        }
+        return wf
+    }
+
+    // MARK: - WebSockets (Parked Mac & Live Session)
+
+    public func connectMacPresenceSocket() async throws -> MacPresenceSocket {
+        let wsTask = try await openWebSocketTask(queryItems: [
+            URLQueryItem(name: "role", value: "mac"),
+        ])
+        return URLSessionMacPresenceSocket(task: wsTask)
+    }
 
     public func connectAppSession(
         requestID: String,
         attempt: UInt32
     ) async throws -> (socket: AppSessionSocket, hostNonce: Data) {
+        guard isValidRequestID(requestID) else {
+            throw RelayClientError.invalidRequest("invalid request_id")
+        }
+        let startedAt = Date()
+        DiagnosticLog.info("relay.ws", "ws_connect_start", fields: [
+            "attempt": "\(attempt)",
+        ])
+
+        let wsTask = try await openWebSocketTask(queryItems: [
+            URLQueryItem(name: "role", value: "app"),
+            URLQueryItem(name: "request_id", value: requestID),
+            URLQueryItem(name: "attempt", value: String(attempt)),
+        ])
+
+        // Two-phase serverless registration: send AppSessionJoin and await AppSessionJoined(host_nonce).
+        var joinFrame = Agentaccess_V1_RelaySocketFrame()
+        joinFrame.kind = .appSessionJoin(Agentaccess_V1_AppSessionJoin())
+        let joinText = try encodeRelaySocketFrame(joinFrame)
+        do {
+            try await wsTask.send(.string(joinText))
+        } catch {
+            wsTask.cancel(with: .goingAway, reason: nil)
+            throw RelayClientError.networkError(error.localizedDescription)
+        }
+
+        let hostNonce: Data
+        do {
+            hostNonce = try await awaitAppSessionJoined(task: wsTask, timeout: wsJoinTimeout)
+        } catch {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            throw error
+        }
+
+        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        DiagnosticLog.info("relay.ws", "ws_connect_ok", fields: [
+            "attempt": "\(attempt)",
+            "duration_ms": "\(durationMs)",
+        ])
+        let socket = URLSessionAppSessionSocket(
+            task: wsTask,
+            keepaliveInterval: wsKeepaliveInterval,
+            pingTimeout: wsPingTimeout,
+            blobUploader: { [weak self] wf, rawData in
+                guard let self else {
+                    throw RelayClientError.serviceUnreachable("relay client deallocated")
+                }
+                try await self.putSessionBlob(
+                    requestID: wf.requestID,
+                    attempt: wf.attempt,
+                    direction: wf.direction,
+                    seq: wf.envelope.seq,
+                    data: rawData
+                )
+            }
+        )
+        return (socket, hostNonce)
+    }
+
+    private func openWebSocketTask(queryItems: [URLQueryItem]) async throws -> URLSessionWebSocketTask {
         let snapshot = connectionSnapshot()
         guard let token = snapshot.deviceToken, !token.isEmpty else {
             throw RelayClientError.missingDeviceToken
         }
-        let escapedID = try escapePathComponent(requestID)
         let wsURL = try RelayURLValidator.webSocketURL(
             baseURL: snapshot.baseURL,
-            path: "/v1/sessions/\(escapedID)/app",
-            queryItems: [URLQueryItem(name: "attempt", value: String(attempt))]
+            wsBaseURLOverride: snapshot.wsBaseURLOverride,
+            queryItems: queryItems
         )
 
         var request = URLRequest(url: wsURL)
@@ -988,13 +1395,9 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
 
         let wsTask = session.webSocketTask(with: request)
-        wsTask.maximumMessageSize = 4 * 1024 * 1024
+        wsTask.maximumMessageSize = ProtocolConstants.maxWebSocketFrameBytes
 
-        let startedAt = Date()
-        DiagnosticLog.info("relay.ws", "ws_connect_start", fields: [
-            "attempt": "\(attempt)",
-        ])
-        let hostNonce: Data = try await withTaskCancellationHandler {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.registerWebSocketHandshake(taskID: wsTask.taskIdentifier, continuation: continuation)
                 wsTask.resume()
@@ -1002,19 +1405,68 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         } onCancel: {
             wsTask.cancel(with: .goingAway, reason: nil)
         }
-        let durationMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
-        DiagnosticLog.info("relay.ws", "ws_connect_ok", fields: [
-            "attempt": "\(attempt)",
-            "duration_ms": "\(durationMs)",
-        ])
-        return (
-            URLSessionAppSessionSocket(
-                task: wsTask,
-                keepaliveInterval: wsKeepaliveInterval,
-                pingTimeout: wsPingTimeout
-            ),
-            hostNonce
-        )
+        return wsTask
+    }
+
+    private func awaitAppSessionJoined(
+        task: URLSessionWebSocketTask,
+        timeout: Duration
+    ) async throws -> Data {
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    let message: URLSessionWebSocketTask.Message
+                    do {
+                        message = try await task.receive()
+                    } catch {
+                        let code = task.closeCode
+                        if code != .invalid {
+                            let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                            throw RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
+                        }
+                        throw RelayClientError.networkError(error.localizedDescription)
+                    }
+                    guard case .string(let text) = message else {
+                        continue
+                    }
+                    if isGatewayJSONText(text) {
+                        DiagnosticLog.warning("relay.ws", "ws_gateway_json_ignored")
+                        continue
+                    }
+                    let frame: Agentaccess_V1_RelaySocketFrame
+                    do {
+                        frame = try decodeRelaySocketFrame(text)
+                    } catch {
+                        throw RelayClientError.protobufDecodeError("\(error)")
+                    }
+                    switch frame.kind {
+                    case .appSessionJoined(let joined):
+                        guard joined.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+                            throw RelayClientError.invalidHostNonce
+                        }
+                        return joined.hostNonce
+                    case .socketClosed(let closed):
+                        if closed.reason == .attemptAborted && closed.detail.lowercased().contains("offline") {
+                            throw RelayClientError.serviceUnreachable(closed.detail)
+                        }
+                        if closed.reason == .requestTerminal {
+                            throw RelayClientError.expired(closed.detail)
+                        }
+                        throw RelayClientError.socketClosed(reason: closed.reason, detail: closed.detail)
+                    default:
+                        continue
+                    }
+                }
+                throw CancellationError()
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw RelayClientError.handshakeTimeout
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
     }
 
     // MARK: - Private HTTP Helpers
@@ -1099,7 +1551,8 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         queryItems: [URLQueryItem] = [],
         requiresAuth: Bool,
         bodyData: Data?,
-        allowedErrorStatuses: Set<Int> = []
+        allowedErrorStatuses: Set<Int> = [],
+        timeoutSeconds: TimeInterval = 25
     ) async throws -> (statusCode: Int, body: Data) {
         let snapshot = connectionSnapshot()
         let validatedBase = try RelayURLValidator.validateHTTPBaseURL(snapshot.baseURL)
@@ -1117,10 +1570,6 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
 
         var request = URLRequest(url: url)
         request.httpMethod = method
-        let waitSeconds = queryItems
-            .first(where: { $0.name == "wait_seconds" })
-            .flatMap { $0.value.flatMap(Int.init) } ?? 0
-        let timeoutSeconds: TimeInterval = waitSeconds > 0 ? TimeInterval(waitSeconds + 15) : 25
         request.timeoutInterval = timeoutSeconds
         request.setValue("1", forHTTPHeaderField: "X-Agent-Access-Sealed-Requests")
         request.setValue(ProtocolConstants.contentTypeProtobuf, forHTTPHeaderField: "Accept")
@@ -1143,7 +1592,6 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
             "method": method,
             "path": sanitizedPath,
             "timeout_s": "\(Int(timeoutSeconds))",
-            "wait_s": "\(waitSeconds)",
         ])
 
         let responseData: Data
@@ -1276,18 +1724,6 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         default:
             return .httpStatus(status, text)
         }
-    }
-
-    static func decodeBase64URL(_ raw: String) -> Data? {
-        var base64 = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = base64.count % 4
-        if remainder > 0 {
-            base64.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: base64)
     }
 
     static func isValidLowerHex64(_ value: String) -> Bool {

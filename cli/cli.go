@@ -28,6 +28,9 @@ import (
 // Version is set at release build time via ldflags (-X github.com/conn-castle/agent-access/cli.Version=...).
 var Version = "dev"
 
+// waitPollInterval controls the polling cadence for `agent-access wait` (2s per ARCHITECTURE.md §3.2).
+var waitPollInterval = 2 * time.Second
+
 // Run executes the agent-access CLI and returns a process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -492,7 +495,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 
 	if *timeout == 0 {
-		rec, err := client.GetRequest(ctx, reqID, 0)
+		rec, err := client.GetRequest(ctx, reqID)
 		if err != nil {
 			if errors.Is(err, protocol.ErrExpired) {
 				return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
@@ -508,90 +511,8 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	deadline := time.Now().Add(*timeout)
 	var lastRec *pb.AuthRequestRecord
 	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			if lastRec != nil {
-				return printRequestState(stdout, cfg, lastRec, *jsonOut)
-			}
-			rec, err := client.GetRequest(ctx, reqID, 0)
-			if err != nil {
-				if errors.Is(err, protocol.ErrExpired) {
-					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
-						Id:    reqID,
-						State: pb.RequestState_REQUEST_STATE_EXPIRED,
-					}, *jsonOut)
-				}
-				return err
-			}
-			return printRequestState(stdout, cfg, rec, *jsonOut)
-		}
-
-		if remaining < time.Second {
-			if lastRec == nil {
-				rec, err := client.GetRequest(ctx, reqID, 0)
-				if err != nil {
-					if errors.Is(err, protocol.ErrExpired) {
-						return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
-							Id:    reqID,
-							State: pb.RequestState_REQUEST_STATE_EXPIRED,
-						}, *jsonOut)
-					}
-					var cliErr *CLIError
-					if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
-						if rem := time.Until(deadline); rem > 0 {
-							select {
-							case <-ctx.Done():
-								return ctx.Err()
-							case <-time.After(rem):
-							}
-							continue
-						}
-					}
-					return err
-				}
-				lastRec = rec
-				if protocol.IsTerminalState(rec.State) {
-					return printRequestState(stdout, cfg, rec, *jsonOut)
-				}
-			}
-			rem := time.Until(deadline)
-			if rem <= 0 {
-				return printRequestState(stdout, cfg, lastRec, *jsonOut)
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(rem):
-			}
-			rec, err := client.GetRequest(ctx, reqID, 0)
-			if err != nil {
-				if errors.Is(err, protocol.ErrExpired) {
-					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
-						Id:    reqID,
-						State: pb.RequestState_REQUEST_STATE_EXPIRED,
-					}, *jsonOut)
-				}
-				if ctx.Err() == nil && lastRec != nil {
-					var cliErr *CLIError
-					if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
-						return printRequestState(stdout, cfg, lastRec, *jsonOut)
-					}
-				}
-				return err
-			}
-			return printRequestState(stdout, cfg, rec, *jsonOut)
-		}
-
-		waitSec := int(remaining / time.Second)
-		if waitSec > 30 {
-			waitSec = 30
-		}
-		if waitSec < 1 {
-			waitSec = 1
-		}
-
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
-		rec, err := client.GetRequest(callCtx, reqID, waitSec)
+		rec, err := client.GetRequest(callCtx, reqID)
 		cancel()
 		if err != nil {
 			if errors.Is(err, protocol.ErrExpired) {
@@ -600,31 +521,11 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 					State: pb.RequestState_REQUEST_STATE_EXPIRED,
 				}, *jsonOut)
 			}
-			var cliErr *CLIError
-			if errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable {
-				// Transient network loss during wait does not cancel the request.
-				sleep := time.Second
-				if rem := time.Until(deadline); rem < sleep {
-					sleep = rem
-				}
-				if sleep > 0 {
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(sleep):
-					}
-					continue
-				}
-				if lastRec != nil {
-					return printRequestState(stdout, cfg, lastRec, *jsonOut)
-				}
-				return err
-			}
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				if lastRec != nil {
 					return printRequestState(stdout, cfg, lastRec, *jsonOut)
 				}
-				rec, fallbackErr := client.GetRequest(ctx, reqID, 0)
+				rec, fallbackErr := client.GetRequest(ctx, reqID)
 				if fallbackErr != nil {
 					if errors.Is(fallbackErr, protocol.ErrExpired) {
 						return printRequestState(stdout, cfg, &pb.AuthRequestRecord{
@@ -636,11 +537,39 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				}
 				return printRequestState(stdout, cfg, rec, *jsonOut)
 			}
+			var cliErr *CLIError
+			if !(errors.As(err, &cliErr) && cliErr.Code == ErrCodeServiceUnreachable) {
+				return err
+			}
+			// Transient network loss during wait does not cancel the request.
+			if time.Until(deadline) <= 0 {
+				if lastRec != nil {
+					return printRequestState(stdout, cfg, lastRec, *jsonOut)
+				}
+				return err
+			}
+		} else {
+			lastRec = rec
+			if protocol.IsTerminalState(rec.State) {
+				return printRequestState(stdout, cfg, rec, *jsonOut)
+			}
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if lastRec != nil {
+				return printRequestState(stdout, cfg, lastRec, *jsonOut)
+			}
 			return err
 		}
-		lastRec = rec
-		if protocol.IsTerminalState(rec.State) {
-			return printRequestState(stdout, cfg, rec, *jsonOut)
+		sleep := waitPollInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(sleep):
 		}
 	}
 }
@@ -712,7 +641,7 @@ func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	rec, err := client.CancelRequest(ctx, reqID)
 	if err != nil {
 		if errors.Is(err, errConflict) || errors.Is(err, protocol.ErrExpired) {
-			cur, getErr := client.GetRequest(ctx, reqID, 0)
+			cur, getErr := client.GetRequest(ctx, reqID)
 			if getErr != nil {
 				if errors.Is(getErr, protocol.ErrExpired) {
 					return printRequestState(stdout, cfg, &pb.AuthRequestRecord{

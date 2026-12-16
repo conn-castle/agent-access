@@ -9,7 +9,9 @@ public enum ProtocolConstants {
     public static let maxReasonRunes = 500
     public static let maxAccountRunes = 120
     public static let contentTypeProtobuf = "application/x-protobuf"
-    public static let hostNonceHeader = "X-Host-Nonce"
+    public static let maxInlineWireFrameBytes = 20 * 1024
+    public static let maxWebSocketFrameBytes = 32 * 1024
+    public static let maxBlobBytes = 2560 * 1024
 }
 
 public struct ProtocolValidationError: Error, LocalizedError, CustomStringConvertible, Sendable {
@@ -92,6 +94,19 @@ private enum WireSchema {
         ],
         Agentaccess_V1_WireFrame.protoMessageName: [
             4: ChildSpec(Agentaccess_V1_EncryptedEnvelope.self),
+        ],
+        Agentaccess_V1_RelaySocketFrame.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_SocketPing.self, oneofIndex: 0),
+            2: ChildSpec(Agentaccess_V1_SocketPong.self, oneofIndex: 0),
+            3: ChildSpec(Agentaccess_V1_SocketClosed.self, oneofIndex: 0),
+            4: ChildSpec(Agentaccess_V1_WireFrame.self, oneofIndex: 0),
+            5: ChildSpec(Agentaccess_V1_WireFrameBlobRef.self, oneofIndex: 0),
+            6: ChildSpec(Agentaccess_V1_HostSessionJoin.self, oneofIndex: 0),
+            7: ChildSpec(Agentaccess_V1_HostSessionJoined.self, oneofIndex: 0),
+            8: ChildSpec(Agentaccess_V1_AppSessionJoin.self, oneofIndex: 0),
+            9: ChildSpec(Agentaccess_V1_AppSessionJoined.self, oneofIndex: 0),
+            10: ChildSpec(Agentaccess_V1_MacPresenceUpdate.self, oneofIndex: 0),
+            11: ChildSpec(Agentaccess_V1_RequestsChanged.self, oneofIndex: 0),
         ],
         Agentaccess_V1_AuthRequestRecord.protoMessageName: [
             11: ChildSpec(Agentaccess_V1_SealedEnvelope.self),
@@ -249,6 +264,80 @@ private func isLowerHex64(_ s: String) -> Bool {
     return true
 }
 
+public func isValidRequestID(_ id: String) -> Bool {
+    let bytes = Array(id.utf8)
+    guard bytes.count == 36,
+          bytes[0] == 0x72, // 'r'
+          bytes[1] == 0x65, // 'e'
+          bytes[2] == 0x71, // 'q'
+          bytes[3] == 0x5F  // '_'
+    else { return false }
+    for b in bytes[4...] {
+        let isDigit = b >= 0x30 && b <= 0x39
+        let isLowerHex = b >= 0x61 && b <= 0x66
+        if !isDigit && !isLowerHex {
+            return false
+        }
+    }
+    return true
+}
+
+public func validateRequestID(_ name: String, _ id: String) throws {
+    guard isValidRequestID(id) else {
+        throw ProtocolValidationError("\(name) must match req_<32 lowercase hex chars>")
+    }
+}
+
+public func formatFrameDirection(_ dir: Agentaccess_V1_FrameDirection) throws -> String {
+    switch dir {
+    case .hostToApp:
+        return "host_to_app"
+    case .appToHost:
+        return "app_to_host"
+    default:
+        throw ProtocolValidationError("invalid frame direction \(dir)")
+    }
+}
+
+public func parseFrameDirection(_ s: String) throws -> Agentaccess_V1_FrameDirection {
+    switch s {
+    case "host_to_app":
+        return .hostToApp
+    case "app_to_host":
+        return .appToHost
+    default:
+        throw ProtocolValidationError("invalid frame direction \(s)")
+    }
+}
+
+public func encodeRelaySocketFrame(_ frame: Agentaccess_V1_RelaySocketFrame) throws -> String {
+    try validateRelaySocketFrame(frame)
+    let raw = try frame.serializedData()
+    let encoded = raw.base64EncodedString()
+    guard encoded.utf8.count <= ProtocolConstants.maxWebSocketFrameBytes else {
+        throw ProtocolValidationError("encoded relay socket frame exceeds \(ProtocolConstants.maxWebSocketFrameBytes) bytes (\(encoded.utf8.count) bytes)")
+    }
+    return encoded
+}
+
+public func decodeRelaySocketFrame(_ text: String) throws -> Agentaccess_V1_RelaySocketFrame {
+    let byteCount = text.utf8.count
+    guard byteCount > 0 else {
+        throw ProtocolValidationError("empty relay socket frame")
+    }
+    guard byteCount <= ProtocolConstants.maxWebSocketFrameBytes else {
+        throw ProtocolValidationError("relay socket frame exceeds \(ProtocolConstants.maxWebSocketFrameBytes) bytes (\(byteCount) bytes)")
+    }
+    guard let raw = Data(base64Encoded: text) else {
+        throw ProtocolValidationError("decode base64 relay socket frame: invalid base64")
+    }
+    return try StrictProtobuf.decode(
+        Agentaccess_V1_RelaySocketFrame.self,
+        from: raw,
+        validate: validateRelaySocketFrame
+    )
+}
+
 private func validateDevicePlatform(_ platform: Agentaccess_V1_DevicePlatform) throws {
     switch platform {
     case .macos, .ios, .ipados:
@@ -388,7 +477,7 @@ public func validatePairingApproveRequest(_ r: Agentaccess_V1_PairingApproveRequ
 }
 
 public func validateWireFrame(_ f: Agentaccess_V1_WireFrame) throws {
-    try requireNonEmpty("request_id", f.requestID)
+    try validateRequestID("request_id", f.requestID)
     guard f.attempt >= 1 else {
         throw ProtocolValidationError("attempt must be >= 1")
     }
@@ -417,6 +506,76 @@ public func validateWireFrame(_ f: Agentaccess_V1_WireFrame) throws {
     }
     guard f.appNonce.count == ProtocolConstants.sessionNonceSize else {
         throw ProtocolValidationError("app_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(f.appNonce.count)")
+    }
+}
+
+public func validateWireFrameBlobRef(_ r: Agentaccess_V1_WireFrameBlobRef) throws {
+    try validateRequestID("request_id", r.requestID)
+    guard r.attempt >= 1 else {
+        throw ProtocolValidationError("attempt must be >= 1")
+    }
+    switch r.direction {
+    case .hostToApp, .appToHost:
+        break
+    default:
+        throw ProtocolValidationError("invalid frame direction \(r.direction)")
+    }
+    guard r.seq >= 1 else {
+        throw ProtocolValidationError("seq must be >= 1")
+    }
+}
+
+public func validateSocketClosed(_ c: Agentaccess_V1_SocketClosed) throws {
+    switch c.reason {
+    case .attemptAborted, .requestTerminal, .replaced:
+        return
+    default:
+        throw ProtocolValidationError("invalid socket close reason \(c.reason)")
+    }
+}
+
+public func validateHostSessionJoin(_ j: Agentaccess_V1_HostSessionJoin) throws {
+    guard j.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+        throw ProtocolValidationError("host_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(j.hostNonce.count)")
+    }
+}
+
+public func validateAppSessionJoined(_ j: Agentaccess_V1_AppSessionJoined) throws {
+    guard j.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+        throw ProtocolValidationError("host_nonce must be \(ProtocolConstants.sessionNonceSize) bytes, got \(j.hostNonce.count)")
+    }
+}
+
+public func validateMacPresenceUpdate(_ u: Agentaccess_V1_MacPresenceUpdate) throws {
+    switch u.status {
+    case .onlineUnlocked, .locked, .sleeping:
+        break
+    default:
+        throw ProtocolValidationError("invalid mac presence status \(u.status)")
+    }
+    for id in u.shownRequestIds {
+        try validateRequestID("shown_request_ids", id)
+    }
+}
+
+public func validateRelaySocketFrame(_ f: Agentaccess_V1_RelaySocketFrame) throws {
+    switch f.kind {
+    case .socketPing, .socketPong, .hostSessionJoined, .appSessionJoin, .requestsChanged:
+        return
+    case .socketClosed(let closed):
+        try validateSocketClosed(closed)
+    case .wireFrame(let wf):
+        try validateWireFrame(wf)
+    case .wireFrameBlobRef(let ref):
+        try validateWireFrameBlobRef(ref)
+    case .hostSessionJoin(let join):
+        try validateHostSessionJoin(join)
+    case .appSessionJoined(let joined):
+        try validateAppSessionJoined(joined)
+    case .macPresenceUpdate(let update):
+        try validateMacPresenceUpdate(update)
+    case nil:
+        throw ProtocolValidationError("relay socket frame kind is required")
     }
 }
 
@@ -526,7 +685,7 @@ public func validateLoopbackHTTPResponse(_ r: Agentaccess_V1_LoopbackHTTPRespons
 }
 
 public func validateCreateRequest(_ r: Agentaccess_V1_CreateRequestRequest) throws {
-    try requireNonEmpty("id", r.id)
+    try validateRequestID("id", r.id)
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
@@ -571,20 +730,8 @@ public func validateRegisterDeviceRequest(_ r: Agentaccess_V1_RegisterDeviceRequ
     }
 }
 
-public func validateUpdatePresenceRequest(_ r: Agentaccess_V1_UpdatePresenceRequest) throws {
-    switch r.status {
-    case .onlineUnlocked, .locked, .sleeping, .offline:
-        break
-    default:
-        throw ProtocolValidationError("invalid mac presence status \(r.status)")
-    }
-    for id in r.shownRequestIds {
-        try requireNonEmpty("shown_request_ids", id)
-    }
-}
-
 public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) throws {
-    try requireNonEmpty("id", r.id)
+    try validateRequestID("id", r.id)
     try requireNonEmpty("user_id", r.userID)
     try requireNonEmpty("host_id", r.hostID)
     switch r.state {
