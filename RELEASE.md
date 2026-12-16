@@ -1,10 +1,11 @@
 # Delivering Agent Access
 
 **Delivery** runs on current main after both Linux and macOS push CI jobs
-succeed. It also reconciles daily at 09:17 America/New_York. Monday submits
-changed Apple builds for review and release on approval. Dispatch **Delivery**
-on main with **promote** for an urgent submission and request expedited review
-from Apple separately. Dispatch without **promote** to retry on fresh state.
+succeed. It also reconciles daily at 09:17 America/New_York. After first
+activation, Monday runs submit changed Apple builds for review and release
+on approval. For an urgent submission, dispatch **Delivery** on main with
+**promote** and request expedited review from Apple separately. Dispatch
+without **promote** to retry on fresh state.
 
 ## Enable once
 
@@ -106,7 +107,10 @@ on both platforms before promotion. Offline tests cannot prove store acceptance.
    0.1.4, including pairing continuity, retained and pending requests, a live
    session and bare denial. Upgrade native Mac over TestFlight 0.1.0 (7).
    Preserve path, team, bundle, Keychain, privacy and launch approvals.
-2. Review the corrected store draft and approved copy. Submit both readers.
+2. Review the corrected store draft and approved copy. Once both signed
+   upgrades pass, confirm the latest candidates on green main are the builds
+   you tested. Dispatch **Delivery** on main with `promote=true` to submit
+   both readers for App Review. Scheduled runs cannot submit before activation.
    Verify real public downloads on iPhone/iPad and native Mac, then update
    registered devices. TestFlight and iPad compatibility on Mac do not
    qualify. Check account continuity, paired hosts and stable Homebrew
