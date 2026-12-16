@@ -44,7 +44,9 @@ check-e2e:
 		--filter AgentAccessCrossStackTests
 
 check-infra:
-	cd infra && npm test && CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 npx cdk synth --quiet >/dev/null
+	cd infra && npm test && CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 \
+		RELAY_IMAGE_DIGEST=sha256:$$(printf '%064d' 0) RELEASE_REVISION=$$(printf '%040d' 0) \
+		MIN_CLI_VERSION=0.2.0 npx cdk synth --quiet >/dev/null
 
 check-web:
 	cd web && npm test

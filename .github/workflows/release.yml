@@ -122,9 +122,12 @@ jobs:
     steps:
       - *checkout
       - *python
-      - &deps
-        run: cd infra && npm ci
       - *guard
+      - &infra
+        name: Verify applied relay infrastructure
+        env:
+          VERIFIED_INFRA_TREE: ${{ vars.VERIFIED_INFRA_TREE }}
+        run: python3 delivery/plan.py verify-infra
       - &aws
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
         with:
@@ -158,6 +161,7 @@ jobs:
     steps:
       - *checkout
       - *python
+      - *infra
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with: {go-version-file: go.mod}
       - name: Recheck published readers and deployed boundary before signing
@@ -241,8 +245,8 @@ jobs:
     steps:
       - *checkout
       - *python
-      - *deps
       - *guard
+      - *infra
       - *aws
       - run: delivery/relay.sh
         env:

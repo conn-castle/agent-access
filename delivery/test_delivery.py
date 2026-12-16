@@ -126,6 +126,24 @@ class Planner(unittest.TestCase):
         self.assertEqual(fixed["rollback_relay"], prior)
         self.assertEqual(fixed["relay_sha"], self.head)
 
+    def test_infra_gate(self):
+        self.commit("infra/lib/stack.ts")
+        with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
+            plan.verify_infra()
+        os.environ["VERIFIED_INFRA_TREE"] = plan.run("git", "rev-parse", "HEAD:infra")
+        self.commit("infra/test/stack.test.ts")
+        plan.verify_infra()
+        self.commit("infra/cdk.json")
+        with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
+            plan.verify_infra()
+        self.assertFalse(plan.changed("relay", plan.BASE))
+        self.commit("relay/fix.go")
+        with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
+            plan.verify_infra()
+        os.environ["VERIFIED_INFRA_TREE"] = plan.run("git", "rev-parse", "HEAD:infra")
+        plan.verify_infra()
+        self.assertTrue(plan.changed("relay", plan.BASE))
+
     def test_cli_versions(self):
         plan.run("git", "tag", "v0.2.1")
         self.commit("cli/feature.go")

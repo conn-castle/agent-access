@@ -19,7 +19,7 @@ authorization and the Pages cutover.
 | --- | --- |
 | `pages` | Reserve the `pages` branch for Delivery. Store only the Agent Access hook URL as `PAGES_DEPLOY_HOOK` in this main-only environment. The web job pushes with its own checkout credentials. No Cloudflare API token or additional GitHub App access is needed. |
 | `apple` | Secrets `APPLE_TEAM_ID`, `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` (raw team p8). Allow App Manager review and upload operations, automatic provisioning and cloud signing. Verify the team ID matches the existing Keychain prefix. Confirm bundle, entitlements, contracts, subscription, compliance, listing, screenshots and review access on both platforms. Set `BETA_GROUP` to the internal group name with testers. |
-| `relay` | Secret `DEPLOY_ROLE` (role ARN). Require [immutable GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc) with exact StringEquals audience `sts.amazonaws.com` and subject `repo:conn-castle@<owner-id>/agent-access@<repo-id>:environment:relay`. Allow role inspection, existing AgentAccessStack CDK change sets in us-east-1, ECS inspection and consistent DynamoDB scans. Grant `cloudformation:ListStackResources`, `elasticloadbalancing:DescribeListeners` and `elasticloadbalancing:DescribeListenerCertificates` to preserve the stack's single HTTPS certificate at synth. Verify bootstrap, ACM, runtime SSM values and table recovery. |
+| `relay` | Secret `DEPLOY_ROLE` (role ARN). Require [immutable GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc) with one web identity Allow and exact [AWS StringEquals conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html) for audience `sts.amazonaws.com`, subject `repo:conn-castle@<owner-id>/agent-access@<repo-id>:environment:relay`, ref `refs/heads/main` and workflow `Delivery`. See relay setup below. |
 | `cli` | Same `APPLE_TEAM_ID`, [GoReleaser signing](https://goreleaser.com/customization/sign/notarize/) secrets `APPLE_DEVELOPER_ID_CERT` (base64 p12), `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_KEY` (base64 p8). Install the bot App identified by `HOMEBREW_TAP_APP_ID` and `HOMEBREW_TAP_PRIVATE_KEY` on homebrew-tap only with contents and PR write. Confirm the tap recognizes the bot and owns test-bot and merge. |
 
 ### Pages cutover
@@ -62,13 +62,14 @@ on both platforms before promotion. A local archive cannot prove cloud signing.
    registered devices. TestFlight and iPad compatibility on Mac do not
    qualify. Check account continuity, paired hosts and stable Homebrew
    links or standalone locations. Record exact builds and results privately.
-3. Only after verification and clearance, set **apple** variable
-   `FIRST_READERS` to the two printed candidate names separated by a comma,
+3. Complete [relay setup](#relay-setup-and-infrastructure-changes) and CLI
+   signing and tap setup. After verification and clearance, set the **apple**
+   variable `FIRST_READERS` to the two printed candidate names separated by a comma,
    iOS first, no spaces. Dispatch on green main. Both downloadable versions,
    builds and GitHub source receipts must match. Until then the relay and
    CLI stay held and the website advertises only the verified iOS listing.
 4. Keep hosts quiet for the single-task restarts. Delivery requires two
-   consistent zero-active counts before executing each change set. It verifies
+   consistent zero-active counts before each ECS update. It verifies
    table identity, ECS and HTTPS revision. The bridge accepts supported 0.1.x
    requests through 0.1.4. Before signing, CI exercises the public readers
    against the effective relay source. Delivery checks prior and new Mac
@@ -80,6 +81,44 @@ on both platforms before promotion. A local archive cannot prove cloud signing.
    `MAC_APP` and `APPLE_TEAM_ID` set. Test each host, denial with and without
    a reason, signed version switches via the same link, notifications and
    loopback. Never reset approvals, erase records or re-pair to mask failures.
+
+## Relay setup and infrastructure changes
+
+In us-east-1 create the private, immutable `agent-access-relay` ECR repository.
+Grant the existing ECS execution role pull on it and retain current and rollback
+images. Scope the delivery role to its own GetRole, DescribeStacks on
+`AgentAccessStack`, base-table Scan with `dynamodb:Select=COUNT`, [ECR push](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-push-iam.html)
+on this repository, DescribeTaskDefinition, [RegisterTaskDefinition](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ecs.html)
+on the relay family ARN with revision wildcard, and DescribeServices and
+UpdateService on the one service. Restrict `ecs:task-definition` to that
+family on updates. Only pass the existing task
+and execution roles to `ecs-tasks.amazonaws.com`. Limit regional wildcard
+reads and registry login to us-east-1. No bootstrap roles, shared asset writes
+or CloudFormation writes. Stack updates can reuse an administrator service
+role. Review all workflow and image inputs as production code with access to
+relay data and injected secrets.
+
+Web and TestFlight can run with `DELIVERY_ENABLED=true` while relay setup
+is pending. Keep `FIRST_READERS` unset until the first activation prerequisites
+are met. Verify the existing single-task service, role grants, ECR, ACM, SSM
+references and table recovery. Leave the running 0.1.4 task in place for the
+bridge. Only after verification set repository variable `VERIFIED_INFRA_TREE`
+to the output of `git rev-parse HEAD:infra` on the reviewed main checkout.
+
+Relay, CLI publication and activation each require that baseline, even if a
+prior job was skipped. Only `infra/test/` is excluded from comparison. Mixed
+code and infrastructure changes stay held until the infrastructure is verified.
+
+For later infrastructure changes pause Delivery and wait for runs to finish.
+Apply changes separately as an operator. Pin the current service task’s
+`RELAY_IMAGE_DIGEST` (sha256 digest), `RELEASE_REVISION` and `MIN_CLI_VERSION`
+(explicitly empty only during the bridge) and the HTTPS listener’s
+`ACM_CERTIFICATE_ARN` at CDK synth. Review the change set for service resets
+and table replacement. Drain before restarts. CDK [retains replaced task
+definitions](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-updatereplacepolicy.html)
+for rollback. Verify actual roles, task, table, HTTPS revision and floor
+after applying. Only then update the tree variable and resume. Infrastructure
+alone needs no relay code receipt.
 
 ## Routine delivery and recovery
 
