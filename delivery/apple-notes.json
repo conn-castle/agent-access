@@ -1,0 +1,7 @@
+{
+  "maintenance": "This update includes maintenance improvements for Agent Access.",
+  "0.2.0": {
+    "IOS": "Keep your existing pairings as request encryption changes. With CLI 0.2.0 or later, you can include an encrypted reason when you deny a request.",
+    "MAC_OS": "The Stop button is easier to spot during a session. With CLI 0.2.0 or later, you can include an encrypted reason when you deny a request."
+  }
+}

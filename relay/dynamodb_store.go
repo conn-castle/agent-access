@@ -3096,6 +3096,9 @@ func (s *DynamoDBStore) DenyRequest(ctx context.Context, userID, requestID strin
 		":nowSec":     &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
 	}
 	if denyReason != nil {
+		if item.PayloadSalt == nil {
+			return nil, ErrInvalidState
+		}
 		// Written in the same conditional update as the state transition so the
 		// opaque envelope is stored if and only if this denial wins.
 		setExpr += ", deny_reason_present = :drPresent, deny_reason_version = :drVersion, deny_reason_salt = :drSalt, deny_reason_ciphertext = :drCiphertext"

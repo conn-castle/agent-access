@@ -486,7 +486,7 @@ func (x *EncryptedEnvelope) GetCiphertext() []byte {
 type SealedEnvelope struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Version       uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`      // Required: 1.
-	Salt          []byte                 `protobuf:"bytes,2,opt,name=salt,proto3" json:"salt,omitempty"`             // Required: 32 random bytes, fresh per seal.
+	Salt          []byte                 `protobuf:"bytes,2,opt,name=salt,proto3,oneof" json:"salt,omitempty"`       // 32 fresh random bytes. Absent only for pre-0.2 request payloads (seq=0 omitted).
 	Ciphertext    []byte                 `protobuf:"bytes,3,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"` // AES-256-GCM ciphertext + 16-byte authentication tag.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3657,13 +3657,14 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\x03 \x01(\fR\n" +
-	"ciphertext\"^\n" +
+	"ciphertext\"l\n" +
 	"\x0eSealedEnvelope\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\rR\aversion\x12\x12\n" +
-	"\x04salt\x18\x02 \x01(\fR\x04salt\x12\x1e\n" +
+	"\aversion\x18\x01 \x01(\rR\aversion\x12\x17\n" +
+	"\x04salt\x18\x02 \x01(\fH\x00R\x04salt\x88\x01\x01\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\x03 \x01(\fR\n" +
-	"ciphertext\"\x1d\n" +
+	"ciphertextB\a\n" +
+	"\x05_salt\"\x1d\n" +
 	"\aGitRepo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\x1f\n" +
 	"\tDirectory\x12\x12\n" +
@@ -4062,6 +4063,7 @@ func file_agentaccess_proto_init() {
 	if File_agentaccess_proto != nil {
 		return
 	}
+	file_agentaccess_proto_msgTypes[2].OneofWrappers = []any{}
 	file_agentaccess_proto_msgTypes[5].OneofWrappers = []any{
 		(*Project_GitRepo)(nil),
 		(*Project_Directory)(nil),

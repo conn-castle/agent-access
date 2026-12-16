@@ -156,10 +156,22 @@ func OpenStandalone(hostKey []byte, purpose, requestID, hostID string, env *pb.S
 	if purpose == "" || requestID == "" || hostID == "" {
 		return nil, errors.New("purpose, request_id, and host_id are required")
 	}
-	if err := protocol.ValidateSealedEnvelope(env); err != nil {
-		return nil, err
+	info := string(sealedInfoBytes(purpose, requestID, hostID))
+	var aad []byte
+	if purpose == PurposeRequestPayload && env != nil && env.Salt == nil {
+		if err := protocol.ValidateRequestEnvelope(env); err != nil {
+			return nil, err
+		}
+		info = "agent-access/v1/request-payload/" + requestID
+		aad = appendLenPrefixed([]byte("agent-access/v1/request-payload|"), []byte(requestID))
+		aad = appendLenPrefixed(aad, []byte(hostID))
+	} else {
+		if err := protocol.ValidateSealedEnvelope(env); err != nil {
+			return nil, err
+		}
+		aad = sealedAAD(purpose, requestID, hostID, env.Salt)
 	}
-	subkey, err := hkdf.Key(sha256.New, hostKey, env.Salt, string(sealedInfoBytes(purpose, requestID, hostID)), KeySize)
+	subkey, err := hkdf.Key(sha256.New, hostKey, env.Salt, info, KeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive sealed payload key: %w", err)
 	}
@@ -167,7 +179,7 @@ func OpenStandalone(hostKey []byte, purpose, requestID, hostID string, env *pb.S
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := aead.Open(nil, counterNonce(0), env.Ciphertext, sealedAAD(purpose, requestID, hostID, env.Salt))
+	plaintext, err := aead.Open(nil, counterNonce(0), env.Ciphertext, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt %s: %w", purpose, err)
 	}

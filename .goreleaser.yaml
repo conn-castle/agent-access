@@ -2,6 +2,9 @@ version: 2
 
 project_name: agent-access
 
+git:
+  ignore_tags: ["delivery/**"]
+
 builds:
   - id: agent-access
     main: ./cli/cmd/agent-access

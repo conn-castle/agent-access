@@ -69,6 +69,11 @@ func validateWireOneofsWithState(data []byte, md protoreflect.MessageDescriptor,
 		valBytes := b[:valLen]
 		b = b[valLen:]
 
+		// Released requests omit field 2 (proto3 seq=0). Never mistake a
+		// sequenced session frame for a request by discarding its varint.
+		if md.FullName() == "agentaccess.v1.SealedEnvelope" && num == 2 && typ != protowire.BytesType {
+			return errors.New("invalid request envelope salt wire type")
+		}
 		fd := md.Fields().ByNumber(num)
 		if fd == nil {
 			continue // Ignore unknown optional fields; required oneofs still fail validation if unset.
@@ -147,6 +152,15 @@ func ValidateSealedEnvelope(env *pb.SealedEnvelope) error {
 		return errors.New("envelope ciphertext is too short")
 	}
 	return nil
+}
+
+// ValidateRequestEnvelope accepts the released seq=0 encoding only for requests.
+// New standalone payloads, including deny reasons, always require a salt.
+func ValidateRequestEnvelope(env *pb.SealedEnvelope) error {
+	if env != nil && env.Salt == nil && env.Version == EnvelopeVersionV1 && len(env.Ciphertext) >= AESGCMTagSize {
+		return nil
+	}
+	return ValidateSealedEnvelope(env)
 }
 
 // ValidateRequestPayload validates a decrypted E2EE RequestPayload.
@@ -487,7 +501,7 @@ func ValidateCreateRequest(r *pb.CreateRequestRequest) error {
 	if err := requireNonEmpty("id", r.Id); err != nil {
 		return err
 	}
-	return ValidateSealedEnvelope(r.Payload)
+	return ValidateRequestEnvelope(r.Payload)
 }
 
 // ValidateReadyRequest validates POST /v1/requests/{id}/ready.
@@ -659,8 +673,11 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 	if r.DenyReason != nil && r.State != pb.RequestState_REQUEST_STATE_DENIED {
 		return errors.New("deny_reason is only valid when state is DENIED")
 	}
-	if err := ValidateSealedEnvelope(r.Payload); err != nil {
+	if err := ValidateRequestEnvelope(r.Payload); err != nil {
 		return err
+	}
+	if r.DenyReason != nil && r.Payload.Salt == nil {
+		return errors.New("requesting CLI does not support deny reasons")
 	}
 	return validateDenyReasonEnvelope(r.DenyReason)
 }

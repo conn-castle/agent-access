@@ -5054,3 +5054,24 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
+
+func TestRequestReaderUpgrade(t *testing.T) {
+	srv, _, _, _, _, _, mac, _, _, _, host, _ := setupTestEnv(t)
+	srv.cfg.RequireSealedReader = true
+	var resp pb.ErrorResponse
+	if code := doProto(t, srv.Handler(), "GET", "/v1/requests", mac, nil, &resp); code != 426 || !strings.Contains(resp.Message, "App Store") {
+		t.Fatalf("stale reader: %d %v", code, &resp)
+	}
+	req := httptest.NewRequest("GET", "/v1/requests", nil)
+	req.Header.Set("Authorization", "Bearer "+mac)
+	req.Header.Set("X-Agent-Access-Sealed-Requests", "1")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("current reader: %d", rec.Code)
+	}
+	create := &pb.CreateRequestRequest{Id: "example", Payload: &pb.SealedEnvelope{Version: 1, Ciphertext: make([]byte, 32)}}
+	if code := doProto(t, srv.Handler(), "POST", "/v1/requests", host, create, nil); code != 400 {
+		t.Fatalf("unsalted write without released version: %d", code)
+	}
+}

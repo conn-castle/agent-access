@@ -67,7 +67,7 @@ agent-access wait --timeout 0 "$REQ_ID"
 agent-access wait --timeout 60s --json "$REQ_ID"
 ```
 
-When you deny a request in the Apple app you can optionally type a short reason (for example, "wrong AWS account, retry with the prod profile"). The reason is end-to-end encrypted and returned to the agent: `wait` prints `denied (reason=<text>)`, or `"deny_reason": "<text>"` with `--json`. A denial without a reason prints plain `denied` and omits `deny_reason`.
+With CLI and Apple app 0.2.0 or later, when you deny a request in the Apple app you can optionally type a short reason (for example, "wrong AWS account, retry with the prod profile"). The reason is end-to-end encrypted and returned to the agent: `wait` prints `denied (reason=<text>)`, or `"deny_reason": "<text>"` with `--json`. A denial without a reason prints plain `denied` and omits `deny_reason`.
 
 ### 4. Cancel an active request
 
@@ -119,6 +119,8 @@ make check-apple  # Apple static invariants, SwiftPM tests, macOS tests, and iOS
 make check-infra  # AWS CDK TypeScript tests and synth verification
 make check-web    # Static website and Cloudflare Pages Function tests
 ```
+
+For delivery, migration and rollback, see [Releases](RELEASE.md).
 
 See [NORTH_STAR.md](NORTH_STAR.md) for product invariants and scope principles.
 

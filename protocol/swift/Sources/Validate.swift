@@ -159,6 +159,9 @@ private func validateWire(
             throw ProtocolValidationError("decode protobuf: group wire type \(wireType) is not permitted")
         }
 
+        if messageName == Agentaccess_V1_SealedEnvelope.protoMessageName, fieldNumber == 2, wireType != 2 {
+            throw ProtocolValidationError("invalid request envelope salt wire type")
+        }
         let child = children?[fieldNumber]
         if let oneofIndex = child?.oneofIndex {
             if state.seenOneofs.contains(oneofIndex) {
@@ -279,6 +282,15 @@ public func validateSealedEnvelope(_ env: Agentaccess_V1_SealedEnvelope) throws 
     guard env.ciphertext.count >= ProtocolConstants.aesGCMTagSize else {
         throw ProtocolValidationError("envelope ciphertext is too short")
     }
+}
+
+// Pre-0.2 request payloads omit field 2 (proto3 seq=0).
+public func validateRequestEnvelope(_ env: Agentaccess_V1_SealedEnvelope) throws {
+    if !env.hasSalt, env.version == ProtocolConstants.envelopeVersionV1,
+       env.ciphertext.count >= ProtocolConstants.aesGCMTagSize {
+        return
+    }
+    try validateSealedEnvelope(env)
 }
 
 public func validateRequestPayload(_ p: Agentaccess_V1_RequestPayload) throws {
@@ -518,7 +530,7 @@ public func validateCreateRequest(_ r: Agentaccess_V1_CreateRequestRequest) thro
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
-    try validateSealedEnvelope(r.payload)
+    try validateRequestEnvelope(r.payload)
 }
 
 public func validateReadyRequest(_ r: Agentaccess_V1_ReadyRequest) throws {
@@ -607,12 +619,15 @@ public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) thr
         guard r.state == .denied else {
             throw ProtocolValidationError("deny_reason is only valid when state is DENIED")
         }
+        guard r.payload.hasSalt else {
+            throw ProtocolValidationError("requesting CLI does not support deny reasons")
+        }
         try validateDenyReasonEnvelope(r.denyReason)
     }
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
-    try validateSealedEnvelope(r.payload)
+    try validateRequestEnvelope(r.payload)
 }
 
 public func validateErrorResponse(_ r: Agentaccess_V1_ErrorResponse) throws {

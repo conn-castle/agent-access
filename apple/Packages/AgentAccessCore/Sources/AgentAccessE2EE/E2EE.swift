@@ -96,6 +96,20 @@ public enum E2EE {
         guard !purpose.isEmpty, !requestID.isEmpty, !hostID.isEmpty else {
             throw AgentAccessE2EEError.missingRequiredField("purpose, request_id, and host_id")
         }
+        // Read released request ciphertext in place. Never retry a failed salted open.
+        if purpose == purposeRequestPayload, !envelope.hasSalt {
+            try validateRequestEnvelope(envelope)
+            let key = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: hostKey),
+                salt: Data(),
+                info: Data("agent-access/v1/request-payload/\(requestID)".utf8),
+                outputByteCount: keySize
+            )
+            var aad = Data("agent-access/v1/request-payload|".utf8)
+            appendLenPrefixed(&aad, Data(requestID.utf8))
+            appendLenPrefixed(&aad, Data(hostID.utf8))
+            return try openGCM(envelope.ciphertext, key: key, seq: 0, aad: aad)
+        }
         try validateSealedEnvelope(envelope)
         let subkey = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: hostKey),

@@ -1,0 +1,56 @@
+{
+  "attempt": {
+    "N": "0"
+  },
+  "created_at": {
+    "N": "100"
+  },
+  "entity_type": {
+    "S": "REQUEST"
+  },
+  "escalate_at": {
+    "N": "110"
+  },
+  "expires_at": {
+    "N": "160"
+  },
+  "gsi3_pk": {
+    "S": "USER#u#REQS"
+  },
+  "gsi3_sk": {
+    "S": "REQ#example"
+  },
+  "host_id": {
+    "S": "h"
+  },
+  "id": {
+    "S": "example"
+  },
+  "payload_ciphertext": {
+    "B": "Rp4yoaVJ5DJ79jJk+29Skgmge9FeO2WjBqmoS1vqrJSTl2vyDZ9WzTMAHMuMC15UosRMeZ1+TMIkz6gyO1QHTWsRfpOCABJMgXpxXwL8Me1gmudjRYAUvA=="
+  },
+  "payload_present": {
+    "BOOL": true
+  },
+  "payload_version": {
+    "N": "1"
+  },
+  "pk": {
+    "S": "REQ#example"
+  },
+  "sk": {
+    "S": "META"
+  },
+  "state": {
+    "N": "5"
+  },
+  "trigger_at": {
+    "N": "100"
+  },
+  "ttl": {
+    "N": "604960"
+  },
+  "user_id": {
+    "S": "u"
+  }
+}

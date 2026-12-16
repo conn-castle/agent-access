@@ -585,6 +585,9 @@ public final class AppCoordinator {
         guard let request = requests.first(where: { $0.id == requestID }) else {
             throw AppCoordinatorError.requestNotFound(requestID)
         }
+        guard request.supportsDenyReason else {
+            throw RelayClientError.invalidRequest("Update the CLI on this host before adding a deny reason.")
+        }
         var payload = Agentaccess_V1_DenyReasonPayload()
         payload.reason = reason
         return try E2EE.sealDenyReason(

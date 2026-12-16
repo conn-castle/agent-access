@@ -1258,3 +1258,20 @@ func TestValidatePhase2And3Messages(t *testing.T) {
 		t.Fatalf("expected unknown optional field on AppleAuthResponse to be ignored, got %v", err)
 	}
 }
+
+func TestLegacyRequestRequiresAbsentSalt(t *testing.T) {
+	env := validSealedEnvelope()
+	env.Salt = nil
+	wire, err := proto.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range [][]byte{{0x10, 1}, {0x12, 0}} {
+		if err := UnmarshalStrict(append(wire, field...), new(pb.SealedEnvelope), ValidateRequestEnvelope); err == nil {
+			t.Fatalf("accepted nonzero session sequence or explicit empty salt: %x", field)
+		}
+	}
+	if err := ValidateDenyRequestRequest(&pb.DenyRequestRequest{DenyReason: env}); err == nil {
+		t.Fatal("accepted unsalted denial")
+	}
+}

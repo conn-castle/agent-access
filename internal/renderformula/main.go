@@ -71,7 +71,7 @@ var formula = template.Must(template.New("formula").Option("missingkey=error").P
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/agent-access version")
+    assert_equal version.to_s, shell_output("#{bin}/agent-access version").chomp
   end
 end
 `))

@@ -540,3 +540,17 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     emptyDel.authorizationCode = "\n"
     #expect(throws: Error.self) { try validateDeleteAccountRequest(emptyDel) }
 }
+
+@Test func releasedRequestRequiresAbsentSalt() throws {
+    var env = makeSealedEnvelope()
+    env.clearSalt()
+    let wire = try env.serializedData()
+    for field in [Data([0x10, 1]), Data([0x12, 0])] {
+        #expect(throws: ProtocolValidationError.self) {
+            _ = try StrictProtobuf.decode(Agentaccess_V1_SealedEnvelope.self, from: wire + field, validate: validateRequestEnvelope)
+        }
+    }
+    var denial = Agentaccess_V1_DenyRequestRequest()
+    denial.denyReason = env
+    #expect(throws: ProtocolValidationError.self) { try validateDenyRequestRequest(denial) }
+}

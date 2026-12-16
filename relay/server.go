@@ -83,7 +83,9 @@ type Config struct {
 	WSKeepaliveTimeout   time.Duration
 	WSKeepaliveMaxMissed int
 	EnableDevAuth        bool
+	RequireSealedReader  bool
 	ExpectedProductID    string
+	ReleaseRevision      string
 	MinCLIVersion        string
 	LatestCLIVersion     string
 	CLIReleasesLatestURL string
@@ -470,6 +472,12 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 		principal, err := s.store.LookupToken(r.Context(), e2ee.HashToken(token))
 		if err != nil {
 			s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "invalid or revoked token")
+			return
+		}
+		if s.cfg.RequireSealedReader && principal.Kind != PrincipalHost &&
+			strings.HasPrefix(r.URL.Path, "/v1/requests") && r.Header.Get("X-Agent-Access-Sealed-Requests") != "1" {
+			s.writeError(w, http.StatusUpgradeRequired, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST,
+				"Update Agent Access from the App Store or TestFlight on this device to open requests. Keep your existing pairing.")
 			return
 		}
 		next(w, r, principal)
@@ -1401,6 +1409,10 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 	var req pb.CreateRequestRequest
 	if err := readProtoBody(r, &req, protocol.ValidateCreateRequest); err != nil {
 		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if req.Payload.Salt == nil && !s.cliVersions.acceptsLegacyRequest(r.Header.Get(HeaderCLIVersion)) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "new requests require a salted envelope")
 		return
 	}
 	now := s.clock.Now()

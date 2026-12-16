@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conn-castle/agent-access/internal/semver"
 	"github.com/conn-castle/agent-access/protocol"
@@ -85,7 +86,7 @@ func TestStandaloneSelfUpdateVerifiesChecksumAndReexecs(t *testing.T) {
 	newScript := []byte("#!/bin/sh\necho 0.1.1\n")
 	archive := buildTestTarGz(t, "agent-access", newScript)
 	sum := sha256.Sum256(archive)
-	assetName := "agent-access_0.1.1_linux_amd64.tar.gz"
+	assetName := "agent-access_0.1.1_darwin_arm64.tar.gz"
 	checksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
 
 	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,9 +112,14 @@ func TestStandaloneSelfUpdateVerifiesChecksumAndReexecs(t *testing.T) {
 
 	Version = "0.1.0"
 	releaseDownloadBaseURL = relSrv.URL
-	executablePathFn = func() (string, error) { return binPath, nil }
-	runtimeGOOS = "linux"
-	runtimeGOARCH = "amd64"
+	link := filepath.Join(binDir, "stable")
+	if err := os.Symlink(binPath, link); err != nil {
+		t.Fatal(err)
+	}
+	executablePathFn = func() (string, error) { return darwinLaunchPath(link) }
+	runtimeGOOS = "darwin"
+	runtimeGOARCH = "arm64"
+	verifyDarwinCodeSignFn = func(context.Context, string) error { return nil }
 	var reexecPath string
 	reexecSelfFn = func(p string) error {
 		reexecPath = p
@@ -124,8 +130,8 @@ func TestStandaloneSelfUpdateVerifiesChecksumAndReexecs(t *testing.T) {
 	if err := ensureCLIUpToDate(context.Background(), relaySrv.URL, &stderr); err != nil {
 		t.Fatalf("ensureCLIUpToDate failed: %v", err)
 	}
-	if reexecPath != binPath {
-		t.Fatalf("reexecPath = %q, want %q", reexecPath, binPath)
+	if reexecPath != link {
+		t.Fatalf("reexecPath = %q, want %q", reexecPath, link)
 	}
 	if stderr.Len() != 0 {
 		t.Fatalf("unexpected stderr output: %q", stderr.String())
@@ -226,21 +232,30 @@ func TestHomebrewFormulaUpgradeUsesLinkedBinPath(t *testing.T) {
 	Version = "0.1.0"
 	runtimeGOOS = "darwin"
 	runtimeGOARCH = "arm64"
+	prefix := t.TempDir()
 	executablePathFn = func() (string, error) {
-		return "/opt/homebrew/Cellar/agent-access/0.1.0/bin/agent-access", nil
+		return filepath.Join(prefix, "Cellar/agent-access/0.1.0/bin/agent-access"), nil
 	}
 	brewCalled := false
 	brewUpgradeFormulaFn = func(_ context.Context, brewPath string) error {
 		// SSH and agent launches may not have brew on PATH.
-		if brewPath != "/opt/homebrew/bin/brew" {
+		if brewPath != filepath.Join(prefix, "bin/brew") {
 			t.Fatalf("expected the prefix's own brew, got %q", brewPath)
 		}
 		brewCalled = true
 		return nil
 	}
+	var signatures int
+	verifyDarwinCodeSignFn = func(_ context.Context, path string) error {
+		if path != filepath.Join(prefix, "bin/agent-access") {
+			t.Fatalf("unexpected signature target %q", path)
+		}
+		signatures++
+		return nil
+	}
 	probeCalls := 0
 	probeBinaryVersionFn = func(_ context.Context, p string) (semver.Version, error) {
-		if p != "/opt/homebrew/bin/agent-access" {
+		if p != filepath.Join(prefix, "bin/agent-access") {
 			t.Fatalf("expected linked brew bin path, got %q", p)
 		}
 		probeCalls++
@@ -263,11 +278,14 @@ func TestHomebrewFormulaUpgradeUsesLinkedBinPath(t *testing.T) {
 	if err := ensureCLIUpToDate(context.Background(), relaySrv.URL, &bytes.Buffer{}); err != nil {
 		t.Fatalf("ensureCLIUpToDate failed: %v", err)
 	}
+	if signatures != 2 {
+		t.Fatalf("expected signed link before and after upgrade, got %d checks", signatures)
+	}
 	if !brewCalled {
 		t.Fatalf("expected brewUpgradeFormulaFn to be called")
 	}
-	if reexecPath != "/opt/homebrew/bin/agent-access" {
-		t.Fatalf("reexecPath = %q, want /opt/homebrew/bin/agent-access", reexecPath)
+	if reexecPath != filepath.Join(prefix, "bin/agent-access") {
+		t.Fatalf("reexecPath = %q, want linked binary", reexecPath)
 	}
 }
 
@@ -280,12 +298,14 @@ func TestReactive426TriggersUpgradeAndOptionalUpdateFailsOpen(t *testing.T) {
 	// Optional update failure warns to stderr and returns nil.
 	Version = "0.1.0"
 	runtimeGOOS = "darwin"
+	prefix := t.TempDir()
 	executablePathFn = func() (string, error) {
-		return "/opt/homebrew/Cellar/agent-access/0.1.0/bin/agent-access", nil
+		return filepath.Join(prefix, "Cellar/agent-access/0.1.0/bin/agent-access"), nil
 	}
 	probeBinaryVersionFn = func(context.Context, string) (semver.Version, error) {
 		return semver.Version{Major: 0, Minor: 1, Patch: 0}, nil
 	}
+	verifyDarwinCodeSignFn = func(context.Context, string) error { return nil }
 	brewUpgradeFormulaFn = func(context.Context, string) error { return errors.New("tap lagging") }
 
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -347,5 +367,94 @@ func TestAutoUpdateGuards(t *testing.T) {
 		Message: "upgrade required",
 	}); err != nil {
 		t.Fatalf("validate error response: %v", err)
+	}
+}
+
+func TestDetachedHelperUsesStableLinkAcrossKegs(t *testing.T) {
+	saveUpdateHooks(t)
+	runtimeGOOS = "darwin"
+	prefix := t.TempDir()
+	link := filepath.Join(prefix, "bin", "agent-access")
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"0.2.0", "0.2.1", "0.2.0"} {
+		keg := filepath.Join(prefix, "Cellar", "agent-access", version, "bin", "agent-access")
+		if err := os.MkdirAll(filepath.Dir(keg), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keg, []byte("#!/bin/sh\nprintf '%s' \"$0\" > \"$3\"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(keg, link+".tmp"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(link+".tmp", link); err != nil {
+			t.Fatal(err)
+		}
+		executablePathFn = func() (string, error) { return keg, nil }
+		output := filepath.Join(t.TempDir(), "result")
+		if err := SpawnDetachedHelper(output); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			got, _ := os.ReadFile(output)
+			if string(got) == link {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("helper launched via %q, want %q", got, link)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func TestTamperedHomebrewUpgradeNeverRuns(t *testing.T) {
+	saveUpdateHooks(t)
+	t.Setenv(EnvConfigDir, t.TempDir())
+	runtimeGOOS = "darwin"
+	prefix := t.TempDir()
+	executablePathFn = func() (string, error) {
+		return filepath.Join(prefix, "Cellar/agent-access/0.1.4/bin/agent-access"), nil
+	}
+	upgraded := false
+	brewUpgradeFormulaFn = func(context.Context, string) error { upgraded = true; return nil }
+	verifyDarwinCodeSignFn = func(context.Context, string) error {
+		if upgraded {
+			return errors.New("tampered signature")
+		}
+		return nil
+	}
+	probeBinaryVersionFn = func(context.Context, string) (semver.Version, error) {
+		if upgraded {
+			t.Fatal("ran tampered binary for version probe")
+		}
+		return semver.Version{Minor: 1, Patch: 4}, nil
+	}
+	reexecSelfFn = func(string) error { t.Fatal("re-executed tampered binary"); return nil }
+	err := applyUpgradeOrHandleError(t.Context(), semver.Version{Minor: 2}, true, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "tampered signature") {
+		t.Fatalf("expected mandatory failure, got %v", err)
+	}
+}
+
+func TestDetachedHelperRejectsSwitchedLink(t *testing.T) {
+	saveUpdateHooks(t)
+	runtimeGOOS = "darwin"
+	prefix := t.TempDir()
+	keg := filepath.Join(prefix, "Cellar/agent-access/0.2.0/bin/agent-access")
+	for _, path := range []string{keg, filepath.Join(prefix, "bin/agent-access")} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executablePathFn = func() (string, error) { return keg, nil }
+	if err := SpawnDetachedHelper("test"); err == nil || !strings.Contains(err.Error(), "changed versions") {
+		t.Fatalf("unexpected helper result %v", err)
 	}
 }

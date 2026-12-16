@@ -33,6 +33,8 @@ test('ECS task definition uses ARM64, production env, SSM SecureString secrets, 
         ],
         Environment: Match.arrayWith([
           { Name: 'RELAY_ENV', Value: 'production' },
+          { Name: 'RELEASE_REVISION', Value: process.env.GITHUB_SHA ?? 'local' },
+          { Name: 'MIN_CLI_VERSION', Value: process.env.MIN_CLI_VERSION ?? '' },
           { Name: 'RELAY_DYNAMODB_TABLE', Value: Match.anyValue() },
           { Name: 'PORT', Value: '8080' },
           { Name: 'APPLE_BUNDLE_ID', Value: 'com.conncastle.agentaccess' },

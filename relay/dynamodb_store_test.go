@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -1641,4 +1643,42 @@ func TestDynamoDBStoreRound2Hardening(t *testing.T) {
 			t.Fatalf("expected A inactive after transfer, got %+v", entA)
 		}
 	})
+}
+
+// Captured from v0.1.4 requestToDDBItem + attributevalue.MarshalMapJSON,
+// using dummyEnvelope with a synthetic all-zero host key. Terminal records
+// still carry the original ciphertext throughout the TTL grace period.
+func TestReleasedDynamoRecord(t *testing.T) {
+	store, db := newTestDDBStore(t)
+	raw, err := os.ReadFile("testdata/denied-v0.1.4.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs, err := attributevalue.UnmarshalMapJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.items[memCompositeKey("REQ#example", "META")] = attrs
+	rec, err := store.GetRequest(context.Background(), "example", time.Unix(200, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.ValidateAuthRequestRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != pb.RequestState_REQUEST_STATE_DENIED || rec.Payload.Salt != nil {
+		t.Fatal("lost released denial")
+	}
+	key := make([]byte, 32)
+	payload, err := e2ee.OpenRequestPayload(key, rec.Id, rec.HostId, rec.Payload)
+	if err != nil || payload.Reason != "Authenticate GitHub CLI" {
+		t.Fatalf("released payload: %v", err)
+	}
+	if _, err := e2ee.OpenRequestPayload(key, rec.Id, "other", rec.Payload); err == nil {
+		t.Fatal("accepted swapped host")
+	}
+	rec.Payload.Salt = make([]byte, 32)
+	if _, err := e2ee.OpenRequestPayload(key, rec.Id, rec.HostId, rec.Payload); err == nil {
+		t.Fatal("retried salted failure as legacy")
+	}
 }
