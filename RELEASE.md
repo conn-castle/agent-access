@@ -17,10 +17,35 @@ authorization and the Pages cutover.
 
 | Environment | Prerequisites |
 | --- | --- |
-| `pages` | [Disable production Git deployments](https://developers.cloudflare.com/pages/configuration/git-integration/#disable-automatic-deployments) on agent-access **before merging**. Keep main as production branch. Supply Pages Edit `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Delivery checks the [project setting](https://developers.cloudflare.com/api/pages/methods/get/), deploys staged files and Functions, then compares the custom domain revision, home and docs. |
+| `pages` | Keep the existing Pages Git connection. Reserve the `pages` branch for Delivery. The web job uses its own GitHub checkout credentials with `contents: write`. No Cloudflare token or new secret is needed. |
 | `apple` | Secrets `APPLE_TEAM_ID`, `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` (raw team p8). Allow App Manager review and upload operations, automatic provisioning and cloud signing. Verify the team ID matches the existing Keychain prefix. Confirm bundle, entitlements, contracts, subscription, compliance, listing, screenshots and review access on both platforms. Set `BETA_GROUP` to the internal group name with testers. |
 | `relay` | Secret `DEPLOY_ROLE` (role ARN). Require [immutable GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc) with exact StringEquals audience `sts.amazonaws.com` and subject `repo:conn-castle@<owner-id>/agent-access@<repo-id>:environment:relay`. Allow role inspection, existing AgentAccessStack CDK change sets in us-east-1, ECS inspection and consistent DynamoDB scans. Grant `cloudformation:ListStackResources`, `elasticloadbalancing:DescribeListeners` and `elasticloadbalancing:DescribeListenerCertificates` to preserve the stack's single HTTPS certificate at synth. Verify bootstrap, ACM, runtime SSM values and table recovery. |
 | `cli` | Same `APPLE_TEAM_ID`, [GoReleaser signing](https://goreleaser.com/customization/sign/notarize/) secrets `APPLE_DEVELOPER_ID_CERT` (base64 p12), `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_KEY` (base64 p8). Install the bot App identified by `HOMEBREW_TAP_APP_ID` and `HOMEBREW_TAP_PRIVATE_KEY` on homebrew-tap only with contents and PR write. Confirm the tap recognizes the bot and owns test-bot and merge. |
+
+### Pages cutover
+
+1. Keep automatic production builds on `main` paused. Keep the root at `web/`,
+   [watch paths](https://developers.cloudflare.com/pages/configuration/build-watch-paths/)
+   at `web/*` and previews on for all non-production branches.
+2. Once approved, push a normal same-repository PR with a change under `web/`.
+   Confirm Pages **automatically** built the exact pushed commit and compare
+   the preview home and docs byte for byte with that source. A manual build
+   cannot prove the trigger works. If the automatic build is missing or fails,
+   stop and inspect the [Git integration](https://developers.cloudflare.com/pages/configuration/git-integration/github-integration/).
+3. Only after that check and rollout approval, select `pages` as production in
+   [Settings → Build → Branch control](https://developers.cloudflare.com/pages/configuration/branch-build-controls/)
+   and enable automatic production deployments. If the branch is unavailable,
+   hold the cutover for an approved site-only bootstrap. Never seed it from
+   `main` history.
+
+Delivery creates a site-only root commit and then fast-forwards `pages`.
+It publishes static files, Functions and the green main SHA in
+`web/revision.txt`. On the first push confirm an automatic production build
+for the **pages commit**. Delivery records `web` or `web-store` on the **main
+commit** only after the revision, home and docs match on `agent-access.dev`.
+A missing build or persistent mismatch fails the job. Inspect the build and
+branch settings before retrying. Identical content only repeats verification,
+so a retry cannot trigger a missing build. There is no direct upload fallback.
 
 ## First activation
 
