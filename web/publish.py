@@ -9,6 +9,7 @@ import time
 import urllib.request
 from contextlib import closing
 
+DELIVERY_HEADERS = {"User-Agent": "AgentAccess-Delivery/1"}
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
@@ -76,7 +77,7 @@ def trigger(path):
     # or exceptions, any of which can contain the hook URL.
     try:
         with closing(http.client.HTTPSConnection("api.cloudflare.com", timeout=30)) as conn:
-            conn.request("POST", path, body=b"")
+            conn.request("POST", path, body=b"", headers=DELIVERY_HEADERS)
             response = conn.getresponse()
             if response.status != 200:
                 raise SystemExit(f"Pages deploy hook returned HTTP {response.status}")
@@ -96,7 +97,8 @@ def verify(source, commit):
         for path, content in expected.items():
             url = f"https://agent-access.dev/{path}?rev={source}&attempt={attempt}"
             try:
-                with urllib.request.urlopen(url, timeout=15) as response:
+                request = urllib.request.Request(url, headers=DELIVERY_HEADERS)
+                with urllib.request.urlopen(request, timeout=15) as response:
                     if response.read() == content:
                         continue
                 reason = "content mismatch"

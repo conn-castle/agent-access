@@ -64,13 +64,16 @@ class Pages(unittest.TestCase):
         Path("web/images/private.txt").write_text("untracked")
         Path("web/index.html").write_text("dirty")
 
-        def serve(url, timeout):
-            self.assertTrue(url.startswith("https://agent-access.dev/"))
-            return io.BytesIO(live[urlsplit(url).path])
+        headers = {"User-Agent": "AgentAccess-Delivery/1"}
+
+        def serve(req, timeout):
+            self.assertEqual(req.get_header("User-agent"), headers["User-Agent"])
+            self.assertTrue(req.full_url.startswith("https://agent-access.dev/"))
+            return io.BytesIO(live[urlsplit(req.full_url).path])
 
         request.side_effect = serve
         self.deliver()
-        conn.request.assert_called_once_with("POST", self.path, body=b"")
+        conn.request.assert_called_once_with("POST", self.path, body=b"", headers=headers)
         first = git("rev-parse", "origin/pages")
         self.assertEqual(git("rev-list", "--count", first), "1")
         changes = git("diff", "--name-status", sha, first).splitlines()
@@ -97,7 +100,7 @@ class Pages(unittest.TestCase):
                 self.deliver()
         conn.request.reset_mock()
         self.deliver()
-        conn.request.assert_called_once_with("POST", self.path, body=b"")
+        conn.request.assert_called_once_with("POST", self.path, body=b"", headers=headers)
         self.assertEqual(git("rev-parse", "HEAD"), sha)
         self.assertEqual(git("rev-parse", "origin/pages"), second)
 
