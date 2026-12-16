@@ -41,7 +41,7 @@ jobs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
       - &checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: &checkout_action actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {fetch-depth: 0, persist-credentials: false}
       - &python
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
@@ -60,16 +60,20 @@ jobs:
       WEBSITE: ${{ fromJSON(needs.plan.outputs.plan).website }}
     permissions: {contents: write}
     steps:
-      - *checkout
+      - uses: *checkout_action
+        with: {fetch-depth: 0, persist-credentials: true}
       - *python
-      - run: npm install --prefix "$RUNNER_TEMP/tools" wrangler@4.50.0
       - &guard
         run: python3 delivery/plan.py guard
         env: {GH_TOKEN: "${{ github.token }}"}
-      - run: delivery/web.sh
+      - name: Set the site commit identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+      - name: Publish pages, trigger the build and verify the custom domain
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PAGES_DEPLOY_HOOK: ${{ secrets.PAGES_DEPLOY_HOOK }}
+        run: python3 web/publish.py
       - run: python3 delivery/plan.py "$WEBSITE"
         env: {GH_TOKEN: "${{ github.token }}"}
 
