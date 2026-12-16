@@ -67,14 +67,21 @@ registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
 repository="$registry/agent-access-relay"
 task=$(aws ecs describe-task-definition --task-definition "$previous" |
   jq -ec --arg arn "$previous" --arg table "$table" --arg rev "$revision" --arg min "$live_min" '
-    .taskDefinition | select(.taskDefinitionArn==$arn and .runtimePlatform.cpuArchitecture=="ARM64" and
-      (.containerDefinitions|length)==1 and .containerDefinitions[0].name=="RelayContainer") |
     def values_for($name): [.containerDefinitions[0].environment[] | select(.name==$name).value];
-    select(values_for("RELAY_DYNAMODB_TABLE")==[$table] and
-      values_for("RELEASE_REVISION")==(if $rev=="" then [] else [$rev] end) and
-      values_for("MIN_CLI_VERSION")==(if $rev=="" then [] else [$min] end)) |
-    del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy)') ||
-  { echo 'Live task, table and HTTPS release must agree' >&2; exit 1; }
+    .taskDefinition |
+    if .status!="ACTIVE" then error("Expected an ACTIVE task definition")
+    elif .taskDefinitionArn!=$arn or .runtimePlatform.cpuArchitecture!="ARM64" or
+      (.containerDefinitions|length)!=1 or .containerDefinitions[0].name!="RelayContainer"
+      then error("Unexpected relay task definition")
+    elif values_for("RELAY_DYNAMODB_TABLE")!=[$table] then error("Relay table differs from stack")
+    elif values_for("RELEASE_REVISION")!=(if $rev=="" then [] else [$rev] end) or
+      values_for("MIN_CLI_VERSION")!=(if $rev=="" then [] else [$min] end)
+      then error("Live task and HTTPS release disagree")
+    else . end |
+    # RegisterTaskDefinition input fields only. Preserve optional settings when present.
+    {family,taskRoleArn,executionRoleArn,networkMode,containerDefinitions,volumes,placementConstraints,
+     requiresCompatibilities,cpu,memory,pidMode,ipcMode,proxyConfiguration,inferenceAccelerators,
+     ephemeralStorage,runtimePlatform,enableFaultInjection} | with_entries(select(.value!=null))')
 image=$(jq -er '.containerDefinitions[0].image' <<<"$task")
 if [[ -n "$revision" && ( "${image%@*}" != "$repository" || ! "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ) ]]; then
   echo 'Expected a pinned relay image in the delivery repository' >&2
@@ -116,7 +123,8 @@ if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
   for _ in {1..60}; do
     count=$(aws dynamodb scan --table-name "$table" --consistent-read --select COUNT \
       --filter-expression 'gsi1_pk = :active' --expression-attribute-values '{":active":{"S":"REQ_STATE#NONTERMINAL"}}' |
-      jq -er 'select(.LastEvaluatedKey==null and .NextToken==null) | .Count | numbers')
+      jq -er 'if .LastEvaluatedKey!=null or .NextToken!=null then error("Incomplete relay scan")
+              else .Count | numbers end')
     if [[ "$count" == 0 ]]; then quiet=$((quiet+1)); else quiet=0; fi
     if ((quiet >= 2)); then break; fi
     sleep 10

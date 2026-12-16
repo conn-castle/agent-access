@@ -74,7 +74,6 @@ class Planner(unittest.TestCase):
                     plan.plan()
 
     def test_first_and_recovery(self):
-        self.commit("infra/lib/stack.ts")
         self.commit("protocol/agentaccess.proto")
 
         def calculate(latest):
@@ -93,9 +92,6 @@ class Planner(unittest.TestCase):
             with patch.object(plan, "github", side_effect=api):
                 return plan.plan()
         plan.run("git", "tag", "delivery/public/MAC_OS/8")
-        with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
-            calculate(plan.BASE)
-        os.environ["VERIFIED_INFRA_TREE"] = plan.run("git", "rev-parse", "HEAD:infra")
         initial = calculate(plan.BASE)
         self.assertEqual(initial["website"], "web")
         self.assertTrue(initial["first"])
@@ -130,17 +126,23 @@ class Planner(unittest.TestCase):
         self.assertEqual(fixed["rollback_relay"], prior)
         self.assertEqual(fixed["relay_sha"], self.head)
 
-        self.commit("infra/lib/update.ts")
+    def test_infra_gate(self):
+        self.commit("infra/lib/stack.ts")
         with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
-            calculate("v0.2.0")
+            plan.verify_infra()
         os.environ["VERIFIED_INFRA_TREE"] = plan.run("git", "rev-parse", "HEAD:infra")
-        self.assertTrue(calculate("v0.2.0")["relay"])
-        plan.run("git", "tag", "delivery/relay/9")
+        self.commit("infra/test/stack.test.ts")
+        plan.verify_infra()
         self.commit("infra/cdk.json")
         with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
-            calculate("v0.2.0")
+            plan.verify_infra()
+        self.assertFalse(plan.changed("relay", plan.BASE))
+        self.commit("relay/fix.go")
+        with self.assertRaisesRegex(SystemExit, "VERIFIED_INFRA_TREE"):
+            plan.verify_infra()
         os.environ["VERIFIED_INFRA_TREE"] = plan.run("git", "rev-parse", "HEAD:infra")
-        self.assertFalse(calculate("v0.2.0")["relay"])
+        plan.verify_infra()
+        self.assertTrue(plan.changed("relay", plan.BASE))
 
     def test_cli_versions(self):
         plan.run("git", "tag", "v0.2.1")

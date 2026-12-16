@@ -18,6 +18,7 @@ function synthStack(): Template {
 test('ECS task definition uses ARM64, production env, SSM SecureString secrets, and no --dev-auth', () => {
   const template = synthStack();
 
+  template.hasResource('AWS::ECS::TaskDefinition', { UpdateReplacePolicy: 'Retain' });
   template.hasResourceProperties('AWS::ECS::TaskDefinition', {
     RequiresCompatibilities: ['FARGATE'],
     Cpu: '256',

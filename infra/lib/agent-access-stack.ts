@@ -109,6 +109,8 @@ export class AgentAccessStack extends cdk.Stack {
         operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
       },
     });
+    // Leave the previous revision active for rollback after a stack update.
+    taskDefinition.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
     table.grantReadWriteData(taskDefinition.taskRole);
 
     // Infrastructure deployments must preserve the release selected by Delivery.

@@ -89,7 +89,10 @@ class Relay(unittest.TestCase):
                 env.update(RELEASE_REVISION=revision, MIN_CLI_VERSION=floor)
                 live.update(revision=revision, min=floor, sealed=True)
             task = {"taskDefinitionArn": "family:6", "family": "family", "revision": 6,
-                    "runtimePlatform": {"cpuArchitecture": "ARM64"},
+                    "status": "INACTIVE" if fail == "inactive" else "ACTIVE", "deregisteredAt": None,
+                    "futureReadOnlyField": "ignore", "runtimePlatform": {"cpuArchitecture": "ARM64"},
+                    "taskRoleArn": "task", "executionRoleArn": "execution", "enableFaultInjection": False,
+                    "ephemeralStorage": {"sizeInGiB": 30},
                     "containerDefinitions": [{"name": "RelayContainer", "image": IMAGE + "d" * 64 if revision else "legacy",
                                               "environment": [dict(name=k, value=v) for k, v in env.items()],
                                               "secrets": [{"name": "key", "valueFrom": "reference"}]}]}
@@ -105,7 +108,13 @@ class Relay(unittest.TestCase):
             calls = (root / "calls").read_text()
             if fail:
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn({"trust": "exact immutable repository and relay environment OIDC trust",
+                               "unknown": "Unrecognized live relay", "inactive": "Expected an ACTIVE task definition",
+                               "table": "Relay table differs from stack", "partial": "Incomplete relay scan",
+                               "rollback": "ECS did not retain the requested task revision"}[fail], result.stderr)
                 self.assertEqual("ecs update-service" in calls, fail == "rollback")
+                if fail == "inactive":
+                    self.assertNotIn("ecs register-task-definition", calls)
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual("426" in calls, bool(required))
@@ -117,10 +126,11 @@ class Relay(unittest.TestCase):
             self.assertIn("ecs wait services-stable", calls)
             self.assertEqual("ecr get-login-password" in calls, revision != SHA)
             registered = json.loads((root / "registered").read_text())
-            container, = registered["containerDefinitions"]
+            container, = registered.pop("containerDefinitions")
+            self.assertEqual(registered, {k: task[k] for k in ("family", "taskRoleArn", "executionRoleArn",
+                                                               "runtimePlatform", "enableFaultInjection", "ephemeralStorage")})
             self.assertEqual(container["image"], IMAGE + ("d" if revision == SHA else "f") * 64)
             self.assertEqual(container["secrets"], task["containerDefinitions"][0]["secrets"])
-            self.assertNotIn("revision", registered)
             self.assertCountEqual(container["environment"], [
                 dict(name="RELAY_DYNAMODB_TABLE", value="table"), dict(name="RELEASE_REVISION", value=SHA),
                 dict(name="MIN_CLI_VERSION", value=floor or required)])
@@ -136,6 +146,7 @@ class Relay(unittest.TestCase):
     def test_fail_closed(self):
         self.deploy(fail="trust")
         self.deploy(OLD, previous="c" * 40, fail="unknown")
+        self.deploy(fail="inactive")
         self.deploy(fail="table")
         self.deploy(fail="partial")
         self.deploy(fail="rollback")

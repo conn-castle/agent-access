@@ -99,11 +99,18 @@ def require_ci(sha):
         raise SystemExit("Missing successful required CI jobs on current main")
 
 
+def verify_infra():
+    # Compare committed trees, excluding only the CDK test suite.
+    verified = os.environ.get("VERIFIED_INFRA_TREE", "")
+    if not re.fullmatch("[0-9a-f]{40}", verified) or subprocess.run(
+        ["git", "diff", "--quiet", verified, "HEAD:infra", "--", ":!test/**"]
+    ).returncode:
+        raise SystemExit("Apply and verify infra on main before setting VERIFIED_INFRA_TREE. See RELEASE.md.")
+
+
 def plan():
     sha = guard()
     require_ci(sha)
-    if run("git", "rev-parse", "HEAD:infra") != os.environ.get("VERIFIED_INFRA_TREE"):
-        raise SystemExit("Apply and verify infra on main before setting VERIFIED_INFRA_TREE. See RELEASE.md.")
     activation = receipts("activated")
     first = not activation
     if activation:
@@ -149,6 +156,8 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         if sys.argv[1] == "guard":
             guard()
+        elif sys.argv[1] == "verify-infra":
+            verify_infra()
         elif sys.argv[1] == "formula":
             name = "formula/" + os.environ["TAG"]
             if "delivery/" + name not in receipts("formula"):
