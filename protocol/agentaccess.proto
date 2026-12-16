@@ -257,6 +257,8 @@ message SocketPong {}
 message SocketClosed {
   SocketCloseReason reason = 1;
   string detail = 2;
+  // Populated on SOCKET_CLOSE_REASON_ATTEMPT_ABORTED to identify the released/aborted attempt.
+  uint32 attempt = 3;
 }
 
 message HostSessionJoin {

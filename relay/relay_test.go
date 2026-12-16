@@ -1051,8 +1051,8 @@ func TestTwoPhaseWSJoinConnectStatusCodesAndHostOffline(t *testing.T) {
 	defer appConn.CloseNow()
 	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}}})
 	closedFrame, err := readSocketFrame(t, appConn, 3*time.Second)
-	if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
-		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED) when host offline, got frame=%+v err=%v", closedFrame, err)
+	if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || closedFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED, attempt=1) when host offline, got frame=%+v err=%v", closedFrame, err)
 	}
 	var rec pb.AuthRequestRecord
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
@@ -1185,8 +1185,8 @@ func TestRollingAttemptLeaseAndDroppedDisconnectRecovery(t *testing.T) {
 	srv.FireDueTimers(ctx)
 
 	abortedFrame, err := readSocketFrame(t, hostConn, 3*time.Second)
-	if err != nil || abortedFrame.GetSocketClosed() == nil || abortedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
-		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED) on lease expiry, got %+v err=%v", abortedFrame, err)
+	if err != nil || abortedFrame.GetSocketClosed() == nil || abortedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || abortedFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED, attempt=1) on lease expiry, got %+v err=%v", abortedFrame, err)
 	}
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
 		t.Fatalf("expected PENDING after lease expiry, got code=%d state=%v", code, rec.State)
@@ -1225,8 +1225,8 @@ func TestHostReplacementAndLocalGatewayFaultInjection(t *testing.T) {
 		t.Fatalf("expected REPLACED on old host, got %+v err=%v", oldHostFrame, err)
 	}
 	oldAppFrame, err := readSocketFrame(t, appConn1, 3*time.Second)
-	if err != nil || oldAppFrame.GetSocketClosed() == nil || oldAppFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
-		t.Fatalf("expected ATTEMPT_ABORTED on active app when host reconnected, got %+v err=%v", oldAppFrame, err)
+	if err != nil || oldAppFrame.GetSocketClosed() == nil || oldAppFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || oldAppFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected ATTEMPT_ABORTED(attempt=1) on active app when host reconnected, got %+v err=%v", oldAppFrame, err)
 	}
 
 	// LocalGateway enforces API Gateway constraints: binary frames rejected with 1003, >32 KiB rejected with 1009.
@@ -4177,6 +4177,51 @@ func TestEvaluateRequestErrorPropagationAndMacGraceRaceOrdering(t *testing.T) {
 		macsAfterDisconnect, _ := hs.ListWSMacs(ctx, "u1", now)
 		if len(macsAfterDisconnect) != 0 {
 			t.Fatalf("expected Mac ping not to resurrect disconnected WSMAC, got %+v", macsAfterDisconnect)
+		}
+	})
+
+	t.Run("app_disconnect_and_device_revocation_emit_scoped_attempt_aborted", func(t *testing.T) {
+		srv, _, _, _, _, macID, macToken, iosID, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		reqID := testReqID(924)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		hostConn := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+		defer hostConn.CloseNow()
+
+		// Attempt 1: app disconnects -> host receives ATTEMPT_ABORTED with Attempt == 1.
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
+			t.Fatalf("ready 1 status %d", code)
+		}
+		appConn1, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
+		_ = appConn1.Close(websocket.StatusNormalClosure, "gone")
+		abort1, err := readSocketFrame(t, hostConn, 3*time.Second)
+		if err != nil || abort1.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || abort1.GetSocketClosed().GetAttempt() != 1 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=1) on app disconnect, got %+v err=%v", abort1, err)
+		}
+
+		// Attempt 2: active device revoked -> both app and host receive ATTEMPT_ABORTED with Attempt == 2.
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", iosToken, &pb.ReadyRequest{DeviceId: iosID}, nil); code != http.StatusOK {
+			t.Fatalf("ready 2 status %d", code)
+		}
+		appConn2, _ := connectAppWS(t, ts.URL, reqID, 2, iosToken)
+		defer appConn2.CloseNow()
+		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, macToken, nil, nil); code != http.StatusNoContent {
+			t.Fatalf("revoke device status %d", code)
+		}
+		appAbort2, err := readSocketFrame(t, appConn2, 3*time.Second)
+		if err != nil || appAbort2.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || appAbort2.GetSocketClosed().GetAttempt() != 2 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on revoked app, got %+v err=%v", appAbort2, err)
+		}
+		hostAbort2, err := readSocketFrame(t, hostConn, 3*time.Second)
+		if err != nil || hostAbort2.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || hostAbort2.GetSocketClosed().GetAttempt() != 2 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on host after device revocation, got %+v err=%v", hostAbort2, err)
 		}
 	})
 }

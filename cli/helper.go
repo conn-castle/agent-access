@@ -1198,8 +1198,23 @@ func serveHostConnection(
 					pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
 					return false, nil, &socketClosedError{Reason: item.closed.Reason, Detail: item.closed.Detail}
 				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
-					logHelperEventFields(requestID, "attempt_aborted_idle", nil, fmt.Sprintf("highest_attempt=%d", *highestAttempt))
-					preCipherBufs = make(map[uint32]*SessionReorderBuffer)
+					abortedAtt := item.closed.Attempt
+					if abortedAtt > 0 {
+						if abortedAtt > *highestAttempt {
+							*highestAttempt = abortedAtt
+						}
+						for att := range preCipherBufs {
+							if att <= abortedAtt {
+								delete(preCipherBufs, att)
+							}
+						}
+					} else {
+						preCipherBufs = make(map[uint32]*SessionReorderBuffer)
+					}
+					logHelperEventFields(requestID, "attempt_aborted_idle", nil,
+						fmt.Sprintf("aborted_attempt=%d", abortedAtt),
+						fmt.Sprintf("highest_attempt=%d", *highestAttempt),
+					)
 					continue
 				default:
 					continue
@@ -1270,7 +1285,15 @@ func serveHostConnection(
 				}
 			}
 
-			completed, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, activeBuf, initialReady, sessCipher, command, startCmd)
+			completed, retiredAtt, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, activeBuf, initialReady, sessCipher, command, startCmd)
+			if retiredAtt > *highestAttempt {
+				*highestAttempt = retiredAtt
+			}
+			for att := range preCipherBufs {
+				if att <= *highestAttempt {
+					delete(preCipherBufs, att)
+				}
+			}
 			if completed {
 				return true, nil, nil
 			}
@@ -1299,11 +1322,14 @@ func runPTYAttempt(
 	sessCipher *e2ee.SessionCipher,
 	command []string,
 	startCmd *pb.StartCommand,
-) (completed bool, connErr error) {
+) (completed bool, retiredAttempt uint32, connErr error) {
+	retiredAttempt = attempt
 	attemptStartedAt := time.Now()
 	var terminalBytes atomic.Uint64
 	var urlsCaptured atomic.Uint64
 	var loopbacksReplayed atomic.Uint64
+	var highestAbortedAttempt atomic.Uint32
+	highestAbortedAttempt.Store(attempt)
 	attemptCtx, cancelAttempt := context.WithCancel(connCtx)
 	defer cancelAttempt()
 
@@ -1352,7 +1378,8 @@ func runPTYAttempt(
 		logHelperEvent(requestID, "url_shim_failed", err)
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		return sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, err.Error(), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, err.Error(), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		return comp, attempt, cErr
 	}
 	defer shim.Close()
 
@@ -1378,7 +1405,8 @@ func runPTYAttempt(
 		logHelperEvent(requestID, "pty_start_failed", err)
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		return sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, fmt.Sprintf("start command: %v", err), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, fmt.Sprintf("start command: %v", err), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		return comp, attempt, cErr
 	}
 	defer ptmx.Close()
 
@@ -1677,8 +1705,22 @@ func runPTYAttempt(
 				if item.closed != nil {
 					switch item.closed.Reason {
 					case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+						if item.closed.Attempt > 0 && item.closed.Attempt < attempt {
+							// Stale or duplicate abort for an earlier attempt; ignore so the active attempt continues.
+							logHelperEventFields(requestID, "attempt_aborted_stale_ignored", nil,
+								fmt.Sprintf("aborted_attempt=%d", item.closed.Attempt),
+								fmt.Sprintf("active_attempt=%d", attempt),
+							)
+							continue
+						}
+						if item.closed.Attempt > highestAbortedAttempt.Load() {
+							highestAbortedAttempt.Store(item.closed.Attempt)
+						}
 						// Peer app disconnected or attempt lease expired; abort command and keep host WS ready.
-						logHelperEventFields(requestID, "attempt_aborted_signal", nil, fmt.Sprintf("attempt=%d", attempt))
+						logHelperEventFields(requestID, "attempt_aborted_signal", nil,
+							fmt.Sprintf("aborted_attempt=%d", item.closed.Attempt),
+							fmt.Sprintf("attempt=%d", attempt),
+						)
 						killChildGroup()
 						return
 					default:
@@ -1789,7 +1831,7 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=aborted",
 		)
-		return false, rErr
+		return false, highestAbortedAttempt.Load(), rErr
 	}
 	sendMu.Lock()
 	confirmedCompleted, confirmErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, int32(exitCode), errMsg, outcome)
@@ -1805,7 +1847,7 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=completed",
 		)
-		return confirmedCompleted, confirmErr
+		return confirmedCompleted, highestAbortedAttempt.Load(), confirmErr
 	}
 	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), confirmErr,
 		fmt.Sprintf("attempt=%d", attempt),
@@ -1817,5 +1859,5 @@ func runPTYAttempt(
 		fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 		"outcome=failed",
 	)
-	return confirmedCompleted, confirmErr
+	return confirmedCompleted, highestAbortedAttempt.Load(), confirmErr
 }

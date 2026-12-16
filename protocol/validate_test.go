@@ -882,6 +882,7 @@ func TestRequestIDAndRelaySocketFrameCodec(t *testing.T) {
 		{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}},
 		{Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}}},
 		{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, Detail: "done"}}},
+		{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, Detail: "app disconnected", Attempt: 2}}},
 		{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: &pb.WireFrame{
 			RequestId: testReqID1,
 			Attempt:   1,
@@ -928,6 +929,8 @@ func TestRequestIDAndRelaySocketFrameCodec(t *testing.T) {
 		{"nil", nil},
 		{"empty oneof", &pb.RelaySocketFrame{}},
 		{"unspecified close reason", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{}}}},
+		{"attempt set on terminal close", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, Attempt: 1}}}},
+		{"attempt set on replaced close", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, Attempt: 1}}}},
 		{"short host_nonce in join", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_HostSessionJoin{HostSessionJoin: &pb.HostSessionJoin{HostNonce: []byte{1}}}}},
 		{"short host_nonce in app_joined", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_AppSessionJoined{AppSessionJoined: &pb.AppSessionJoined{HostNonce: []byte{1}}}}},
 		{"blob ref seq 0", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrameBlobRef{WireFrameBlobRef: &pb.WireFrameBlobRef{RequestId: testReqID1, Attempt: 1, Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, Seq: 0}}}},

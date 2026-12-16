@@ -442,7 +442,7 @@ func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join 
 	}
 	if res.ReleasedAttempt > 0 {
 		if res.OldAppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "host reconnected"))
+			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, attemptAbortedFrame(res.ReleasedAttempt, "host reconnected"))
 		}
 		s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
 		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
@@ -458,7 +458,7 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		return
 	}
 	if !active {
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "device revoked"))
+		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "device revoked"))
 		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
@@ -477,13 +477,13 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 			s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
 		}
 		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "host offline"))
+		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "host offline"))
 		return
 	case errors.Is(err, ErrExpired), errors.Is(err, ErrInvalidState), errors.Is(err, ErrNotFound):
 		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request ended"))
 		return
 	case errors.Is(err, ErrConflict):
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "attempt no longer active"))
+		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
 		return
 	case err != nil:
 		s.logger.Error("failed binding app session", slog.String("request_id", conn.RequestID), slog.String("error", err.Error()))
@@ -588,7 +588,7 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 				_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
 				return
 			}
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "attempt no longer active"))
+			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
 			return
 		}
 		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
@@ -604,7 +604,7 @@ func (s *Server) handleHostGone(ctx context.Context, requestID, deadConnID strin
 	}
 	if res.ReleasedAttempt > 0 {
 		if res.OldAppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "host disconnected"))
+			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, attemptAbortedFrame(res.ReleasedAttempt, "host disconnected"))
 		}
 		if res.Meta != nil && res.Meta.Record != nil {
 			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
@@ -620,7 +620,7 @@ func (s *Server) handleAppGone(ctx context.Context, requestID, deadConnID string
 	}
 	if res.ReleasedAttempt > 0 {
 		if res.HostConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "app disconnected"))
+			_ = PostSocketFrame(ctx, s.gateway, res.HostConnID, attemptAbortedFrame(res.ReleasedAttempt, "app disconnected"))
 		}
 		if res.Meta != nil && res.Meta.Record != nil {
 			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
@@ -635,6 +635,18 @@ func socketClosedFrame(reason pb.SocketCloseReason, detail string) *pb.RelaySock
 			SocketClosed: &pb.SocketClosed{
 				Reason: reason,
 				Detail: detail,
+			},
+		},
+	}
+}
+
+func attemptAbortedFrame(attempt uint32, detail string) *pb.RelaySocketFrame {
+	return &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketClosed{
+			SocketClosed: &pb.SocketClosed{
+				Reason:  pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
+				Detail:  detail,
+				Attempt: attempt,
 			},
 		},
 	}

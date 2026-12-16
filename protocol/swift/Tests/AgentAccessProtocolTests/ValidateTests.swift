@@ -610,10 +610,16 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     closed.reason = .requestTerminal
     closed.detail = "done"
 
+    var aborted = Agentaccess_V1_SocketClosed()
+    aborted.reason = .attemptAborted
+    aborted.detail = "app disconnected"
+    aborted.attempt = 2
+
     let validFrames: [Agentaccess_V1_RelaySocketFrame] = [
         .with { $0.socketPing = Agentaccess_V1_SocketPing() },
         .with { $0.socketPong = Agentaccess_V1_SocketPong() },
         .with { $0.socketClosed = closed },
+        .with { $0.socketClosed = aborted },
         .with { $0.wireFrame = wf },
         .with { $0.wireFrameBlobRef = blobRef },
         .with { $0.hostSessionJoin = hostJoin },
@@ -650,5 +656,18 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     offlinePresence.status = .UNRECOGNIZED(4)
     #expect(throws: ProtocolValidationError.self) {
         try validateMacPresenceUpdate(offlinePresence)
+    }
+
+    // Reject nonzero attempt on non-ATTEMPT_ABORTED SocketClosed frames.
+    var badTerminalClosed = closed
+    badTerminalClosed.attempt = 1
+    #expect(throws: ProtocolValidationError.self) {
+        try validateSocketClosed(badTerminalClosed)
+    }
+    var badReplacedClosed = Agentaccess_V1_SocketClosed()
+    badReplacedClosed.reason = .replaced
+    badReplacedClosed.attempt = 1
+    #expect(throws: ProtocolValidationError.self) {
+        try validateSocketClosed(badReplacedClosed)
     }
 }

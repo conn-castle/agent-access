@@ -297,14 +297,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 				slog.String("request_id", requestID),
 				slog.Uint64("attempt", uint64(expiredAttempt)),
 			)
-			abortFrame := &pb.RelaySocketFrame{
-				Kind: &pb.RelaySocketFrame_SocketClosed{
-					SocketClosed: &pb.SocketClosed{
-						Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
-						Detail: "attempt lease expired",
-					},
-				},
-			}
+			abortFrame := attemptAbortedFrame(expiredAttempt, "attempt lease expired")
 			if updatedMeta.HostConnID != "" {
 				_ = PostSocketFrame(ctx, s.gateway, updatedMeta.HostConnID, abortFrame)
 			}

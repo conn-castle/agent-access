@@ -1287,13 +1287,14 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 		metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
 		for _, m := range metas {
 			if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && m.Record.GetActiveDeviceId() == targetID {
-				if m.AppConnID != "" && m.AppAttempt == m.Record.Attempt {
-					_ = PostSocketFrame(r.Context(), s.gateway, m.AppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "device revoked"))
+				abortedAttempt := m.Record.Attempt
+				if m.AppConnID != "" && m.AppAttempt == abortedAttempt {
+					_ = PostSocketFrame(r.Context(), s.gateway, m.AppConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
 					_ = s.gateway.DeleteConnection(r.Context(), m.AppConnID)
 				}
-				if _, released, _ := s.store.ReleaseReadyLock(r.Context(), m.Record.Id, m.Record.Attempt, now); released {
+				if _, released, _ := s.store.ReleaseReadyLock(r.Context(), m.Record.Id, abortedAttempt, now); released {
 					if m.HostConnID != "" {
-						_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "device revoked"))
+						_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
 					}
 					s.pokeMacs(r.Context(), principal.UserID, now, m.Record.Id)
 				}

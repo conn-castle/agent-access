@@ -219,6 +219,12 @@ func startLocalRelay(t *testing.T) (*httptest.Server, *relay.MemoryStore, *locke
 
 func startLocalRelayWithStore(t *testing.T, store relay.Store) (*httptest.Server, *lockedBuffer, *simulatedApp) {
 	t.Helper()
+	httpSrv, _, logBuf, app := startLocalRelayServerWithStore(t, store)
+	return httpSrv, logBuf, app
+}
+
+func startLocalRelayServerWithStore(t *testing.T, store relay.Store) (*httptest.Server, *relay.Server, *lockedBuffer, *simulatedApp) {
+	t.Helper()
 	logBuf := &lockedBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
 	cfg := relay.DefaultConfig()
@@ -269,7 +275,7 @@ func startLocalRelayWithStore(t *testing.T, store relay.Store) (*httptest.Server
 	}
 	app.deviceID = regDev.Device.Id
 	app.deviceToken = regDev.DeviceToken
-	return httpSrv, logBuf, app
+	return httpSrv, srv, logBuf, app
 }
 
 func buildCLIBinary(t *testing.T) string {
@@ -1516,4 +1522,404 @@ func TestEndToEndHelperCommandExitedCommitFailureRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func pairInProcessHostAndCreateRequest(
+	t *testing.T,
+	httpSrv *httptest.Server,
+	app *simulatedApp,
+	hostID string,
+	command []string,
+) (*cli.HostConfig, *cli.Client, []byte, string) {
+	t.Helper()
+	hostKey, err := e2ee.DeriveHostKey(app.accountKey, hostID)
+	if err != nil {
+		t.Fatalf("DeriveHostKey: %v", err)
+	}
+	pairSess, err := e2ee.StartHostPairing(hostID)
+	if err != nil {
+		t.Fatalf("StartHostPairing: %v", err)
+	}
+	tmpClient, err := cli.NewClient(httpSrv.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	initResp, err := tmpClient.InitPairing(context.Background(), &pb.PairingInitRequest{
+		LookupId:         pairSess.LookupID,
+		HostEphemeralPub: pairSess.PublicKey,
+		PubMac:           pairSess.PubMAC,
+		HostName:         pairSess.HostName,
+	})
+	if err != nil {
+		t.Fatalf("InitPairing: %v", err)
+	}
+	app.approvePairingCode(t, pairSess.Code, hostID)
+	pollResp, err := tmpClient.PollPairing(context.Background(), pairSess.LookupID, initResp.PollToken)
+	if err != nil || !pollResp.Approved {
+		t.Fatalf("PollPairing: resp=%+v err=%v", pollResp, err)
+	}
+	secret, err := pairSess.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
+	if err != nil {
+		t.Fatalf("OpenPairingSecret: %v", err)
+	}
+	hostClient, err := cli.NewClient(httpSrv.URL, secret.HostToken)
+	if err != nil {
+		t.Fatalf("NewClient(host): %v", err)
+	}
+	var randID [16]byte
+	if _, err := rand.Read(randID[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	reqID := fmt.Sprintf("req_%x", randID)
+	sealedPayload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   command,
+		Reason:    "test " + hostID,
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  hostID,
+	})
+	if err != nil {
+		t.Fatalf("SealRequestPayload: %v", err)
+	}
+	if _, err := hostClient.CreateRequest(context.Background(), &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: sealedPayload,
+	}); err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+	cfg := &cli.HostConfig{
+		RelayURL:      httpSrv.URL,
+		HostID:        hostID,
+		HostName:      hostID,
+		HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+		HostToken:     secret.HostToken,
+		UserID:        app.userID,
+	}
+	return cfg, hostClient, hostKey, reqID
+}
+
+func waitForHostBound(t *testing.T, store *relay.MemoryStore, reqID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		meta, err := store.GetRequestMeta(context.Background(), reqID)
+		if err == nil && meta != nil && meta.HostConnID != "" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for host to bind request %s", reqID)
+}
+
+func waitReadyAndDialApp(t *testing.T, ctx context.Context, app *simulatedApp, reqID string) (*websocket.Conn, []byte, uint32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var readyResp pb.ReadyResponse
+		if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &readyResp); st != http.StatusOK {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		attempt := readyResp.Request.Attempt
+		conn, hostNonce, offline, err := app.tryDialAppSession(ctx, reqID, attempt)
+		if err == nil && !offline {
+			return conn, hostNonce, attempt
+		}
+		if err != nil {
+			t.Fatalf("tryDialAppSession: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out connecting app session to helper")
+	return nil, nil, 0
+}
+
+func TestEndToEndHostAbortOrderingWithLocalGatewayInterceptor(t *testing.T) {
+	t.Run("delayed_start_command_after_attempt_aborted_while_idle_never_launches", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayServerWithStore(t, store)
+
+		markerPath := filepath.Join(t.TempDir(), "ran.txt")
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-idle",
+			[]string{"/bin/sh", "-c", fmt.Sprintf("printf 'ran\\n' >> %q", markerPath)},
+		)
+		t.Setenv(cli.EnvConfigDir, t.TempDir())
+
+		// Intercept host-bound frames on LocalGateway: hold StartCommand(attempt=1),
+		// deliver ATTEMPT_ABORTED(attempt=1) first, then deliver the delayed StartCommand(1).
+		var interceptMu sync.Mutex
+		var heldStart1 []byte
+		startHeldCh := make(chan struct{})
+		delayedStartDeliveredCh := make(chan error, 1)
+
+		srv.LocalGateway().SetPostInterceptor(func(connID string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err != nil {
+				return next(payload)
+			}
+			if wf := frame.GetWireFrame(); wf != nil &&
+				wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST &&
+				wf.Attempt == 1 &&
+				wf.GetEnvelope().GetSeq() == 1 {
+				interceptMu.Lock()
+				if heldStart1 == nil {
+					heldStart1 = append([]byte(nil), payload...)
+					close(startHeldCh)
+					interceptMu.Unlock()
+					return nil
+				}
+				interceptMu.Unlock()
+			}
+			if sc := frame.GetSocketClosed(); sc != nil &&
+				sc.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED &&
+				sc.Attempt == 1 {
+				if err := next(payload); err != nil {
+					return err
+				}
+				interceptMu.Lock()
+				delayed := heldStart1
+				heldStart1 = nil
+				interceptMu.Unlock()
+				if delayed != nil {
+					delayedStartDeliveredCh <- next(delayed)
+				}
+				return nil
+			}
+			return next(payload)
+		})
+
+		helperCtx, cancelHelper := context.WithCancel(context.Background())
+		helperDone := make(chan error, 1)
+		go func() {
+			helperDone <- cli.RunHelper(helperCtx, cfg, reqID)
+		}()
+		t.Cleanup(func() {
+			cancelHelper()
+			select {
+			case <-helperDone:
+			case <-time.After(3 * time.Second):
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1: wait for helper to bind, send StartCommand(1) (held by interceptor), then disconnect app immediately.
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		appNonce1 := randomSessionNonce(t)
+		cipher1, err := e2ee.NewSessionCipher(hostKey, reqID, att1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce1, appNonce1)
+		if err != nil {
+			t.Fatalf("NewSessionCipher(1): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS1, cipher1, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StartCommand{
+				StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce1, AppNonce: appNonce1},
+			},
+		})
+		select {
+		case <-startHeldCh:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for interceptor to hold StartCommand(1)")
+		}
+		_ = appWS1.CloseNow()
+
+		select {
+		case delErr := <-delayedStartDeliveredCh:
+			if delErr != nil {
+				t.Fatalf("failed delivering delayed StartCommand(1) after ATTEMPT_ABORTED(1): %v", delErr)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ATTEMPT_ABORTED(1) + delayed StartCommand(1)")
+		}
+
+		// Give helper ample time to process the delayed StartCommand(1); it MUST NOT launch.
+		time.Sleep(250 * time.Millisecond)
+		if _, statErr := os.Stat(markerPath); statErr == nil {
+			t.Fatal("delayed StartCommand(1) launched command after idle ATTEMPT_ABORTED(1)")
+		}
+
+		// Attempt 2: runs cleanly once and completes.
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		appNonce2 := randomSessionNonce(t)
+		cipher2, err := e2ee.NewSessionCipher(hostKey, reqID, att2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce2, appNonce2)
+		if err != nil {
+			t.Fatalf("NewSessionCipher(2): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StartCommand{
+				StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce2, AppNonce: appNonce2},
+			},
+		})
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("expected attempt 2 exit 0, got %d (%q)", ex.ExitCode, ex.ErrorMessage)
+				}
+				break
+			}
+		}
+		select {
+		case err := <-helperDone:
+			if err != nil {
+				t.Fatalf("RunHelper: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunHelper did not exit after attempt 2 completed")
+		}
+		data, err := os.ReadFile(markerPath)
+		if err != nil || strings.Count(string(data), "ran") != 1 {
+			t.Fatalf("expected command to run exactly once on attempt 2, got data=%q err=%v", string(data), err)
+		}
+	})
+
+	t.Run("delayed_duplicate_attempt_aborted_during_newer_attempt_is_ignored", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayServerWithStore(t, store)
+
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-stale",
+			[]string{"/bin/sh", "-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+		)
+		t.Setenv(cli.EnvConfigDir, t.TempDir())
+
+		attempt2RunningCh := make(chan struct{})
+		dupAbortDeliveredCh := make(chan error, 1)
+		var dupScheduled atomic.Bool
+
+		srv.LocalGateway().SetPostInterceptor(func(connID string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err == nil {
+				if sc := frame.GetSocketClosed(); sc != nil &&
+					sc.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED &&
+					sc.Attempt == 1 &&
+					dupScheduled.CompareAndSwap(false, true) {
+					dupPayload := append([]byte(nil), payload...)
+					if err := next(payload); err != nil {
+						return err
+					}
+					go func() {
+						<-attempt2RunningCh
+						dupAbortDeliveredCh <- next(dupPayload)
+					}()
+					return nil
+				}
+			}
+			return next(payload)
+		})
+
+		helperCtx, cancelHelper := context.WithCancel(context.Background())
+		helperDone := make(chan error, 1)
+		go func() {
+			helperDone <- cli.RunHelper(helperCtx, cfg, reqID)
+		}()
+		t.Cleanup(func() {
+			cancelHelper()
+			select {
+			case <-helperDone:
+			case <-time.After(3 * time.Second):
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1: wait for helper to bind, start command, wait for READY, then disconnect app to trigger ATTEMPT_ABORTED(1).
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		appNonce1 := randomSessionNonce(t)
+		cipher1, err := e2ee.NewSessionCipher(hostKey, reqID, att1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce1, appNonce1)
+		if err != nil {
+			t.Fatalf("NewSessionCipher(1): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS1, cipher1, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StartCommand{
+				StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce1, AppNonce: appNonce1},
+			},
+		})
+		var out1 strings.Builder
+		for !strings.Contains(out1.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS1, cipher1)
+			if to := f.GetTerminalOutput(); to != nil {
+				out1.Write(to.Data)
+			}
+		}
+		_ = appWS1.CloseNow()
+
+		// Attempt 2: start command and wait for READY, then inject duplicate ATTEMPT_ABORTED(1) mid-flight!
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		appNonce2 := randomSessionNonce(t)
+		cipher2, err := e2ee.NewSessionCipher(hostKey, reqID, att2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce2, appNonce2)
+		if err != nil {
+			t.Fatalf("NewSessionCipher(2): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StartCommand{
+				StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce2, AppNonce: appNonce2},
+			},
+		})
+		var out2 strings.Builder
+		for !strings.Contains(out2.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+		}
+
+		// Deliver the delayed/duplicate ATTEMPT_ABORTED(1) while attempt 2 is actively waiting on stdin.
+		close(attempt2RunningCh)
+		select {
+		case dupErr := <-dupAbortDeliveredCh:
+			if dupErr != nil {
+				t.Fatalf("failed delivering duplicate ATTEMPT_ABORTED(1): %v", dupErr)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for duplicate ATTEMPT_ABORTED(1) delivery")
+		}
+		time.Sleep(150 * time.Millisecond)
+
+		// Attempt 2 must STILL be alive and consume stdin cleanly!
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("still-alive\n")}},
+		})
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("stale ATTEMPT_ABORTED(1) interrupted attempt 2: exit=%d err=%q out=%q", ex.ExitCode, ex.ErrorMessage, out2.String())
+				}
+				break
+			}
+		}
+		if !strings.Contains(out2.String(), "GOT:still-alive") {
+			t.Fatalf("expected GOT:still-alive on attempt 2, got %q", out2.String())
+		}
+		select {
+		case err := <-helperDone:
+			if err != nil {
+				t.Fatalf("RunHelper: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunHelper did not exit after attempt 2 completed")
+		}
+	})
 }

@@ -390,9 +390,13 @@ func ValidateSocketClosed(c *pb.SocketClosed) error {
 		return errors.New("socket closed is required")
 	}
 	switch c.Reason {
-	case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
-		pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
+	case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+		return nil
+	case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
 		pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+		if c.Attempt != 0 {
+			return fmt.Errorf("socket closed attempt must be 0 for reason %v", c.Reason)
+		}
 		return nil
 	default:
 		return fmt.Errorf("invalid socket close reason %v", c.Reason)

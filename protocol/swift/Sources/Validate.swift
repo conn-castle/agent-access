@@ -527,7 +527,12 @@ public func validateWireFrameBlobRef(_ r: Agentaccess_V1_WireFrameBlobRef) throw
 
 public func validateSocketClosed(_ c: Agentaccess_V1_SocketClosed) throws {
     switch c.reason {
-    case .attemptAborted, .requestTerminal, .replaced:
+    case .attemptAborted:
+        return
+    case .requestTerminal, .replaced:
+        guard c.attempt == 0 else {
+            throw ProtocolValidationError("socket closed attempt must be 0 for reason \(c.reason)")
+        }
         return
     default:
         throw ProtocolValidationError("invalid socket close reason \(c.reason)")

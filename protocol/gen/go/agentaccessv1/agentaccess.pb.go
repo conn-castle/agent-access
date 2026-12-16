@@ -2167,9 +2167,11 @@ func (*SocketPong) Descriptor() ([]byte, []int) {
 }
 
 type SocketClosed struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Reason        SocketCloseReason      `protobuf:"varint,1,opt,name=reason,proto3,enum=agentaccess.v1.SocketCloseReason" json:"reason,omitempty"`
-	Detail        string                 `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Reason SocketCloseReason      `protobuf:"varint,1,opt,name=reason,proto3,enum=agentaccess.v1.SocketCloseReason" json:"reason,omitempty"`
+	Detail string                 `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
+	// Populated on SOCKET_CLOSE_REASON_ATTEMPT_ABORTED to identify the released/aborted attempt.
+	Attempt       uint32 `protobuf:"varint,3,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2216,6 +2218,13 @@ func (x *SocketClosed) GetDetail() string {
 		return x.Detail
 	}
 	return ""
+}
+
+func (x *SocketClosed) GetAttempt() uint32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
 }
 
 type HostSessionJoin struct {
@@ -4449,10 +4458,11 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\n" +
 	"SocketPing\"\f\n" +
 	"\n" +
-	"SocketPong\"a\n" +
+	"SocketPong\"{\n" +
 	"\fSocketClosed\x129\n" +
 	"\x06reason\x18\x01 \x01(\x0e2!.agentaccess.v1.SocketCloseReasonR\x06reason\x12\x16\n" +
-	"\x06detail\x18\x02 \x01(\tR\x06detail\"0\n" +
+	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x18\n" +
+	"\aattempt\x18\x03 \x01(\rR\aattempt\"0\n" +
 	"\x0fHostSessionJoin\x12\x1d\n" +
 	"\n" +
 	"host_nonce\x18\x01 \x01(\fR\thostNonce\"\x13\n" +
