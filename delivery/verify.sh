@@ -17,11 +17,13 @@ gh api repos/conn-castle/homebrew-tap/contents/Formula/agent-access.rb -H 'Accep
 link="$(brew --prefix)/bin/agent-access"
 [[ -L "$link" ]]
 delivery/signature.sh "$link"
-printf 'anchor apple generic and certificate leaf[subject.OU] = "%s"\n' "$APPLE_TEAM_ID" |
+mac_id=com.conncastle.agentaccess
+printf 'anchor apple generic and identifier "%s" and entitlement ["com.apple.developer.team-identifier"] = "%s" and entitlement ["keychain-access-groups"] = "%s"\n' \
+  "$mac_id" "$APPLE_TEAM_ID" "$APPLE_TEAM_ID.$mac_id" |
   codesign --verify --strict -R - "$MAC_APP"
 spctl --assess --type execute "$MAC_APP"
 "$link" version | cmp - <(printf '%s\n' "${tag#v}")
-[[ $(plutil -extract CFBundleIdentifier raw "$MAC_APP/Contents/Info.plist") == com.conncastle.agentaccess ]]
+[[ $(plutil -extract CFBundleIdentifier raw "$MAC_APP/Contents/Info.plist") == "$mac_id" ]]
 relay=https://relay.agent-access.dev
 curl -fsS "$relay/healthz" | grep -qx ok
 curl -fsS "$relay/v1/cli/version" | jq -e --arg v "${tag#v}" --arg sha "$(deployed relay)" \
