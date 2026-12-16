@@ -4114,4 +4114,69 @@ func TestEvaluateRequestErrorPropagationAndMacGraceRaceOrdering(t *testing.T) {
 			t.Fatalf("expected explicit LOCKED after reconnect to override old grace and escalate immediately, got %d pushes", pushes)
 		}
 	})
+
+	t.Run("mac_ping_never_overwrites_lock_or_resurrects_disconnected_wsmac", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 5, 1, 15, 0, 0, 0, time.UTC))
+		now := clk.Now()
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, nil, nil, cfg)
+
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_, dHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-mac", UserID: "u1", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, CreatedAt: now,
+		}, dHash)
+		_ = hs.PutWSConn(ctx, &WSConnRecord{
+			ConnID: "conn-mac", Role: WSRoleMac, UserID: "u1", DeviceID: "dev-mac", ExpiresAt: now.Add(wsConnTTL),
+		})
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(wsConnTTL),
+		})
+
+		pingBytes, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case A: Concurrent LOCKED update lands right as ping's ListWSMacs returns the older ONLINE_UNLOCKED snapshot.
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			snapshot, listErr := hs.MemoryStore.ListWSMacs(ctx, "u1", clk.Now())
+			// Simulate concurrent Lambda updating status to LOCKED before ping finishes.
+			_ = hs.MemoryStore.PutWSMac(ctx, &WSMacRecord{
+				UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac",
+				Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, ExpiresAt: now.Add(wsConnTTL),
+			})
+			return snapshot, listErr, true
+		}
+		srv.HandleWSMessage(ctx, "conn-mac", pingBytes)
+		hs.onListWSMacs = nil
+
+		macs, _ := hs.ListWSMacs(ctx, "u1", now)
+		if len(macs) != 1 || macs[0].Status != pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED {
+			t.Fatalf("expected concurrent LOCKED status preserved across Mac ping, got %+v", macs)
+		}
+		if len(gw.frames["conn-mac"]) == 0 || gw.frames["conn-mac"][len(gw.frames["conn-mac"])-1].GetSocketPong() == nil {
+			t.Fatalf("expected SocketPong reply on Mac ping, got %+v", gw.frames["conn-mac"])
+		}
+
+		// Case B: Concurrent $disconnect deletes WSMAC right as ping's ListWSMacs returns the stale snapshot.
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			snapshot, listErr := hs.MemoryStore.ListWSMacs(ctx, "u1", clk.Now())
+			_ = hs.MemoryStore.DeleteWSMac(ctx, "u1", "dev-mac", "conn-mac")
+			return snapshot, listErr, true
+		}
+		srv.HandleWSMessage(ctx, "conn-mac", pingBytes)
+		hs.onListWSMacs = nil
+
+		macsAfterDisconnect, _ := hs.ListWSMacs(ctx, "u1", now)
+		if len(macsAfterDisconnect) != 0 {
+			t.Fatalf("expected Mac ping not to resurrect disconnected WSMAC, got %+v", macsAfterDisconnect)
+		}
+	})
 }

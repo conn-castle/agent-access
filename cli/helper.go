@@ -719,31 +719,121 @@ func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
 	return errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
 }
 
-func confirmCompletedWithRelay(ctx context.Context, client *Client, requestID string) bool {
-	if client == nil {
-		return false
+const maxCommandExitedRetries = 3
+
+func sendAndConfirmCommandExited(
+	connCtx context.Context,
+	hs *hostSocket,
+	client *Client,
+	sessCipher *e2ee.SessionCipher,
+	requestID string,
+	attempt uint32,
+	exitCode int32,
+	errMsg string,
+	outcome pb.CommandOutcome,
+) (completed bool, connErr error) {
+	wf, err := sessCipher.Seal(&pb.SessionFrame{
+		Payload: &pb.SessionFrame_CommandExited{
+			CommandExited: &pb.CommandExited{
+				ExitCode:     exitCode,
+				ErrorMessage: errMsg,
+			},
+		},
+	}, outcome)
+	if err != nil {
+		return false, err
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, completedConfirmTimeout)
+	sockFrame := &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+	}
+	writeExit := func() error {
+		wCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
+		defer cancel()
+		return hs.sendSocketFrame(wCtx, sockFrame)
+	}
+	if err := writeExit(); err != nil {
+		logHelperEvent(requestID, "send_command_exited_failed", err)
+		return false, err
+	}
+	if client == nil {
+		return false, nil
+	}
+
+	pollCtx, cancel := context.WithTimeout(connCtx, completedConfirmTimeout)
 	defer cancel()
+
+	retryInterval := completedConfirmTimeout / (maxCommandExitedRetries + 1)
+	if retryInterval < 50*time.Millisecond {
+		retryInterval = 50 * time.Millisecond
+	}
+	if retryInterval > 500*time.Millisecond {
+		retryInterval = 500 * time.Millisecond
+	}
+	pollInterval := 50 * time.Millisecond
+	if completedConfirmTimeout < 200*time.Millisecond {
+		pollInterval = 20 * time.Millisecond
+	}
+
+	lastSendAt := time.Now()
+	retriesSent := 0
+	var lastObserved *pb.AuthRequestRecord
 
 	for {
 		cur, err := client.GetRequest(pollCtx, requestID)
-		if err == nil {
-			if cur.State == pb.RequestState_REQUEST_STATE_COMPLETED || protocol.IsTerminalState(cur.State) {
-				return true
+		switch {
+		case err == nil:
+			lastObserved = cur
+			if protocol.IsTerminalState(cur.State) {
+				return true, nil
 			}
-		} else if errors.Is(err, protocol.ErrExpired) {
-			return true
-		} else {
+			if outcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
+				if cur.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || cur.Attempt != attempt {
+					return false, nil
+				}
+			}
+			if cur.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS &&
+				cur.Attempt == attempt &&
+				retriesSent < maxCommandExitedRetries &&
+				time.Since(lastSendAt) >= retryInterval {
+				retriesSent++
+				lastSendAt = time.Now()
+				logHelperEventFields(requestID, "command_exited_retry", nil,
+					fmt.Sprintf("attempt=%d", attempt),
+					fmt.Sprintf("retry=%d", retriesSent),
+					fmt.Sprintf("outcome=%v", outcome),
+				)
+				if writeErr := writeExit(); writeErr != nil {
+					logHelperEvent(requestID, "send_command_exited_failed", writeErr)
+					return false, writeErr
+				}
+			}
+		case errors.Is(err, protocol.ErrExpired):
+			return true, nil
+		default:
 			var cliErr *CLIError
 			if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
-				return false
+				return false, err
 			}
 		}
+
 		select {
+		case <-connCtx.Done():
+			return false, connCtx.Err()
 		case <-pollCtx.Done():
-			return false
-		case <-time.After(50 * time.Millisecond):
+			if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+				logHelperEventFields(requestID, "completion_not_confirmed", nil, fmt.Sprintf("attempt=%d", attempt))
+			} else {
+				logHelperEventFields(requestID, "failed_exit_not_confirmed", nil, fmt.Sprintf("attempt=%d", attempt))
+			}
+			// If the relay still holds this attempt IN_PROGRESS (or status could not be
+			// verified at all), disconnect so $disconnect / reconnect HostSessionJoin
+			// releases the attempt lock instead of stranding the app on a dead attempt.
+			if lastObserved == nil ||
+				(lastObserved.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && lastObserved.Attempt == attempt) {
+				return false, fmt.Errorf("command exited (%v) for attempt %d not confirmed on relay; disconnecting to release attempt", outcome, attempt)
+			}
+			return false, nil
+		case <-time.After(pollInterval):
 		}
 	}
 }
@@ -1260,15 +1350,9 @@ func runPTYAttempt(
 	shim, err := NewURLShim()
 	if err != nil {
 		logHelperEvent(requestID, "url_shim_failed", err)
-		if sendErr := sendFrame(&pb.SessionFrame{
-			Payload: &pb.SessionFrame_CommandExited{
-				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: err.Error()},
-			},
-		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
-			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-			return false, sendErr
-		}
-		return false, nil
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, err.Error(), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
 	}
 	defer shim.Close()
 
@@ -1292,15 +1376,9 @@ func runPTYAttempt(
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
 		logHelperEvent(requestID, "pty_start_failed", err)
-		if sendErr := sendFrame(&pb.SessionFrame{
-			Payload: &pb.SessionFrame_CommandExited{
-				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: fmt.Sprintf("start command: %v", err)},
-			},
-		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
-			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-			return false, sendErr
-		}
-		return false, nil
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, fmt.Sprintf("start command: %v", err), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
 	}
 	defer ptmx.Close()
 
@@ -1502,7 +1580,11 @@ func runPTYAttempt(
 				}
 				frame, openErr := sessCipher.Open(wf)
 				if openErr != nil {
-					continue
+					if attemptCtx.Err() == nil {
+						logHelperEventFields(requestID, "decrypt_frame_failed", openErr, fmt.Sprintf("attempt=%d", attempt))
+					}
+					killChildGroup()
+					return false
 				}
 				switch p := frame.Payload.(type) {
 				case *pb.SessionFrame_StdinInput:
@@ -1709,20 +1791,11 @@ func runPTYAttempt(
 		)
 		return false, rErr
 	}
-	sendErr := sendFrame(&pb.SessionFrame{
-		Payload: &pb.SessionFrame_CommandExited{
-			CommandExited: &pb.CommandExited{
-				ExitCode:     int32(exitCode),
-				ErrorMessage: errMsg,
-			},
-		},
-	}, outcome)
-	if sendErr != nil {
-		logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-		return false, sendErr
-	}
+	sendMu.Lock()
+	confirmedCompleted, confirmErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, int32(exitCode), errMsg, outcome)
+	sendMu.Unlock()
 	if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
-		logHelperEventFields(requestID, "command_exited", nil,
+		logHelperEventFields(requestID, "command_exited", confirmErr,
 			fmt.Sprintf("attempt=%d", attempt),
 			"exit_code=0",
 			fmt.Sprintf("duration_ms=%d", attemptDurationMs),
@@ -1732,13 +1805,9 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=completed",
 		)
-		if confirmCompletedWithRelay(connCtx, client, requestID) {
-			return true, nil
-		}
-		logHelperEvent(requestID, "completion_not_confirmed", nil)
-		return false, nil
+		return confirmedCompleted, confirmErr
 	}
-	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), nil,
+	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), confirmErr,
 		fmt.Sprintf("attempt=%d", attempt),
 		fmt.Sprintf("exit_code=%d", exitCode),
 		fmt.Sprintf("duration_ms=%d", attemptDurationMs),
@@ -1748,5 +1817,5 @@ func runPTYAttempt(
 		fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 		"outcome=failed",
 	)
-	return false, nil
+	return confirmedCompleted, confirmErr
 }

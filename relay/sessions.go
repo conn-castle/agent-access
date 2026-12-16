@@ -536,9 +536,9 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "mac registration missing"))
 			return
 		}
-		// Refresh TTL while preserving current presence status.
-		current.ExpiresAt = now.Add(wsConnTTL)
-		_ = s.store.PutWSMac(ctx, current)
+		// Do NOT write WSMAC on ping: wsConnTTL (3h) already exceeds API Gateway's
+		// 2h connection cap and the Mac's 105m proactive reconnect, and rewriting the
+		// whole WSMAC item races with concurrent LOCKED/SLEEPING updates or $disconnect.
 		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
 			Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
 		})

@@ -462,8 +462,17 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let presenceMonitor = MacPresenceMonitor(coordinator: coordinator)
         let floatingPanelController = FloatingPanelController(
             coordinator: coordinator,
-            onDisplayedUnlockedRequests: { [weak presenceMonitor] shownIDs in
-                presenceMonitor?.markRequestsDisplayed(shownIDs)
+            onDisplayedUnlockedRequests: { [weak presenceMonitor, weak coordinator] shownIDs in
+                guard let coordinator else {
+                    presenceMonitor?.markRequestsDisplayed(shownIDs)
+                    return
+                }
+                let pendingByID = Dictionary(
+                    uniqueKeysWithValues: coordinator.requests
+                        .filter { $0.state == .pending }
+                        .map { ($0.id, $0) }
+                )
+                presenceMonitor?.markRequestsDisplayed(shownIDs.compactMap { pendingByID[$0] })
             }
         )
         let menuBarController = MenuBarController(
@@ -475,11 +484,9 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             },
             onPopoverVisibilityChanged: { [weak presenceMonitor, weak coordinator] isVisible in
                 guard isVisible, let coordinator else { return }
-                let unlockedIDs = FloatingPanelController
-                    .visiblePanelRequests(from: coordinator.requests)
-                    .map(\.id)
-                if !unlockedIDs.isEmpty {
-                    presenceMonitor?.markRequestsDisplayed(unlockedIDs)
+                let pendingRequests = coordinator.requests.filter { $0.state == .pending }
+                if !pendingRequests.isEmpty {
+                    presenceMonitor?.markRequestsDisplayed(pendingRequests)
                 }
             }
         )
@@ -601,11 +608,11 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private func syncUIWithCoordinator() {
         guard let coordinator else { return }
         menuBarController?.updateBadge(pendingCount: coordinator.pendingCount)
+        presenceMonitor?.syncPendingRequests(coordinator.requests)
         floatingPanelController?.update(
             requests: coordinator.requests,
             activeSession: coordinator.activeSession
         )
-        presenceMonitor?.syncPendingRequests(coordinator.requests)
 
         let currentSession = coordinator.activeSession
         let isSessionActive = coordinator.isSignedIn

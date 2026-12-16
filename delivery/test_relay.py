@@ -128,7 +128,7 @@ source "$1"
 
 
 class Relay(unittest.TestCase):
-    def deploy(self, revision="", floor="", required="", fail="", previous=None, rollback="", stale_latest=False):
+    def deploy(self, revision="", floor="", required="", fail="", previous=None, rollback="", bootstrap="", stale_latest=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             role = "arn:aws:iam::000000000000:role/relay"
@@ -171,6 +171,7 @@ class Relay(unittest.TestCase):
                          AWS_REGION="us-east-1", AWS_DEFAULT_REGION="us-east-1", DEPLOY_ROLE=role,
                          ROLE=json.dumps({"Role": {"Arn": role, "AssumeRolePolicyDocument": {"Statement": [trust]}}}),
                          PREVIOUS_RELAY=revision if previous is None else previous, ROLLBACK_RELAY=rollback,
+                         BOOTSTRAP_RELAY=bootstrap,
                          MIN_CLI_VERSION=required, LIVE_CFG=json.dumps(live_cfg), FAIL=fail,
                          LATEST_SHA_B64=latest_sha, UPDATED_SHA_B64=updated_sha, STALE_B64=STALE_B64,
                          LIVE=json.dumps(live), FINAL=json.dumps(dict(revision=SHA, min=floor or required, sealed=True))))
@@ -180,6 +181,8 @@ class Relay(unittest.TestCase):
                 self.assertIn({
                     "trust": "exact immutable repository and relay environment OIDC trust",
                     "unknown": "Unrecognized live relay",
+                    "missing_rev": "Missing live revision outside initial bootstrap",
+                    "bad_bootstrap": "Invalid BOOTSTRAP_RELAY revision",
                     "inactive": "Expected an Active Lambda version",
                     "table": "Relay table differs from stack",
                     "blob": "Relay blob bucket differs from stack",
@@ -241,9 +244,26 @@ class Relay(unittest.TestCase):
     def test_recovery_preserves_stricter_floor(self):
         self.deploy(OLD, "0.3.0", "0.2.0", previous="c" * 40, rollback=OLD)
 
+    def test_bootstrap_at_a_followed_by_activation_at_b(self):
+        # Manual bootstrap deployed commit OLD (A) with no delivery/relay/* receipt yet;
+        # main advances to SHA (B) during App Review, then first automated delivery deploys B
+        # and activation raises the CLI floor to 0.2.0.
+        self.deploy(OLD, floor="", required="", previous="", bootstrap=OLD)
+        self.deploy(SHA, floor="", required="0.2.0", previous=SHA, bootstrap="")
+        # Single-step bootstrap at A straight to activation at B also works cleanly.
+        self.deploy(OLD, floor="", required="0.2.0", previous="", bootstrap=OLD)
+
     def test_fail_closed(self):
         self.deploy(fail="trust")
         self.deploy(OLD, previous="c" * 40, fail="unknown")
+        # Unknown live revision still fails even when BOOTSTRAP_RELAY is set.
+        self.deploy("f" * 40, previous="", bootstrap=OLD, fail="unknown")
+        # Stale BOOTSTRAP_RELAY cannot authorize OLD once a real PREVIOUS_RELAY receipt exists.
+        self.deploy(OLD, previous="c" * 40, bootstrap=OLD, fail="unknown")
+        # Empty live revision fails when BOOTSTRAP_RELAY is pinned.
+        self.deploy("", previous="", bootstrap=OLD, fail="missing_rev")
+        # Malformed BOOTSTRAP_RELAY fails closed.
+        self.deploy(OLD, previous="", bootstrap="not-a-sha", fail="bad_bootstrap")
         self.deploy(fail="inactive")
         self.deploy(fail="table")
         self.deploy(fail="blob")

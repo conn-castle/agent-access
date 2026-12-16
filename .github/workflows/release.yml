@@ -49,6 +49,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_RELAY_REVISION: ${{ vars.BOOTSTRAP_RELAY_REVISION }}
         run: python3 delivery/plan.py
 
   web:
@@ -146,6 +147,7 @@ jobs:
         env:
           DEPLOY_ROLE: ${{ secrets.DEPLOY_ROLE }}
           PREVIOUS_RELAY: ${{ fromJSON(needs.plan.outputs.plan).previous_relay }}
+          BOOTSTRAP_RELAY: ${{ fromJSON(needs.plan.outputs.plan).bootstrap_relay }}
           ROLLBACK_RELAY: ${{ fromJSON(needs.plan.outputs.plan).rollback_relay }}
           MIN_CLI_VERSION: ${{ fromJSON(needs.plan.outputs.plan).minimum }}
       - run: python3 delivery/plan.py relay

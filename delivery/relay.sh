@@ -82,13 +82,23 @@ jq -e '.sealed==true' <<<"$current" >/dev/null || { echo 'Expected sealed relay'
 revision=$(jq -r '.revision // ""' <<<"$current")
 live_min=$(jq -r '.min // ""' <<<"$current")
 required=$MIN_CLI_VERSION
+bootstrap_relay=${BOOTSTRAP_RELAY:-}
+if [[ -n "$bootstrap_relay" && ! "$bootstrap_relay" =~ ^[0-9a-f]{40}$ ]]; then
+  echo 'Invalid BOOTSTRAP_RELAY revision' >&2
+  exit 1
+fi
 if [[ -z "$revision" ]]; then
-  if [[ -n "$PREVIOUS_RELAY$required" ]]; then
+  if [[ -n "$PREVIOUS_RELAY$bootstrap_relay$required" ]]; then
     echo 'Missing live revision outside initial bootstrap' >&2
     exit 1
   fi
 else
-  if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" && "$revision" != "${ROLLBACK_RELAY:-}" ]]; then
+  allowed_bootstrap=""
+  if [[ -z "$PREVIOUS_RELAY" && -n "$bootstrap_relay" ]]; then
+    allowed_bootstrap=$bootstrap_relay
+  fi
+  if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" &&
+        "$revision" != "${ROLLBACK_RELAY:-}" && "$revision" != "$allowed_bootstrap" ]]; then
     echo 'Unrecognized live relay. Reconcile before proceeding.' >&2
     exit 1
   fi

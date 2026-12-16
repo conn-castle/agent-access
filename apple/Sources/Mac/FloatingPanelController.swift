@@ -175,8 +175,8 @@ public final class FloatingPanelController {
             panel.orderFrontRegardless()
         }
 
-        if !visibleRequests.isEmpty {
-            onDisplayedUnlockedRequests?(visibleRequests.map(\.id))
+        if !pendingRequests.isEmpty {
+            onDisplayedUnlockedRequests?(pendingRequests.map(\.id))
         }
     }
 

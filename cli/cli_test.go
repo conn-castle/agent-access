@@ -2640,3 +2640,126 @@ func TestHelperPreCipherAbortDisconnectsAndRejectsLateSeq1(t *testing.T) {
 		t.Fatalf("expected command to run exactly once on attempt 2, got data=%q err=%v", string(data), err)
 	}
 }
+
+func TestHelperAbortsActiveAttemptOnOpenFailure(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv(EnvConfigDir, cfgDir)
+
+	markerPath := filepath.Join(t.TempDir(), "stdin.txt")
+	const (
+		reqID  = "req_00000000000000000000000000000095"
+		hostID = "host-open-fail"
+	)
+	hostKey := bytes.Repeat([]byte{0x61}, e2ee.KeySize)
+	payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   []string{"/bin/sh", "-c", fmt.Sprintf("IFS= read -r line && printf 'GOT:%%s\\n' \"$line\" > %q", markerPath)},
+		Reason:    "verify open failure aborts active attempt",
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  "dev",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	state := pb.RequestState_REQUEST_STATE_PENDING
+	var attempt1Failed atomic.Bool
+	appNonce := bytes.Repeat([]byte{0x33}, protocol.SessionNonceSize)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/requests/"+reqID {
+			mu.Lock()
+			st := state
+			mu.Unlock()
+			rec := validTestRecord(reqID, st)
+			rec.HostId = hostID
+			rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+			rec.Payload = payload
+			raw, _ := proto.Marshal(rec)
+			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+			_, _ = w.Write(raw)
+			return
+		}
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
+				return
+			}
+			defer conn.CloseNow()
+
+			// Attempt 1: send valid seq=1 StartCommand, then corrupt seq=2, followed by valid seq=2 & seq=3 StdinInput.
+			c1, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+			start1, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			validSeq2, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("first\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			validSeq3, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("second\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+
+			corruptSeq2 := proto.Clone(validSeq2).(*pb.WireFrame)
+			corruptSeq2.Envelope.Ciphertext[0] ^= 0xff
+
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: start1}})
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: corruptSeq2}})
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: validSeq2}})
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: validSeq3}})
+
+			for {
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil {
+					return
+				}
+				if wf := f.GetWireFrame(); wf != nil && wf.Attempt == 1 && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
+					attempt1Failed.Store(true)
+					break
+				}
+			}
+
+			if _, statErr := os.Stat(markerPath); statErr == nil {
+				t.Errorf("attempt 1 should have aborted before delivering stdin after corrupt seq=2")
+			}
+
+			// Attempt 2 on the same host connection succeeds cleanly with valid stdin.
+			c2, _ := e2ee.NewSessionCipher(hostKey, reqID, 2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+			start2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			stdin2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("ok\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: start2}})
+			_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: stdin2}})
+
+			for {
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil {
+					return
+				}
+				if wf := f.GetWireFrame(); wf != nil && wf.Attempt == 2 && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+					mu.Lock()
+					state = pb.RequestState_REQUEST_STATE_COMPLETED
+					mu.Unlock()
+					_ = conn.Close(websocket.StatusNormalClosure, "completed")
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := &HostConfig{
+		RelayURL:      srv.URL,
+		HostID:        hostID,
+		HostName:      "dev",
+		HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+		HostToken:     "host-tok",
+		UserID:        "user-test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := RunHelper(ctx, cfg, reqID); err != nil {
+		t.Fatalf("RunHelper: %v", err)
+	}
+	if !attempt1Failed.Load() {
+		t.Fatal("expected attempt 1 to abort with CommandExited(FAILED) on SessionCipher.Open failure")
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil || strings.TrimSpace(string(data)) != "GOT:ok" {
+		t.Fatalf("expected attempt 2 stdin output GOT:ok, got %q err=%v", string(data), err)
+	}
+}

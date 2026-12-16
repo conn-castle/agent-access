@@ -193,8 +193,14 @@ is pending. Keep `FIRST_READERS` unset until the first activation prerequisites
 are met. Verify `RelayFunction`, `RelayLiveAlias`, `RelayArtifactBucket`,
 `RelayBlobBucket`, `ServerlessHttpApi`, `ServerlessWebSocketApi`, `TimerMachine`,
 SSM references, and `RelayTable` PITR recovery. Only after verification set
-repository variable `VERIFIED_INFRA_TREE` to the output of
-`git rev-parse HEAD:infra` on the reviewed main checkout.
+repository variables `VERIFIED_INFRA_TREE` to `git rev-parse HEAD:infra` and
+`BOOTSTRAP_RELAY_REVISION` to `git rev-parse HEAD` (the exact reviewed `main`
+commit deployed in step 3) on the reviewed main checkout. Delivery validates
+`BOOTSTRAP_RELAY_REVISION` as an ancestor of `main` and accepts it only before
+the first `delivery/relay/*` receipt exists, so `main` can advance during App
+Review without blocking the first automated serverless deployment or weakening
+unknown-revision rejection afterwards (unset `BOOTSTRAP_RELAY_REVISION` after
+first activation).
 
 Relay, CLI publication and activation each require that baseline, even if a
 prior job was skipped. Only `infra/test/` is excluded from comparison. Mixed

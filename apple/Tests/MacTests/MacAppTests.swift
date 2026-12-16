@@ -746,6 +746,131 @@ private final class MockMacPresenceSocket: MacPresenceSocket, @unchecked Sendabl
     #expect(socket1.isClosed)
 }
 
+@MainActor
+@Test func macPresenceMonitorRescopesAcknowledgmentsAcrossPendingInProgressAndRetryAttempts() async throws {
+    let socket = MockMacPresenceSocket()
+    let monitor = MacPresenceMonitor(
+        isSignedIn: { true },
+        connectSocket: { socket },
+        onReconcileRequests: {},
+        workspaceCenter: NotificationCenter(),
+        distributedCenter: NotificationCenter(),
+        appCenter: NotificationCenter(),
+        keepaliveInterval: .seconds(60),
+        pingTimeout: .seconds(5),
+        proactiveReconnectInterval: .seconds(600),
+        proactiveReconnectJitter: .zero,
+        ackCoalesceDelay: .zero
+    )
+
+    monitor.startMonitoring()
+    defer { monitor.stopMonitoring() }
+
+    for _ in 0..<30 where !monitor.isSocketConnected {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    let reqID = "req_00000000000000000000000000000077"
+    let base = makeSampleRequest(id: reqID, state: .pending)
+    let pendingAttempt0 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 0,
+        payload: base.payload
+    )
+    let inProgressAttempt1 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .inProgress,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        activeDeviceID: "dev-1",
+        attempt: 1,
+        payload: base.payload
+    )
+    let pendingAttempt1 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 1,
+        payload: base.payload
+    )
+    let pendingAttempt2 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 2,
+        payload: base.payload
+    )
+
+    // Cycle 0: pending(0) is shown and acknowledged once.
+    monitor.syncPendingRequests([pendingAttempt0])
+    monitor.markRequestsDisplayed([pendingAttempt0])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 0)])
+    #expect(socket.recordedPresence.filter { $0.shown == [reqID] }.count == 1)
+
+    // Transition to inProgress(1): clears prior pending ack and refuses to ack while IN_PROGRESS.
+    monitor.syncPendingRequests([inProgressAttempt1])
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    #expect(monitor.displayedPendingCycles.isEmpty)
+    monitor.markRequestsDisplayed([inProgressAttempt1])
+    monitor.markRequestsDisplayed([reqID])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    #expect(socket.recordedPresence.filter { $0.shown == [reqID] }.count == 1)
+
+    // Failed command / lease expiry releases back to pending(1): must send a fresh shown-ack for the same ID!
+    monitor.syncPendingRequests([pendingAttempt1])
+    monitor.markRequestsDisplayed([pendingAttempt1])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 1)])
+    #expect(socket.recordedPresence.filter { $0.shown == [reqID] }.count == 2)
+
+    // Even if the Mac misses the intermediate inProgress poll and jumps pending(1) -> pending(2),
+    // the new attempt invalidates the prior ack and sends a fresh shown-ack.
+    monitor.syncPendingRequests([pendingAttempt2])
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    monitor.markRequestsDisplayed([reqID])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 2)])
+    #expect(socket.recordedPresence.filter { $0.shown == [reqID] }.count == 3)
+
+    // FloatingPanelController also emits unlocked display callbacks only for .pending requests (not .inProgress).
+    let coordinator = makeTestCoordinator()
+    var panelBatches: [[String]] = []
+    let panelController = FloatingPanelController(
+        coordinator: coordinator,
+        visibleFrameProvider: { NSRect(x: 0, y: 0, width: 800, height: 600) },
+        onDisplayedUnlockedRequests: { ids in
+            panelBatches.append(ids)
+        }
+    )
+    panelController.update(requests: [pendingAttempt0], activeSession: nil)
+    panelController.update(requests: [inProgressAttempt1], activeSession: nil)
+    panelController.update(requests: [pendingAttempt1], activeSession: nil)
+    #expect(panelBatches == [[reqID], [reqID]])
+}
+
 private final class LoopbackTestRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _openedURLs: [URL] = []

@@ -165,6 +165,52 @@ class Planner(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 plan.verified_source(plan.BASE)
 
+    def test_bootstrap_relay_revision_baseline_until_first_receipt(self):
+        self.commit("protocol/agentaccess.proto")
+        bootstrap_sha = self.head
+        # main advances during App Review (commit B) without any delivery/relay/* receipt yet.
+        self.commit("web/index.html")
+        head_b = self.head
+
+        def api(path):
+            if path == "commits/main":
+                return {"sha": head_b}
+            if path.startswith("actions/workflows/"):
+                return {"workflow_runs": [{"conclusion": "success", "id": 1}]}
+            if path == "actions/runs/1/jobs":
+                return {"jobs": [{"name": name, "conclusion": "success"} for name in
+                                 ("Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)")]}
+            if path.startswith("git/ref/"):
+                return {"object": {"type": "commit", "sha": plan.run("git", "rev-parse", "refs/" + path[8:])}}
+            self.assertEqual(path, "releases/latest")
+            return {"tag_name": plan.BASE}
+
+        with patch.dict(os.environ, BOOTSTRAP_RELAY_REVISION=bootstrap_sha), \
+             patch.object(plan, "github", side_effect=api):
+            planned = plan.plan()
+        self.assertTrue(planned["relay"])
+        self.assertEqual(planned["previous_relay"], "")
+        self.assertEqual(planned["bootstrap_relay"], bootstrap_sha)
+        self.assertEqual(planned["relay_sha"], head_b)
+
+        # Malformed or non-ancestor BOOTSTRAP_RELAY_REVISION fails closed.
+        for bad in ("not-a-sha", "0" * 40):
+            with patch.dict(os.environ, BOOTSTRAP_RELAY_REVISION=bad), \
+                 patch.object(plan, "github", side_effect=api):
+                with self.assertRaises(SystemExit):
+                    plan.plan()
+
+        # Once the first verified delivery/relay/* receipt is recorded at B,
+        # BOOTSTRAP_RELAY_REVISION is ignored permanently.
+        plan.run("git", "tag", "delivery/relay/3")
+        with patch.dict(os.environ, BOOTSTRAP_RELAY_REVISION=bootstrap_sha), \
+             patch.object(plan, "github", side_effect=api):
+            after_receipt = plan.plan()
+        self.assertFalse(after_receipt["relay"])
+        self.assertEqual(after_receipt["previous_relay"], head_b)
+        self.assertEqual(after_receipt["bootstrap_relay"], "")
+        self.assertEqual(after_receipt["relay_sha"], head_b)
+
 
 class Apple(unittest.TestCase):
     def test_one_platform_or_mismatched_build_never_activates(self):
