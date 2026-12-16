@@ -24,29 +24,10 @@ type SocketGateway interface {
 	DeleteConnection(ctx context.Context, connID string) error
 }
 
-// APIGatewayManagementAPI defines the subset of the AWS API Gateway Management
-// API v2 client used by APIGatewaySocketGateway.
-type APIGatewayManagementAPI interface {
-	PostToConnection(ctx context.Context, params *apigatewaymanagementapi.PostToConnectionInput, optFns ...func(*apigatewaymanagementapi.Options)) (*apigatewaymanagementapi.PostToConnectionOutput, error)
-	DeleteConnection(ctx context.Context, params *apigatewaymanagementapi.DeleteConnectionInput, optFns ...func(*apigatewaymanagementapi.Options)) (*apigatewaymanagementapi.DeleteConnectionOutput, error)
-}
-
-var _ APIGatewayManagementAPI = (*apigatewaymanagementapi.Client)(nil)
-
 // APIGatewaySocketGateway implements SocketGateway backed by AWS API Gateway
 // WebSocket Management API.
 type APIGatewaySocketGateway struct {
-	client APIGatewayManagementAPI
-}
-
-var _ SocketGateway = (*APIGatewaySocketGateway)(nil)
-
-// NewAPIGatewaySocketGateway wraps an API Gateway Management API client.
-func NewAPIGatewaySocketGateway(client APIGatewayManagementAPI) (*APIGatewaySocketGateway, error) {
-	if client == nil {
-		return nil, errors.New("apigateway management client is required")
-	}
-	return &APIGatewaySocketGateway{client: client}, nil
+	Client *apigatewaymanagementapi.Client
 }
 
 func isAPIGatewayGone(err error) bool {
@@ -58,17 +39,14 @@ func isAPIGatewayGone(err error) bool {
 		return true
 	}
 	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusGone {
-		return true
-	}
-	return false
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusGone
 }
 
 func (g *APIGatewaySocketGateway) PostToConnection(ctx context.Context, connID string, payload []byte) error {
 	if len(payload) > protocol.MaxWebSocketFrameBytes {
 		return fmt.Errorf("websocket frame exceeds %d bytes (%d bytes)", protocol.MaxWebSocketFrameBytes, len(payload))
 	}
-	_, err := g.client.PostToConnection(ctx, &apigatewaymanagementapi.PostToConnectionInput{
+	_, err := g.Client.PostToConnection(ctx, &apigatewaymanagementapi.PostToConnectionInput{
 		ConnectionId: aws.String(connID),
 		Data:         payload,
 	})
@@ -79,7 +57,7 @@ func (g *APIGatewaySocketGateway) PostToConnection(ctx context.Context, connID s
 }
 
 func (g *APIGatewaySocketGateway) DeleteConnection(ctx context.Context, connID string) error {
-	_, err := g.client.DeleteConnection(ctx, &apigatewaymanagementapi.DeleteConnectionInput{
+	_, err := g.Client.DeleteConnection(ctx, &apigatewaymanagementapi.DeleteConnectionInput{
 		ConnectionId: aws.String(connID),
 	})
 	if isAPIGatewayGone(err) {
@@ -88,14 +66,13 @@ func (g *APIGatewaySocketGateway) DeleteConnection(ctx context.Context, connID s
 	return err
 }
 
-// PostSocketFrame validates, encodes, and posts a RelaySocketFrame to connID.
-func PostSocketFrame(ctx context.Context, gw SocketGateway, connID string, frame *pb.RelaySocketFrame) error {
-	if gw == nil || connID == "" {
+func (s *Server) postSocketFrame(ctx context.Context, connID string, frame *pb.RelaySocketFrame) error {
+	if connID == "" {
 		return nil
 	}
 	payload, err := protocol.EncodeRelaySocketFrame(frame)
 	if err != nil {
 		return err
 	}
-	return gw.PostToConnection(ctx, connID, payload)
+	return s.gateway.PostToConnection(ctx, connID, payload)
 }

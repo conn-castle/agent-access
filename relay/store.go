@@ -79,33 +79,22 @@ type RequestMeta struct {
 type BindHostResult struct {
 	Meta            *RequestMeta
 	OldHostConnID   string
-	OldAppConnID    string
 	ReleasedAttempt uint32
 	WasTerminal     bool
 }
 
-// UnbindHostResult reports the atomic outcome of a host WebSocket disconnect/410.
-type UnbindHostResult struct {
+// UnbindResult reports the atomic outcome of a host or app disconnect/410.
+type UnbindResult struct {
 	Unbound         bool
 	Meta            *RequestMeta
-	OldAppConnID    string
 	ReleasedAttempt uint32
 }
 
 // BindAppResult reports the atomic outcome of AppSessionJoin.
 type BindAppResult struct {
-	Meta         *RequestMeta
 	HostNonce    []byte
 	HostConnID   string
 	OldAppConnID string
-}
-
-// UnbindAppResult reports the atomic outcome of an app WebSocket disconnect/410.
-type UnbindAppResult struct {
-	Unbound         bool
-	Meta            *RequestMeta
-	HostConnID      string
-	ReleasedAttempt uint32
 }
 
 type PrincipalKind int
@@ -239,10 +228,10 @@ type Store interface {
 
 	// Folded live-session binding & delivery/timer mutations on REQUEST.
 	BindHostSession(ctx context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error)
-	UnbindHostSession(ctx context.Context, requestID, deadConnID string, now time.Time) (*UnbindHostResult, error)
+	UnbindHostSession(ctx context.Context, requestID, deadConnID string, now time.Time) (*UnbindResult, error)
 	BindAppSession(ctx context.Context, requestID, userID, deviceID, connID string, attempt uint32, leaseUntil, now time.Time) (*BindAppResult, error)
 	RenewAppLease(ctx context.Context, requestID, connID string, attempt uint32, leaseUntil, now time.Time) (*RequestMeta, bool, error)
-	UnbindAppSession(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, now time.Time) (*UnbindAppResult, error)
+	UnbindAppSession(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, now time.Time) (*UnbindResult, error)
 
 	MarkRequestMacNotified(ctx context.Context, requestID string, notifiedAt int64) (bool, error)
 	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)

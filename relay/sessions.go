@@ -167,7 +167,7 @@ func (s *Server) HandleWSMessage(ctx context.Context, connID string, rawText []b
 	// Control frames require authenticated WS_CONN tuple.
 	conn, err := s.store.GetWSConn(ctx, connID)
 	if errors.Is(err, ErrNotFound) {
-		_ = PostSocketFrame(ctx, s.gateway, connID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "connection unregistered"))
+		_ = s.postSocketFrame(ctx, connID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "connection unregistered"))
 		return http.StatusOK
 	}
 	if err != nil {
@@ -336,7 +336,7 @@ func (s *Server) handleWSMacPresence(ctx context.Context, conn *WSConnRecord, up
 		return
 	}
 	if !active {
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
 		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
@@ -391,7 +391,7 @@ func (s *Server) handleWSMacPresence(ctx context.Context, conn *WSConnRecord, up
 		}
 	}
 
-	_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
 		Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
 	})
 }
@@ -405,14 +405,14 @@ func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join 
 		return
 	}
 	if !active {
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
 		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
 
 	res, err := s.store.BindHostSession(ctx, conn.RequestID, conn.HostID, conn.ConnID, join.HostNonce, now)
 	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnauthorized) {
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request unavailable"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request unavailable"))
 		return
 	}
 	if err != nil {
@@ -424,7 +424,7 @@ func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join 
 		if res.Meta != nil && res.Meta.Record != nil {
 			detail = protocol.FormatRequestState(res.Meta.Record.State)
 		}
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
 		return
 	}
 
@@ -432,20 +432,16 @@ func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join 
 		slog.String("request_id", conn.RequestID),
 		slog.String("host_id", conn.HostID),
 	)
-	_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
 		Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}},
 	})
 
 	if res.OldHostConnID != "" && res.OldHostConnID != conn.ConnID {
-		_ = PostSocketFrame(ctx, s.gateway, res.OldHostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new host connection"))
+		_ = s.postSocketFrame(ctx, res.OldHostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new host connection"))
 		_ = s.gateway.DeleteConnection(ctx, res.OldHostConnID)
 	}
 	if res.ReleasedAttempt > 0 {
-		if res.OldAppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, attemptAbortedFrame(res.ReleasedAttempt, "host reconnected"))
-		}
-		s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
-		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
+		s.notifyHostChange(ctx, res.Meta, res.ReleasedAttempt, "host reconnected", now)
 	}
 }
 
@@ -458,7 +454,7 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		return
 	}
 	if !active {
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "device revoked"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "device revoked"))
 		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
@@ -470,20 +466,20 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		_, released, relErr := s.store.ReleaseReadyLock(ctx, conn.RequestID, conn.Attempt, now)
 		if errors.Is(relErr, ErrExpired) {
 			s.NotifyRequestTerminal(ctx, conn.RequestID, true)
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "expired"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "expired"))
 			return
 		}
 		if released {
 			s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
 		}
 		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "host offline"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "host offline"))
 		return
 	case errors.Is(err, ErrExpired), errors.Is(err, ErrInvalidState), errors.Is(err, ErrNotFound):
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request ended"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request ended"))
 		return
 	case errors.Is(err, ErrConflict):
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
 		return
 	case err != nil:
 		s.logger.Error("failed binding app session", slog.String("request_id", conn.RequestID), slog.String("error", err.Error()))
@@ -495,7 +491,7 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		slog.String("device_id", conn.DeviceID),
 		slog.Uint64("attempt", uint64(conn.Attempt)),
 	)
-	_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
 		Kind: &pb.RelaySocketFrame_AppSessionJoined{
 			AppSessionJoined: &pb.AppSessionJoined{
 				HostNonce: res.HostNonce,
@@ -503,7 +499,7 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		},
 	})
 	if res.OldAppConnID != "" && res.OldAppConnID != conn.ConnID {
-		_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new app connection"))
+		_ = s.postSocketFrame(ctx, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new app connection"))
 		_ = s.gateway.DeleteConnection(ctx, res.OldAppConnID)
 	}
 	s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
@@ -517,7 +513,7 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			return
 		}
 		if !active {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
 			_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 			return
 		}
@@ -533,20 +529,17 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			}
 		}
 		if current == nil {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "mac registration missing"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "mac registration missing"))
 			return
 		}
 		// Do NOT write WSMAC on ping: wsConnTTL (3h) already exceeds API Gateway's
 		// 2h connection cap and the Mac's 105m proactive reconnect, and rewriting the
 		// whole WSMAC item races with concurrent LOCKED/SLEEPING updates or $disconnect.
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
-			Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
-		})
 
 	case WSRoleHost:
 		meta, err := s.store.GetRequestMeta(ctx, conn.RequestID)
 		if errors.Is(err, ErrNotFound) {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
 			return
 		}
 		if err != nil {
@@ -557,22 +550,19 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			return
 		}
 		if protocol.IsTerminalState(meta.Record.State) {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, protocol.FormatRequestState(meta.Record.State)))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, protocol.FormatRequestState(meta.Record.State)))
 			return
 		}
 		if meta.HostConnID != conn.ConnID {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "host connection replaced"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "host connection replaced"))
 			return
 		}
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
-			Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
-		})
 
 	case WSRoleApp:
 		leaseUntil := now.Add(s.cfg.AttemptLeaseTTL)
 		meta, renewed, err := s.store.RenewAppLease(ctx, conn.RequestID, conn.ConnID, conn.Attempt, leaseUntil, now)
 		if errors.Is(err, ErrNotFound) {
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
 			return
 		}
 		if err != nil {
@@ -585,48 +575,44 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 					s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 					detail = "expired"
 				}
-				_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
+				_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
 				return
 			}
-			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
+			_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
 			return
 		}
-		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, &pb.RelaySocketFrame{
-			Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
-		})
+	default:
+		return
 	}
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
+	})
 }
 
 func (s *Server) handleHostGone(ctx context.Context, requestID, deadConnID string, now time.Time) {
 	res, err := s.store.UnbindHostSession(ctx, requestID, deadConnID, now)
-	if err != nil || res == nil || !res.Unbound {
-		return
+	if err == nil && res.ReleasedAttempt > 0 {
+		s.notifyHostChange(ctx, res.Meta, res.ReleasedAttempt, "host disconnected", now)
 	}
-	if res.ReleasedAttempt > 0 {
-		if res.OldAppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, attemptAbortedFrame(res.ReleasedAttempt, "host disconnected"))
-		}
-		if res.Meta != nil && res.Meta.Record != nil {
-			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
-		}
-		s.evaluateRequestBestEffort(ctx, requestID, now)
+}
+
+// The retained app binding may belong to an earlier attempt that is still draining.
+func (s *Server) notifyHostChange(ctx context.Context, meta *RequestMeta, attempt uint32, detail string, now time.Time) {
+	if meta.AppAttempt == attempt {
+		_ = s.postSocketFrame(ctx, meta.AppConnID, attemptAbortedFrame(attempt, detail))
 	}
+	s.pokeMacs(ctx, meta.Record.UserId, now, meta.Record.Id)
+	s.evaluateRequestBestEffort(ctx, meta.Record.Id, now)
 }
 
 func (s *Server) handleAppGone(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, now time.Time) {
 	res, err := s.store.UnbindAppSession(ctx, requestID, deadConnID, deadAttempt, now)
-	if err != nil || res == nil || !res.Unbound {
+	if err != nil || res.ReleasedAttempt == 0 {
 		return
 	}
-	if res.ReleasedAttempt > 0 {
-		if res.HostConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, res.HostConnID, attemptAbortedFrame(res.ReleasedAttempt, "app disconnected"))
-		}
-		if res.Meta != nil && res.Meta.Record != nil {
-			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
-		}
-		s.evaluateRequestBestEffort(ctx, requestID, now)
-	}
+	_ = s.postSocketFrame(ctx, res.Meta.HostConnID, attemptAbortedFrame(res.ReleasedAttempt, "app disconnected"))
+	s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
+	s.evaluateRequestBestEffort(ctx, requestID, now)
 }
 
 func socketClosedFrame(reason pb.SocketCloseReason, detail string) *pb.RelaySocketFrame {

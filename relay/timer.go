@@ -3,9 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,35 +24,11 @@ type TimerEvent struct {
 	FireAt    string `json:"fire_at"`
 }
 
-// SFNAPI defines the subset of AWS Step Functions client used by SFNTimerScheduler.
-type SFNAPI interface {
-	StartExecution(ctx context.Context, params *sfn.StartExecutionInput, optFns ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
-}
-
-var _ SFNAPI = (*sfn.Client)(nil)
-
 // SFNTimerScheduler schedules timers by starting a 2-state Step Functions
 // Standard execution with a random UUID execution name.
 type SFNTimerScheduler struct {
-	client          SFNAPI
-	stateMachineARN string
-}
-
-var _ TimerScheduler = (*SFNTimerScheduler)(nil)
-
-// NewSFNTimerScheduler creates a Step Functions timer scheduler.
-func NewSFNTimerScheduler(client SFNAPI, stateMachineARN string) (*SFNTimerScheduler, error) {
-	if client == nil {
-		return nil, errors.New("sfn client is required")
-	}
-	stateMachineARN = strings.TrimSpace(stateMachineARN)
-	if stateMachineARN == "" {
-		return nil, errors.New("state machine arn is required")
-	}
-	return &SFNTimerScheduler{
-		client:          client,
-		stateMachineARN: stateMachineARN,
-	}, nil
+	Client          *sfn.Client
+	StateMachineARN string
 }
 
 func (s *SFNTimerScheduler) Schedule(ctx context.Context, requestID string, fireAt time.Time) error {
@@ -70,8 +44,8 @@ func (s *SFNTimerScheduler) Schedule(ctx context.Context, requestID string, fire
 	if err != nil {
 		return err
 	}
-	_, err = s.client.StartExecution(ctx, &sfn.StartExecutionInput{
-		StateMachineArn: aws.String(s.stateMachineARN),
+	_, err = s.Client.StartExecution(ctx, &sfn.StartExecutionInput{
+		StateMachineArn: aws.String(s.StateMachineARN),
 		Name:            aws.String(execName),
 		Input:           aws.String(string(payload)),
 	})
@@ -119,25 +93,20 @@ func (l *LocalTimerScheduler) Schedule(_ context.Context, requestID string, fire
 		if old := l.timers[requestID]; old != nil {
 			old.Stop()
 		}
-		delay := time.Until(fireAt)
-		if delay < 0 {
-			delay = 0
-		}
-		target := fireAt
-		l.timers[requestID] = time.AfterFunc(delay, func() {
+		l.timers[requestID] = time.AfterFunc(time.Until(fireAt), func() {
 			l.mu.Lock()
 			if l.stopped {
 				l.mu.Unlock()
 				return
 			}
-			if cur, ok := l.scheduled[requestID]; ok && cur.Equal(target) {
+			if cur, ok := l.scheduled[requestID]; ok && cur.Equal(fireAt) {
 				delete(l.scheduled, requestID)
 				delete(l.timers, requestID)
 			}
 			cb := l.onFire
 			l.mu.Unlock()
 			if cb != nil {
-				cb(context.Background(), requestID, target)
+				cb(context.Background(), requestID, fireAt)
 			}
 		})
 	}
@@ -146,15 +115,11 @@ func (l *LocalTimerScheduler) Schedule(_ context.Context, requestID string, fire
 
 // FireDue runs onFire for every scheduled timer with fireAt <= now.
 func (l *LocalTimerScheduler) FireDue(ctx context.Context, now time.Time) int {
-	type dueItem struct {
-		reqID  string
-		fireAt time.Time
-	}
-	var due []dueItem
+	var due []string
 	l.mu.Lock()
 	for reqID, fireAt := range l.scheduled {
 		if !fireAt.After(now) {
-			due = append(due, dueItem{reqID: reqID, fireAt: fireAt})
+			due = append(due, reqID)
 			delete(l.scheduled, reqID)
 			if t := l.timers[reqID]; t != nil {
 				t.Stop()
@@ -165,28 +130,12 @@ func (l *LocalTimerScheduler) FireDue(ctx context.Context, now time.Time) int {
 	cb := l.onFire
 	l.mu.Unlock()
 
-	if cb == nil {
-		return len(due)
-	}
-	for _, item := range due {
-		evalTime := now
-		if item.fireAt.After(evalTime) {
-			evalTime = item.fireAt
+	if cb != nil {
+		for _, id := range due {
+			cb(ctx, id, now)
 		}
-		cb(ctx, item.reqID, evalTime)
 	}
 	return len(due)
-}
-
-// Scheduled returns a snapshot of currently pending scheduled timers (for tests).
-func (l *LocalTimerScheduler) Scheduled() map[string]time.Time {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	cp := make(map[string]time.Time, len(l.scheduled))
-	for k, v := range l.scheduled {
-		cp[k] = v
-	}
-	return cp
 }
 
 // Stop cancels all pending timers.

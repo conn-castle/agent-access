@@ -66,53 +66,18 @@ func isLoopbackHost(host string) bool {
 }
 
 func validateRelayBaseURL(rawURL string) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return "", &CLIError{
-			Code:     ErrCodeInvalidArguments,
-			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("invalid relay URL %q: %v", rawURL, err),
-			Cause:    err,
-		}
-	}
-	host := u.Hostname()
-	if host == "" {
-		return "", &CLIError{
-			Code:     ErrCodeInvalidArguments,
-			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("invalid relay URL %q: host is required", rawURL),
-		}
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return trimmed, nil
-	case "http":
-		if !isLoopbackHost(host) {
-			return "", &CLIError{
-				Code:     ErrCodeInvalidArguments,
-				ExitCode: ExitInvalidArguments,
-				Message:  fmt.Sprintf("relay URL %q must use https:// for non-loopback hosts", rawURL),
-			}
-		}
-		return trimmed, nil
-	default:
-		return "", &CLIError{
-			Code:     ErrCodeInvalidArguments,
-			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("unsupported relay URL scheme %q (expected https://)", u.Scheme),
-		}
-	}
+	return validateBaseURL(rawURL, "relay", "http")
 }
 
-func validateWSBaseURL(rawURL string) (string, error) {
+func validateBaseURL(rawURL, name, scheme string) (string, error) {
+	secure := scheme + "s"
 	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", &CLIError{
 			Code:     ErrCodeInvalidArguments,
 			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("invalid WebSocket URL %q: %v", rawURL, err),
+			Message:  fmt.Sprintf("invalid %s URL %q: %v", name, rawURL, err),
 			Cause:    err,
 		}
 	}
@@ -121,18 +86,18 @@ func validateWSBaseURL(rawURL string) (string, error) {
 		return "", &CLIError{
 			Code:     ErrCodeInvalidArguments,
 			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("invalid WebSocket URL %q: host is required", rawURL),
+			Message:  fmt.Sprintf("invalid %s URL %q: host is required", name, rawURL),
 		}
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "wss":
+	case secure:
 		return trimmed, nil
-	case "ws":
+	case scheme:
 		if !isLoopbackHost(host) {
 			return "", &CLIError{
 				Code:     ErrCodeInvalidArguments,
 				ExitCode: ExitInvalidArguments,
-				Message:  fmt.Sprintf("WebSocket URL %q must use wss:// for non-loopback hosts", rawURL),
+				Message:  fmt.Sprintf("%s URL %q must use %s:// for non-loopback hosts", name, rawURL, secure),
 			}
 		}
 		return trimmed, nil
@@ -140,7 +105,7 @@ func validateWSBaseURL(rawURL string) (string, error) {
 		return "", &CLIError{
 			Code:     ErrCodeInvalidArguments,
 			ExitCode: ExitInvalidArguments,
-			Message:  fmt.Sprintf("unsupported WebSocket URL scheme %q (expected wss://)", u.Scheme),
+			Message:  fmt.Sprintf("unsupported %s URL scheme %q (expected %s://)", name, u.Scheme, secure),
 		}
 	}
 }
@@ -153,7 +118,7 @@ func validateWSBaseURL(rawURL string) (string, error) {
 //   - Any other https:// URL swaps scheme to wss://
 func ResolveWebSocketBaseURL(httpBaseURL string) (string, error) {
 	if override := strings.TrimSpace(os.Getenv(EnvWSURL)); override != "" {
-		return validateWSBaseURL(override)
+		return validateBaseURL(override, "WebSocket", "ws")
 	}
 	normalized, err := validateRelayBaseURL(httpBaseURL)
 	if err != nil {
@@ -163,18 +128,14 @@ func ResolveWebSocketBaseURL(httpBaseURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if isLoopbackHost(u.Hostname()) {
-		if strings.EqualFold(u.Scheme, "https") {
-			u.Scheme = "wss"
-		} else {
-			u.Scheme = "ws"
-		}
-		return strings.TrimRight(u.String(), "/"), nil
-	}
 	if strings.EqualFold(u.Hostname(), "api.agent-access.dev") {
 		return DefaultWSURL, nil
 	}
-	u.Scheme = "wss"
+	if strings.EqualFold(u.Scheme, "http") {
+		u.Scheme = "ws"
+	} else {
+		u.Scheme = "wss"
+	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
@@ -383,52 +344,33 @@ func (c *Client) CancelRequest(ctx context.Context, reqID string) (*pb.AuthReque
 }
 
 func (c *Client) PutSessionBlob(ctx context.Context, reqID string, attempt uint32, dir pb.FrameDirection, seq uint64, rawWireFrame []byte) error {
-	if _, err := validateRelayBaseURL(c.baseURL); err != nil {
-		return err
-	}
 	if len(rawWireFrame) == 0 || len(rawWireFrame) > protocol.MaxBlobBytes {
 		return fmt.Errorf("blob payload size %d exceeds limit %d", len(rawWireFrame), protocol.MaxBlobBytes)
 	}
-	dirStr, err := protocol.FormatFrameDirection(dir)
-	if err != nil {
-		return err
-	}
-	path := fmt.Sprintf("/v1/sessions/%s/blobs/%d/%s/%d", url.PathEscape(reqID), attempt, dirStr, seq)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+path, bytes.NewReader(rawWireFrame))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", protocol.ContentTypeProtobuf)
-	if c.hostToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.hostToken)
-	}
-	req.Header.Set(HeaderCLIVersion, Version)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return err
-		}
-		return &CLIError{
-			Code:     ErrCodeServiceUnreachable,
-			ExitCode: ExitServiceUnreachable,
-			Message:  "unable to reach hosted relay",
-			Cause:    err,
-		}
-	}
-	defer resp.Body.Close()
-
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return fmt.Errorf("relay returned unexpected redirect (%d)", resp.StatusCode)
-	}
-	if resp.StatusCode >= 400 {
-		return mapHTTPError(resp.StatusCode, resp.Header, respBytes)
-	}
-	return nil
+	_, err := c.sessionBlob(ctx, http.MethodPut, reqID, attempt, dir, seq, bytes.NewReader(rawWireFrame))
+	return err
 }
 
 func (c *Client) GetSessionBlob(ctx context.Context, reqID string, attempt uint32, dir pb.FrameDirection, seq uint64) (*pb.WireFrame, error) {
+	respBytes, err := c.sessionBlob(ctx, http.MethodGet, reqID, attempt, dir, seq, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(respBytes) > protocol.MaxBlobBytes {
+		return nil, fmt.Errorf("blob response exceeds max size %d", protocol.MaxBlobBytes)
+	}
+
+	var wf pb.WireFrame
+	if err := protocol.UnmarshalStrict(respBytes, &wf, protocol.ValidateWireFrame); err != nil {
+		return nil, fmt.Errorf("decode blob WireFrame: %w", err)
+	}
+	if wf.RequestId != reqID || wf.Attempt != attempt || wf.Direction != dir || wf.Envelope.Seq != seq || wf.TerminalOutcome != pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED {
+		return nil, errors.New("blob WireFrame metadata mismatch")
+	}
+	return &wf, nil
+}
+
+func (c *Client) sessionBlob(ctx context.Context, method, reqID string, attempt uint32, dir pb.FrameDirection, seq uint64, body io.Reader) ([]byte, error) {
 	if _, err := validateRelayBaseURL(c.baseURL); err != nil {
 		return nil, err
 	}
@@ -437,9 +379,14 @@ func (c *Client) GetSessionBlob(ctx context.Context, reqID string, attempt uint3
 		return nil, err
 	}
 	path := fmt.Sprintf("/v1/sessions/%s/blobs/%d/%s/%d", url.PathEscape(reqID), attempt, dirStr, seq)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
+	}
+	limit := int64(protocol.MaxBlobBytes + 1)
+	if method == http.MethodPut {
+		req.Header.Set("Content-Type", protocol.ContentTypeProtobuf)
+		limit = 1024 * 1024
 	}
 	if c.hostToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.hostToken)
@@ -460,8 +407,8 @@ func (c *Client) GetSessionBlob(ctx context.Context, reqID string, attempt uint3
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxBlobBytes+1))
-	if err != nil {
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil && method == http.MethodGet {
 		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return nil, err
 		}
@@ -478,18 +425,7 @@ func (c *Client) GetSessionBlob(ctx context.Context, reqID string, attempt uint3
 	if resp.StatusCode >= 400 {
 		return nil, mapHTTPError(resp.StatusCode, resp.Header, respBytes)
 	}
-	if len(respBytes) > protocol.MaxBlobBytes {
-		return nil, fmt.Errorf("blob response exceeds max size %d", protocol.MaxBlobBytes)
-	}
-
-	var wf pb.WireFrame
-	if err := protocol.UnmarshalStrict(respBytes, &wf, protocol.ValidateWireFrame); err != nil {
-		return nil, fmt.Errorf("decode blob WireFrame: %w", err)
-	}
-	if wf.RequestId != reqID || wf.Attempt != attempt || wf.Direction != dir || wf.Envelope.Seq != seq || wf.TerminalOutcome != pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED {
-		return nil, errors.New("blob WireFrame metadata mismatch")
-	}
-	return &wf, nil
+	return respBytes, nil
 }
 
 func (c *Client) DialHostSession(ctx context.Context, reqID string) (*websocket.Conn, error) {

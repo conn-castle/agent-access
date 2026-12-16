@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -30,7 +29,6 @@ type WSHandler interface {
 }
 
 type localWSConn struct {
-	id      string
 	ws      *websocket.Conn
 	writeMu sync.Mutex
 	closed  bool
@@ -48,11 +46,9 @@ type LocalGateway struct {
 
 	mu              sync.Mutex
 	conns           map[string]*localWSConn
-	connecting      map[string]struct{}
 	forceGone       map[string]bool
 	dropDisconnect  map[string]bool
 	postInterceptor func(connID string, payload []byte, next func([]byte) error) error
-	wg              sync.WaitGroup
 }
 
 var _ SocketGateway = (*LocalGateway)(nil)
@@ -62,7 +58,6 @@ func NewLocalGateway(handler WSHandler) *LocalGateway {
 	return &LocalGateway{
 		handler:        handler,
 		conns:          make(map[string]*localWSConn),
-		connecting:     make(map[string]struct{}),
 		forceGone:      make(map[string]bool),
 		dropDisconnect: make(map[string]bool),
 	}
@@ -112,27 +107,12 @@ func (g *LocalGateway) InjectRawText(ctx context.Context, connID, text string) e
 	return g.writeRawText(ctx, connID, []byte(text))
 }
 
-// ActiveConnIDs returns the currently registered connection IDs (useful in tests).
-func (g *LocalGateway) ActiveConnIDs() []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	ids := make([]string, 0, len(g.conns))
-	for id := range g.conns {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 func (g *LocalGateway) writeRawText(ctx context.Context, connID string, payload []byte) error {
 	if len(payload) > protocol.MaxWebSocketFrameBytes {
 		return fmt.Errorf("websocket frame exceeds %d bytes (%d bytes)", protocol.MaxWebSocketFrameBytes, len(payload))
 	}
 
 	g.mu.Lock()
-	if _, inConnect := g.connecting[connID]; inConnect {
-		g.mu.Unlock()
-		return ErrConnectionGone
-	}
 	if g.forceGone[connID] {
 		g.mu.Unlock()
 		return ErrConnectionGone
@@ -175,37 +155,28 @@ func (g *LocalGateway) DeleteConnection(_ context.Context, connID string) error 
 	c := g.conns[connID]
 	delete(g.conns, connID)
 	g.mu.Unlock()
-	if c == nil {
-		return nil
+	if c != nil {
+		c.close(websocket.StatusNormalClosure, "")
 	}
+	return nil
+}
+
+func (c *localWSConn) close(code websocket.StatusCode, reason string) {
 	c.writeMu.Lock()
 	c.closed = true
 	c.writeMu.Unlock()
-	// Close asynchronously so an unread peer cannot block DeleteConnection for
-	// coder/websocket's 5s RFC 6455 close handshake timeout.
-	go func() {
-		_ = c.ws.Close(websocket.StatusNormalClosure, "")
-	}()
-	return nil
+	// An unread peer can stall the close handshake for five seconds.
+	go c.ws.Close(code, reason)
 }
 
 // CloseAll forcibly closes every active local WebSocket connection on shutdown.
 func (g *LocalGateway) CloseAll(code websocket.StatusCode, reason string) {
 	g.mu.Lock()
-	snapshot := make([]*localWSConn, 0, len(g.conns))
-	for id, c := range g.conns {
-		snapshot = append(snapshot, c)
-		delete(g.conns, id)
-	}
+	conns := g.conns
+	g.conns = make(map[string]*localWSConn)
 	g.mu.Unlock()
-
-	for _, c := range snapshot {
-		c.writeMu.Lock()
-		c.closed = true
-		c.writeMu.Unlock()
-		go func(lc *localWSConn) {
-			_ = lc.ws.Close(code, reason)
-		}(c)
+	for _, c := range conns {
+		c.close(code, reason)
 	}
 }
 
@@ -225,12 +196,6 @@ func (g *LocalGateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mark connID as inside $connect so any PostToConnection attempt fails with 410 Gone,
-	// matching AWS API Gateway WebSocket semantics.
-	g.mu.Lock()
-	g.connecting[connID] = struct{}{}
-	g.mu.Unlock()
-
 	status := h.HandleWSConnect(r.Context(), WSConnectRequest{
 		ConnID:       connID,
 		Query:        r.URL.Query(),
@@ -238,9 +203,6 @@ func (g *LocalGateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 		OriginHeader: r.Header.Get("Origin"),
 	})
 	if status != http.StatusOK {
-		g.mu.Lock()
-		delete(g.connecting, connID)
-		g.mu.Unlock()
 		w.WriteHeader(status)
 		return
 	}
@@ -249,22 +211,17 @@ func (g *LocalGateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 		InsecureSkipVerify: true,
 	})
 	if err != nil {
-		g.mu.Lock()
-		delete(g.connecting, connID)
-		g.mu.Unlock()
 		h.HandleWSDisconnect(context.Background(), connID)
 		return
 	}
 	ws.SetReadLimit(protocol.MaxWebSocketFrameBytes)
 
-	lc := &localWSConn{id: connID, ws: ws}
+	lc := &localWSConn{ws: ws}
 	g.mu.Lock()
-	delete(g.connecting, connID)
+	// Until the upgrade succeeds, writes see no connection and return 410 Gone.
 	g.conns[connID] = lc
 	g.mu.Unlock()
 
-	g.wg.Add(1)
-	defer g.wg.Done()
 	defer func() {
 		g.mu.Lock()
 		delete(g.conns, connID)
@@ -286,10 +243,6 @@ func (g *LocalGateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		msgType, data, err := ws.Read(r.Context())
 		if err != nil {
-			var closeErr websocket.CloseError
-			if errors.As(err, &closeErr) {
-				return
-			}
 			return
 		}
 		if msgType != websocket.MessageText {

@@ -126,10 +126,8 @@ type Server struct {
 	appStoreVerifier AppStoreVerifier
 	cliVersions      *cliVersionTracker
 	gateway          SocketGateway
-	localGateway     *LocalGateway
 	blobStore        BlobStore
 	timerScheduler   TimerScheduler
-	localTimer       *LocalTimerScheduler
 	mux              *http.ServeMux
 
 	requeryMu       sync.Mutex
@@ -212,34 +210,23 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 		shuttingDown:     make(chan struct{}),
 	}
 
-	if cfg.Gateway != nil {
-		s.gateway = cfg.Gateway
-		if lg, ok := cfg.Gateway.(*LocalGateway); ok {
-			lg.SetHandler(s)
-			s.localGateway = lg
-		}
-	} else {
-		lg := NewLocalGateway(s)
-		s.gateway = lg
-		s.localGateway = lg
+	s.gateway = cfg.Gateway
+	if s.gateway == nil {
+		s.gateway = NewLocalGateway(s)
+	} else if local := s.LocalGateway(); local != nil {
+		local.SetHandler(s)
 	}
 
-	if cfg.TimerScheduler != nil {
-		s.timerScheduler = cfg.TimerScheduler
-		if lt, ok := cfg.TimerScheduler.(*LocalTimerScheduler); ok {
-			s.localTimer = lt
-		}
-	} else {
+	s.timerScheduler = cfg.TimerScheduler
+	if s.timerScheduler == nil {
 		_, isRealClock := clock.(RealClock)
-		lt := NewLocalTimerScheduler(isRealClock, func(ctx context.Context, reqID string, fireAt time.Time) {
+		s.timerScheduler = NewLocalTimerScheduler(isRealClock, func(ctx context.Context, reqID string, fireAt time.Time) {
 			evalTime := s.clock.Now()
 			if fireAt.After(evalTime) {
 				evalTime = fireAt
 			}
 			s.evaluateRequestBestEffort(ctx, reqID, evalTime)
 		})
-		s.timerScheduler = lt
-		s.localTimer = lt
 	}
 
 	s.registerRoutes()
@@ -248,7 +235,8 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 
 // LocalGateway returns the attached LocalGateway when running in-process, or nil in Lambda.
 func (s *Server) LocalGateway() *LocalGateway {
-	return s.localGateway
+	local, _ := s.gateway.(*LocalGateway)
+	return local
 }
 
 func (s *Server) Handler() http.Handler {
@@ -260,11 +248,11 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.shuttingDown)
-		if s.localTimer != nil {
-			s.localTimer.Stop()
+		if local, ok := s.timerScheduler.(*LocalTimerScheduler); ok {
+			local.Stop()
 		}
-		if s.localGateway != nil {
-			s.localGateway.CloseAll(websocket.StatusGoingAway, "server shutting down")
+		if local := s.LocalGateway(); local != nil {
+			local.CloseAll(websocket.StatusGoingAway, "server shutting down")
 		}
 	})
 }
@@ -394,8 +382,8 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	if s.localGateway != nil {
-		s.mux.HandleFunc("GET /{$}", s.localGateway.ServeWS)
+	if local := s.LocalGateway(); local != nil {
+		s.mux.HandleFunc("GET /{$}", local.ServeWS)
 	}
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if s.isShuttingDown() {
@@ -628,17 +616,17 @@ func (s *Server) handleRegisterAccountKey(w http.ResponseWriter, r *http.Request
 func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs []*WSMacRecord, metas []*RequestMeta, devs []*StoredDevice) {
 	closed := socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "account deleted")
 	for _, mac := range macs {
-		_ = PostSocketFrame(ctx, s.gateway, mac.ConnID, closed)
+		_ = s.postSocketFrame(ctx, mac.ConnID, closed)
 		_ = s.gateway.DeleteConnection(ctx, mac.ConnID)
 	}
 	mobile := mobileDevicesWithTokens(devs)
 	for _, m := range metas {
 		if m.HostConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, m.HostConnID, closed)
+			_ = s.postSocketFrame(ctx, m.HostConnID, closed)
 			_ = s.gateway.DeleteConnection(ctx, m.HostConnID)
 		}
 		if m.AppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, m.AppConnID, closed)
+			_ = s.postSocketFrame(ctx, m.AppConnID, closed)
 			_ = s.gateway.DeleteConnection(ctx, m.AppConnID)
 		}
 		if m.MobileEscalated && len(mobile) > 0 && s.notifier != nil {
@@ -1273,7 +1261,7 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			if m.HostConnID != "" {
-				_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
+				_ = s.postSocketFrame(r.Context(), m.HostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
 				_ = s.gateway.DeleteConnection(r.Context(), m.HostConnID)
 				s.handleHostGone(r.Context(), m.Record.Id, m.HostConnID, now)
 			}
@@ -1281,7 +1269,7 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 	case PrincipalDevice:
 		deletedMacs, _ := s.store.DeleteWSMacsByDevice(r.Context(), principal.UserID, targetID)
 		for _, mac := range deletedMacs {
-			_ = PostSocketFrame(r.Context(), s.gateway, mac.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+			_ = s.postSocketFrame(r.Context(), mac.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
 			_ = s.gateway.DeleteConnection(r.Context(), mac.ConnID)
 		}
 		metas, _ := s.store.ListActiveRequestMetas(r.Context(), principal.UserID)
@@ -1289,12 +1277,12 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 			if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && m.Record.GetActiveDeviceId() == targetID {
 				abortedAttempt := m.Record.Attempt
 				if m.AppConnID != "" && m.AppAttempt == abortedAttempt {
-					_ = PostSocketFrame(r.Context(), s.gateway, m.AppConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
+					_ = s.postSocketFrame(r.Context(), m.AppConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
 					_ = s.gateway.DeleteConnection(r.Context(), m.AppConnID)
 				}
 				if _, released, _ := s.store.ReleaseReadyLock(r.Context(), m.Record.Id, abortedAttempt, now); released {
 					if m.HostConnID != "" {
-						_ = PostSocketFrame(r.Context(), s.gateway, m.HostConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
+						_ = s.postSocketFrame(r.Context(), m.HostConnID, attemptAbortedFrame(abortedAttempt, "device revoked"))
 					}
 					s.pokeMacs(r.Context(), principal.UserID, now, m.Record.Id)
 				}

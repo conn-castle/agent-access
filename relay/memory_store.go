@@ -122,6 +122,14 @@ func cloneWSMac(m *WSMacRecord) *WSMacRecord {
 	return &cp
 }
 
+// Keep both socket bindings so already-sent frames can drain.
+func (m *RequestMeta) releaseAttempt() {
+	m.Record.State = pb.RequestState_REQUEST_STATE_PENDING
+	m.Record.ActiveDeviceId = nil
+	m.AttemptLeaseUntil = 0
+	resetDeliveryFields(m)
+}
+
 func resetDeliveryFields(m *RequestMeta) {
 	m.MacNotifiedAt = 0
 	m.MacAcked = false
@@ -1082,10 +1090,7 @@ func (s *MemoryStore) ReleaseReadyLock(_ context.Context, requestID string, atte
 	if r.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || r.Attempt != attempt {
 		return cloneRecord(r), false, nil
 	}
-	r.State = pb.RequestState_REQUEST_STATE_PENDING
-	r.ActiveDeviceId = nil
-	m.AttemptLeaseUntil = 0
-	resetDeliveryFields(m)
+	m.releaseAttempt()
 	return cloneRecord(r), true, nil
 }
 
@@ -1106,10 +1111,7 @@ func (s *MemoryStore) ReleaseExpiredAttemptLease(_ context.Context, requestID st
 	if evalTime.Unix() >= r.ExpiresAt {
 		return cloneRequestMeta(m), false, nil
 	}
-	r.State = pb.RequestState_REQUEST_STATE_PENDING
-	r.ActiveDeviceId = nil
-	m.AttemptLeaseUntil = 0
-	resetDeliveryFields(m)
+	m.releaseAttempt()
 	return cloneRequestMeta(m), true, nil
 }
 
@@ -1276,40 +1278,28 @@ func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, conn
 	m.HostNonce = bytes.Clone(hostNonce)
 	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
 		res.ReleasedAttempt = m.Record.Attempt
-		if m.AppConnID != "" && m.AppAttempt == m.Record.Attempt {
-			res.OldAppConnID = m.AppConnID
-		}
-		m.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-		m.Record.ActiveDeviceId = nil
-		m.AttemptLeaseUntil = 0
-		resetDeliveryFields(m)
+		m.releaseAttempt()
 	}
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
 }
 
-func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID string, _ time.Time) (*UnbindHostResult, error) {
+func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID string, _ time.Time) (*UnbindResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.requests[requestID]
 	if !ok {
-		return &UnbindHostResult{}, nil
+		return &UnbindResult{}, nil
 	}
 	if protocol.IsTerminalState(m.Record.State) || m.HostConnID != deadConnID {
-		return &UnbindHostResult{Meta: cloneRequestMeta(m)}, nil
+		return &UnbindResult{Meta: cloneRequestMeta(m)}, nil
 	}
-	res := &UnbindHostResult{Unbound: true}
+	res := &UnbindResult{Unbound: true}
 	m.HostConnID = ""
 	m.HostNonce = nil
 	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
 		res.ReleasedAttempt = m.Record.Attempt
-		if m.AppConnID != "" && m.AppAttempt == m.Record.Attempt {
-			res.OldAppConnID = m.AppConnID
-		}
-		m.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-		m.Record.ActiveDeviceId = nil
-		m.AttemptLeaseUntil = 0
-		resetDeliveryFields(m)
+		m.releaseAttempt()
 	}
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
@@ -1344,7 +1334,6 @@ func (s *MemoryStore) BindAppSession(_ context.Context, requestID, userID, devic
 	m.AppAttempt = attempt
 	m.AttemptLeaseUntil = leaseUntil.Unix()
 	return &BindAppResult{
-		Meta:         cloneRequestMeta(m),
 		HostNonce:    bytes.Clone(m.HostNonce),
 		HostConnID:   m.HostConnID,
 		OldAppConnID: oldAppConnID,
@@ -1370,25 +1359,21 @@ func (s *MemoryStore) RenewAppLease(_ context.Context, requestID, connID string,
 	return cloneRequestMeta(m), true, nil
 }
 
-func (s *MemoryStore) UnbindAppSession(_ context.Context, requestID, deadConnID string, deadAttempt uint32, _ time.Time) (*UnbindAppResult, error) {
+func (s *MemoryStore) UnbindAppSession(_ context.Context, requestID, deadConnID string, deadAttempt uint32, _ time.Time) (*UnbindResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.requests[requestID]
 	if !ok {
-		return &UnbindAppResult{}, nil
+		return &UnbindResult{}, nil
 	}
 	if m.AppConnID != deadConnID || m.AppAttempt != deadAttempt {
-		return &UnbindAppResult{Meta: cloneRequestMeta(m)}, nil
+		return &UnbindResult{Meta: cloneRequestMeta(m)}, nil
 	}
-	res := &UnbindAppResult{Unbound: true}
+	res := &UnbindResult{Unbound: true}
 	m.AppConnID = ""
 	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && m.Record.Attempt == deadAttempt {
-		res.HostConnID = m.HostConnID
 		res.ReleasedAttempt = deadAttempt
-		m.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-		m.Record.ActiveDeviceId = nil
-		m.AttemptLeaseUntil = 0
-		resetDeliveryFields(m)
+		m.releaseAttempt()
 	}
 	res.Meta = cloneRequestMeta(m)
 	return res, nil

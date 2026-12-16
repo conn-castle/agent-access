@@ -140,10 +140,9 @@ type lazyAppleAuthVerifier struct {
 
 func (l *lazyAppleAuthVerifier) get(ctx context.Context) (relay.AppleAuthVerifier, error) {
 	l.mu.Lock()
-	v := l.verifier
-	l.mu.Unlock()
-	if v != nil {
-		return v, nil
+	defer l.mu.Unlock()
+	if l.verifier != nil {
+		return l.verifier, nil
 	}
 	params, err := l.ssm.get(ctx, "apple-team-id", "siwa-key-id", "siwa-key-p8")
 	if err != nil {
@@ -158,13 +157,8 @@ func (l *lazyAppleAuthVerifier) get(ctx context.Context) (relay.AppleAuthVerifie
 	if err != nil {
 		return nil, fmt.Errorf("%w: init siwa verifier: %v", relay.ErrUpstreamApple, err)
 	}
-	l.mu.Lock()
-	if l.verifier == nil {
-		l.verifier = built
-	}
-	v = l.verifier
-	l.mu.Unlock()
-	return v, nil
+	l.verifier = built
+	return built, nil
 }
 
 func (l *lazyAppleAuthVerifier) VerifyIdentityToken(ctx context.Context, token string) (string, error) {
@@ -193,10 +187,9 @@ type lazyAppStoreVerifier struct {
 
 func (l *lazyAppStoreVerifier) get(ctx context.Context) (relay.AppStoreVerifier, error) {
 	l.mu.Lock()
-	v := l.verifier
-	l.mu.Unlock()
-	if v != nil {
-		return v, nil
+	defer l.mu.Unlock()
+	if l.verifier != nil {
+		return l.verifier, nil
 	}
 	params, err := l.ssm.get(ctx, "appstore-issuer-id", "appstore-key-id", "appstore-key-p8")
 	if err != nil {
@@ -211,13 +204,8 @@ func (l *lazyAppStoreVerifier) get(ctx context.Context) (relay.AppStoreVerifier,
 	if err != nil {
 		return nil, fmt.Errorf("%w: init appstore verifier: %v", relay.ErrUpstreamApple, err)
 	}
-	l.mu.Lock()
-	if l.verifier == nil {
-		l.verifier = built
-	}
-	v = l.verifier
-	l.mu.Unlock()
-	return v, nil
+	l.verifier = built
+	return built, nil
 }
 
 func (l *lazyAppStoreVerifier) VerifySignedTransaction(ctx context.Context, signedJWS string) (*relay.VerifiedTransaction, error) {
@@ -258,10 +246,9 @@ type lazyAPNsNotifier struct {
 
 func (l *lazyAPNsNotifier) get(ctx context.Context) (relay.Notifier, error) {
 	l.mu.Lock()
-	n := l.notifier
-	l.mu.Unlock()
-	if n != nil {
-		return n, nil
+	defer l.mu.Unlock()
+	if l.notifier != nil {
+		return l.notifier, nil
 	}
 	params, err := l.ssm.get(ctx, "apple-team-id", "apns-key-id", "apns-key-p8")
 	if err != nil {
@@ -288,13 +275,8 @@ func (l *lazyAPNsNotifier) get(ctx context.Context) (relay.Notifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.mu.Lock()
-	if l.notifier == nil {
-		l.notifier = built
-	}
-	n = l.notifier
-	l.mu.Unlock()
-	return n, nil
+	l.notifier = built
+	return built, nil
 }
 
 func (l *lazyAPNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID string, mobileDevices []*relay.StoredDevice) relay.MobilePushResult {
@@ -330,14 +312,12 @@ func (l *lazyAPNsNotifier) ClearNotifications(ctx context.Context, userID, reque
 type dispatcher struct {
 	server *relay.Server
 	clock  relay.Clock
-	logger *slog.Logger
 }
 
 type eventProbe struct {
 	Source         string `json:"source"`
 	Version        string `json:"version"`
 	RequestContext struct {
-		RouteKey     string `json:"routeKey"`
 		ConnectionID string `json:"connectionId"`
 		HTTP         struct {
 			Method string `json:"method"`
@@ -516,27 +496,19 @@ func (d *dispatcher) handleHTTPv2(ctx context.Context, raw json.RawMessage) (eve
 }
 
 func buildLambdaDispatcher(ctx context.Context, lookupEnv func(string) string, logger *slog.Logger) (*dispatcher, error) {
-	if lookupEnv == nil {
-		lookupEnv = os.Getenv
-	}
-	tableName := strings.TrimSpace(lookupEnv("RELAY_DYNAMODB_TABLE"))
-	blobBucket := strings.TrimSpace(lookupEnv("RELAY_BLOB_BUCKET"))
-	wsEndpoint := strings.TrimSpace(lookupEnv("RELAY_WS_ENDPOINT"))
-	timerARN := strings.TrimSpace(lookupEnv("RELAY_TIMER_STATE_MACHINE_ARN"))
-	bundleID := strings.TrimSpace(lookupEnv("APPLE_BUNDLE_ID"))
-
 	var missing []string
-	for _, kv := range []struct{ k, v string }{
-		{"RELAY_DYNAMODB_TABLE", tableName},
-		{"RELAY_BLOB_BUCKET", blobBucket},
-		{"RELAY_WS_ENDPOINT", wsEndpoint},
-		{"RELAY_TIMER_STATE_MACHINE_ARN", timerARN},
-		{"APPLE_BUNDLE_ID", bundleID},
-	} {
-		if kv.v == "" {
-			missing = append(missing, kv.k)
+	required := func(name string) string {
+		value := strings.TrimSpace(lookupEnv(name))
+		if value == "" {
+			missing = append(missing, name)
 		}
+		return value
 	}
+	tableName := required("RELAY_DYNAMODB_TABLE")
+	blobBucket := required("RELAY_BLOB_BUCKET")
+	wsEndpoint := required("RELAY_WS_ENDPOINT")
+	timerARN := required("RELAY_TIMER_STATE_MACHINE_ARN")
+	bundleID := required("APPLE_BUNDLE_ID")
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing required lambda environment variables: %s", strings.Join(missing, ", "))
 	}
@@ -559,21 +531,9 @@ func buildLambdaDispatcher(ctx context.Context, lookupEnv func(string) string, l
 	if err != nil {
 		return nil, err
 	}
-	blobStore, err := relay.NewS3BlobStore(s3.NewFromConfig(awsCfg), blobBucket)
-	if err != nil {
-		return nil, err
-	}
 	wsClient := apigatewaymanagementapi.NewFromConfig(awsCfg, func(o *apigatewaymanagementapi.Options) {
 		o.BaseEndpoint = aws.String(wsEndpoint)
 	})
-	gw, err := relay.NewAPIGatewaySocketGateway(wsClient)
-	if err != nil {
-		return nil, err
-	}
-	timerScheduler, err := relay.NewSFNTimerScheduler(sfn.NewFromConfig(awsCfg), timerARN)
-	if err != nil {
-		return nil, err
-	}
 
 	ssmStore := newLazySSMStore(ssm.NewFromConfig(awsCfg), lookupEnv("SSM_PARAM_PREFIX"))
 	clock := relay.RealClock{}
@@ -592,9 +552,9 @@ func buildLambdaDispatcher(ctx context.Context, lookupEnv func(string) string, l
 	} else {
 		cfg.CLIReleasesLatestURL = relay.DefaultCLIReleasesLatestURL
 	}
-	cfg.Gateway = gw
-	cfg.BlobStore = blobStore
-	cfg.TimerScheduler = timerScheduler
+	cfg.Gateway = &relay.APIGatewaySocketGateway{Client: wsClient}
+	cfg.BlobStore = &relay.S3BlobStore{Client: s3.NewFromConfig(awsCfg), Bucket: blobBucket}
+	cfg.TimerScheduler = &relay.SFNTimerScheduler{Client: sfn.NewFromConfig(awsCfg), StateMachineARN: timerARN}
 	cfg.AppleAuthVerifier = &lazyAppleAuthVerifier{ssm: ssmStore, bundleID: bundleID}
 	cfg.AppStoreVerifier = &lazyAppStoreVerifier{ssm: ssmStore, bundleID: bundleID}
 
@@ -608,11 +568,7 @@ func buildLambdaDispatcher(ctx context.Context, lookupEnv func(string) string, l
 	}
 
 	srv := relay.NewServer(store, clock, notifier, logger, cfg)
-	return &dispatcher{
-		server: srv,
-		clock:  clock,
-		logger: logger,
-	}, nil
+	return &dispatcher{server: srv, clock: clock}, nil
 }
 
 func main() {

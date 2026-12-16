@@ -27,7 +27,6 @@ import (
 	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
 	"github.com/conn-castle/agent-access/relay"
-	"google.golang.org/protobuf/proto"
 )
 
 type fakeClock struct {
@@ -129,7 +128,7 @@ func TestLambdaDispatcherRoutesHTTPWSAndTimerWithZeroSSMOnHotPath(t *testing.T) 
 	cfg.AppleAuthVerifier = &lazyAppleAuthVerifier{ssm: ssmStore, bundleID: "com.conncastle.agentaccess"}
 	cfg.AppStoreVerifier = &lazyAppStoreVerifier{ssm: ssmStore, bundleID: "com.conncastle.agentaccess"}
 	srv := relay.NewServer(store, clk, nil, logger, cfg)
-	disp := &dispatcher{server: srv, clock: clk, logger: logger}
+	disp := &dispatcher{server: srv, clock: clk}
 
 	// 1. HTTP API v2 GET /healthz
 	healthEv, _ := json.Marshal(events.APIGatewayV2HTTPRequest{
@@ -333,11 +332,7 @@ func TestLambdaDispatcherDisconnectAndMissingEnv(t *testing.T) {
 	if _, err := store.GetWSConn(ctx, "conn-d1"); !errors.Is(err, relay.ErrNotFound) {
 		t.Fatalf("expected WS_CONN deleted on $disconnect, got %v", err)
 	}
-	// Verify empty protobuf body encoding helper doesn't fail on marshal.
-	rawEmpty, _ := proto.Marshal(&pb.ListRequestsResponse{})
-	if len(rawEmpty) != 0 {
-		t.Fatalf("unexpected non-empty marshaled empty ListRequestsResponse")
-	}
+
 }
 
 type failingTimerStore struct {

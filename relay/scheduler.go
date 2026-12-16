@@ -76,20 +76,9 @@ func (s *Server) NotifyRequestTerminal(ctx context.Context, requestID string, se
 		s.clearMobileNotifications(ctx, meta.Record.UserId, requestID)
 	}
 	if sendSocketClosed {
-		closedFrame := &pb.RelaySocketFrame{
-			Kind: &pb.RelaySocketFrame_SocketClosed{
-				SocketClosed: &pb.SocketClosed{
-					Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
-					Detail: protocol.FormatRequestState(meta.Record.State),
-				},
-			},
-		}
-		if meta.HostConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, meta.HostConnID, closedFrame)
-		}
-		if meta.AppConnID != "" {
-			_ = PostSocketFrame(ctx, s.gateway, meta.AppConnID, closedFrame)
-		}
+		closedFrame := socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, protocol.FormatRequestState(meta.Record.State))
+		_ = s.postSocketFrame(ctx, meta.HostConnID, closedFrame)
+		_ = s.postSocketFrame(ctx, meta.AppConnID, closedFrame)
 	}
 	s.pokeMacs(ctx, meta.Record.UserId, s.clock.Now(), requestID)
 }
@@ -112,13 +101,7 @@ func (s *Server) pokeMacs(ctx context.Context, userID string, now time.Time, ski
 	}
 	pushedUnlocked := 0
 	for _, mac := range macs {
-		if s.gateway == nil {
-			if mac.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
-				pushedUnlocked++
-			}
-			continue
-		}
-		err := PostSocketFrame(ctx, s.gateway, mac.ConnID, pokeFrame)
+		err := s.postSocketFrame(ctx, mac.ConnID, pokeFrame)
 		if errors.Is(err, ErrConnectionGone) {
 			s.handleMacGone(ctx, mac.UserID, mac.DeviceID, mac.ConnID, now, skipEvalReqID)
 			continue
@@ -299,10 +282,10 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			)
 			abortFrame := attemptAbortedFrame(expiredAttempt, "attempt lease expired")
 			if updatedMeta.HostConnID != "" {
-				_ = PostSocketFrame(ctx, s.gateway, updatedMeta.HostConnID, abortFrame)
+				_ = s.postSocketFrame(ctx, updatedMeta.HostConnID, abortFrame)
 			}
 			if updatedMeta.AppConnID != "" && updatedMeta.AppAttempt == expiredAttempt {
-				_ = PostSocketFrame(ctx, s.gateway, updatedMeta.AppConnID, abortFrame)
+				_ = s.postSocketFrame(ctx, updatedMeta.AppConnID, abortFrame)
 			}
 			s.pokeMacs(ctx, updatedMeta.Record.UserId, evalTime, requestID)
 		}
@@ -313,7 +296,6 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 	}
 
 	// Step 5: Pending delivery & mobile APNs escalation.
-	var retryAt int64
 	if meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !meta.MobileEscalated {
 		macs, listMacsErr := s.store.ListWSMacs(ctx, meta.Record.UserId, evalTime)
 		if listMacsErr != nil {
@@ -381,37 +363,27 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			}
 		}
 
-		if shouldEscalate {
-			if meta.APNsRetryAt > 0 && evalSec < meta.APNsRetryAt {
-				// Still within transient APNs retry backoff; preserve APNsRetryAt for Step 6.
+		if shouldEscalate && evalSec >= meta.APNsRetryAt {
+			devs, _, err := s.store.ListDevicesAndHosts(ctx, meta.Record.UserId)
+			if err != nil {
+				return err
+			}
+			var result MobilePushResult
+			if mobile := mobileDevicesWithTokens(devs); len(mobile) > 0 {
+				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, mobile)
+			}
+			if result.Sent == 0 && result.TransientErr > 0 {
+				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
+				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt); err != nil {
+					return err
+				}
 			} else {
-				devs, _, listErr := s.store.ListDevicesAndHosts(ctx, meta.Record.UserId)
-				if listErr != nil {
-					return listErr
+				// Nothing to retry, including when there are no mobile tokens.
+				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID); err != nil {
+					return err
 				}
-				mobile := mobileDevicesWithTokens(devs)
-				if len(mobile) == 0 {
-					if _, markErr := s.store.MarkRequestMobileEscalated(ctx, requestID); markErr != nil {
-						return markErr
-					}
-					meta.MobileEscalated = true
-					meta.APNsRetryAt = 0
-				} else {
-					res := s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, mobile)
-					if res.Sent > 0 || res.TransientErr == 0 {
-						if _, markErr := s.store.MarkRequestMobileEscalated(ctx, requestID); markErr != nil {
-							return markErr
-						}
-						meta.MobileEscalated = true
-						meta.APNsRetryAt = 0
-					} else {
-						retryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
-						if _, retryErr := s.store.SetRequestAPNsRetryAt(ctx, requestID, retryAt); retryErr != nil {
-							return retryErr
-						}
-						meta.APNsRetryAt = retryAt
-					}
-				}
+				meta.MobileEscalated = true
+				meta.APNsRetryAt = 0
 			}
 		}
 	}
@@ -435,39 +407,29 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 		}
 	case pb.RequestState_REQUEST_STATE_PENDING:
 		if !meta.MobileEscalated {
-			apnsBackoff := retryAt
-			if meta.APNsRetryAt > apnsBackoff {
-				apnsBackoff = meta.APNsRetryAt
-			}
-			if apnsBackoff > evalSec {
-				consider(apnsBackoff)
+			if meta.APNsRetryAt > evalSec {
+				consider(meta.APNsRetryAt)
 			} else {
 				consider(meta.Record.EscalateAt)
 				if meta.MacNotifiedAt > 0 && !meta.MacAcked {
 					consider(meta.MacNotifiedAt + int64(s.cfg.MacAckTimeout.Seconds()))
 				}
-				if meta.MacGraceUntil > evalSec {
-					consider(meta.MacGraceUntil)
-				}
+				consider(meta.MacGraceUntil)
 			}
 		}
 	}
 
 	if nextFireAt > evalSec &&
 		(meta.ScheduledFireAt == 0 || nextFireAt < meta.ScheduledFireAt || evalSec >= meta.ScheduledFireAt) {
-		if s.timerScheduler != nil {
-			if err := s.timerScheduler.Schedule(ctx, requestID, time.Unix(nextFireAt, 0).UTC()); err != nil {
-				s.logger.Warn("failed scheduling request timer",
-					slog.String("request_id", requestID),
-					slog.Int64("fire_at", nextFireAt),
-					slog.String("error", err.Error()),
-				)
-				return err
-			}
-			if err := s.store.UpdateRequestScheduledFireAt(ctx, requestID, nextFireAt, evalSec); err != nil {
-				return err
-			}
+		if err := s.timerScheduler.Schedule(ctx, requestID, time.Unix(nextFireAt, 0).UTC()); err != nil {
+			s.logger.Warn("failed scheduling request timer",
+				slog.String("request_id", requestID),
+				slog.Int64("fire_at", nextFireAt),
+				slog.String("error", err.Error()),
+			)
+			return err
 		}
+		return s.store.UpdateRequestScheduledFireAt(ctx, requestID, nextFireAt, evalSec)
 	}
 	return nil
 }
@@ -475,8 +437,8 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 // FireDueTimers runs any due in-process LocalTimerScheduler entries up to
 // s.clock.Now(). Used by deterministic unit tests with a fake clock.
 func (s *Server) FireDueTimers(ctx context.Context) int {
-	if s.localTimer == nil {
-		return 0
+	if local, ok := s.timerScheduler.(*LocalTimerScheduler); ok {
+		return local.FireDue(ctx, s.clock.Now())
 	}
-	return s.localTimer.FireDue(ctx, s.clock.Now())
+	return 0
 }

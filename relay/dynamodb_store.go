@@ -2941,14 +2941,17 @@ func (s *DynamoDBStore) TryAcquireReadyLock(ctx context.Context, userID, request
 	return nil, ErrInvalidState
 }
 
+const (
+	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero"
+	releaseAttemptUpdate = resetPendingFields + " REMOVE active_device_id, attempt_lease_until"
+)
+
 func (s *DynamoDBStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
 	nowSec := now.Unix()
 	out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: &s.tableName,
-		Key:       ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String(
-			"SET #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE active_device_id, attempt_lease_until",
-		),
+		TableName:        &s.tableName,
+		Key:              ddbKey(requestPK(requestID), metaSK()),
+		UpdateExpression: aws.String("SET " + releaseAttemptUpdate),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :inProgress AND attempt = :attempt AND expires_at > :nowSec",
 		),
@@ -2991,11 +2994,9 @@ func (s *DynamoDBStore) ReleaseReadyLock(ctx context.Context, requestID string, 
 func (s *DynamoDBStore) ReleaseExpiredAttemptLease(ctx context.Context, requestID string, attempt uint32, evalTime time.Time) (*RequestMeta, bool, error) {
 	evalSec := evalTime.Unix()
 	out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: &s.tableName,
-		Key:       ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String(
-			"SET #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE active_device_id, attempt_lease_until",
-		),
+		TableName:        &s.tableName,
+		Key:              ddbKey(requestPK(requestID), metaSK()),
+		UpdateExpression: aws.String("SET " + releaseAttemptUpdate),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :inProgress AND attempt = :attempt AND attempt_lease_until > :zero AND attempt_lease_until <= :evalSec AND expires_at > :evalSec",
 		),
@@ -3177,7 +3178,7 @@ func (s *DynamoDBStore) ResumeSnoozedRequest(ctx context.Context, requestID stri
 		TableName: &s.tableName,
 		Key:       ddbKey(requestPK(requestID), metaSK()),
 		UpdateExpression: aws.String(
-			"SET #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE snooze_until",
+			"SET " + resetPendingFields + " REMOVE snooze_until",
 		),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :snoozed AND trigger_at <= :nowSec AND expires_at > :nowSec",
@@ -3423,6 +3424,23 @@ func (s *DynamoDBStore) ExpireRequest(ctx context.Context, requestID string, now
 	return nil, ErrInvalidState
 }
 
+// Return the committed bindings and delivery state from the conditional write.
+func (s *DynamoDBStore) updateSession(ctx context.Context, requestID, updateExpr, cond string, vals map[string]types.AttributeValue) (*RequestMeta, error) {
+	out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &s.tableName,
+		Key:                       ddbKey(requestPK(requestID), metaSK()),
+		UpdateExpression:          aws.String(updateExpr),
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeNames:  map[string]string{"#state": "state"},
+		ExpressionAttributeValues: vals,
+		ReturnValues:              types.ReturnValueAllNew,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalRequestMetaOutput(out.Attributes)
+}
+
 func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
 	nowSec := now.Unix()
 	for retry := 0; retry < 5; retry++ {
@@ -3465,62 +3483,37 @@ func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, 
 			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
 			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
 			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
-			updateExpr = "SET host_conn_id = :connID, host_nonce = :nonce, #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE active_device_id, attempt_lease_until"
+			updateExpr += ", " + releaseAttemptUpdate
 		}
 
-		out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:                 &s.tableName,
-			Key:                       ddbKey(requestPK(requestID), metaSK()),
-			UpdateExpression:          aws.String(updateExpr),
-			ConditionExpression:       aws.String(cond),
-			ExpressionAttributeNames:  map[string]string{"#state": "state"},
-			ExpressionAttributeValues: vals,
-			ReturnValues:              types.ReturnValueAllOld,
-		})
+		meta, err := s.updateSession(ctx, requestID, updateExpr, cond, vals)
+		if isConditionFailed(err) {
+			continue
+		}
 		if err != nil {
-			if isConditionFailed(err) {
-				continue
-			}
 			return nil, err
 		}
-		var oldItem ddbRequestItem
-		if err := attributevalue.UnmarshalMap(out.Attributes, &oldItem); err != nil {
-			return nil, err
-		}
-		newMeta := oldItem.toRequestMeta()
-		newMeta.HostConnID = connID
-		newMeta.HostNonce = bytes.Clone(hostNonce)
-		res := &BindHostResult{
-			Meta:          newMeta,
-			OldHostConnID: oldItem.HostConnID,
-		}
+		res := &BindHostResult{Meta: meta, OldHostConnID: cur.HostConnID}
 		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			res.ReleasedAttempt = oldItem.Attempt
-			if oldItem.AppConnID != "" && oldItem.AppAttempt == oldItem.Attempt {
-				res.OldAppConnID = oldItem.AppConnID
-			}
-			newMeta.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-			newMeta.Record.ActiveDeviceId = nil
-			newMeta.AttemptLeaseUntil = 0
-			resetDeliveryFields(newMeta)
+			res.ReleasedAttempt = meta.Record.Attempt
 		}
 		return res, nil
 	}
 	return nil, ErrConflict
 }
 
-func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadConnID string, _ time.Time) (*UnbindHostResult, error) {
+func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadConnID string, _ time.Time) (*UnbindResult, error) {
 	for retry := 0; retry < 5; retry++ {
 		cur, err := s.getRequestItem(ctx, requestID)
 		if errors.Is(err, ErrNotFound) {
-			return &UnbindHostResult{}, nil
+			return &UnbindResult{}, nil
 		}
 		if err != nil {
 			return nil, err
 		}
 		curState := pb.RequestState(cur.State)
 		if protocol.IsTerminalState(curState) || cur.HostConnID != deadConnID {
-			return &UnbindHostResult{Meta: cur.toRequestMeta()}, nil
+			return &UnbindResult{Meta: cur.toRequestMeta()}, nil
 		}
 
 		vals := map[string]types.AttributeValue{
@@ -3536,44 +3529,19 @@ func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadCo
 			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
 			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
 			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
-			updateExpr = "SET #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE host_conn_id, host_nonce, active_device_id, attempt_lease_until"
+			updateExpr = "SET " + releaseAttemptUpdate + ", host_conn_id, host_nonce"
 		}
 
-		out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:                 &s.tableName,
-			Key:                       ddbKey(requestPK(requestID), metaSK()),
-			UpdateExpression:          aws.String(updateExpr),
-			ConditionExpression:       aws.String(cond),
-			ExpressionAttributeNames:  map[string]string{"#state": "state"},
-			ExpressionAttributeValues: vals,
-			ReturnValues:              types.ReturnValueAllOld,
-		})
+		meta, err := s.updateSession(ctx, requestID, updateExpr, cond, vals)
+		if isConditionFailed(err) {
+			continue
+		}
 		if err != nil {
-			if isConditionFailed(err) {
-				continue
-			}
 			return nil, err
 		}
-		var oldItem ddbRequestItem
-		if err := attributevalue.UnmarshalMap(out.Attributes, &oldItem); err != nil {
-			return nil, err
-		}
-		newMeta := oldItem.toRequestMeta()
-		newMeta.HostConnID = ""
-		newMeta.HostNonce = nil
-		res := &UnbindHostResult{
-			Unbound: true,
-			Meta:    newMeta,
-		}
+		res := &UnbindResult{Meta: meta, Unbound: true}
 		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			res.ReleasedAttempt = oldItem.Attempt
-			if oldItem.AppConnID != "" && oldItem.AppAttempt == oldItem.Attempt {
-				res.OldAppConnID = oldItem.AppConnID
-			}
-			newMeta.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-			newMeta.Record.ActiveDeviceId = nil
-			newMeta.AttemptLeaseUntil = 0
-			resetDeliveryFields(newMeta)
+			res.ReleasedAttempt = meta.Record.Attempt
 		}
 		return res, nil
 	}
@@ -3616,12 +3584,7 @@ func (s *DynamoDBStore) BindAppSession(ctx context.Context, requestID, userID, d
 		if oldItem.AppConnID != "" && oldItem.AppConnID != connID && oldItem.AppAttempt == attempt {
 			oldAppConnID = oldItem.AppConnID
 		}
-		newMeta := oldItem.toRequestMeta()
-		newMeta.AppConnID = connID
-		newMeta.AppAttempt = attempt
-		newMeta.AttemptLeaseUntil = leaseSec
 		return &BindAppResult{
-			Meta:         newMeta,
 			HostNonce:    bytes.Clone(oldItem.HostNonce),
 			HostConnID:   oldItem.HostConnID,
 			OldAppConnID: oldAppConnID,
@@ -3692,17 +3655,17 @@ func (s *DynamoDBStore) RenewAppLease(ctx context.Context, requestID, connID str
 	return cur.toRequestMeta(), false, nil
 }
 
-func (s *DynamoDBStore) UnbindAppSession(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, _ time.Time) (*UnbindAppResult, error) {
+func (s *DynamoDBStore) UnbindAppSession(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, _ time.Time) (*UnbindResult, error) {
 	for retry := 0; retry < 5; retry++ {
 		cur, err := s.getRequestItem(ctx, requestID)
 		if errors.Is(err, ErrNotFound) {
-			return &UnbindAppResult{}, nil
+			return &UnbindResult{}, nil
 		}
 		if err != nil {
 			return nil, err
 		}
 		if cur.AppConnID != deadConnID || cur.AppAttempt != deadAttempt {
-			return &UnbindAppResult{Meta: cur.toRequestMeta()}, nil
+			return &UnbindResult{Meta: cur.toRequestMeta()}, nil
 		}
 
 		curState := pb.RequestState(cur.State)
@@ -3720,199 +3683,108 @@ func (s *DynamoDBStore) UnbindAppSession(ctx context.Context, requestID, deadCon
 			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
 			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
 			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
-			updateExpr = "SET #state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE app_conn_id, active_device_id, attempt_lease_until"
+			updateExpr = "SET " + releaseAttemptUpdate + ", app_conn_id"
 		}
 
-		out, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:                 &s.tableName,
-			Key:                       ddbKey(requestPK(requestID), metaSK()),
-			UpdateExpression:          aws.String(updateExpr),
-			ConditionExpression:       aws.String(cond),
-			ExpressionAttributeNames:  map[string]string{"#state": "state"},
-			ExpressionAttributeValues: vals,
-			ReturnValues:              types.ReturnValueAllOld,
-		})
+		meta, err := s.updateSession(ctx, requestID, updateExpr, cond, vals)
+		if isConditionFailed(err) {
+			continue
+		}
 		if err != nil {
-			if isConditionFailed(err) {
-				continue
-			}
 			return nil, err
 		}
-		var oldItem ddbRequestItem
-		if err := attributevalue.UnmarshalMap(out.Attributes, &oldItem); err != nil {
-			return nil, err
-		}
-		newMeta := oldItem.toRequestMeta()
-		newMeta.AppConnID = ""
-		res := &UnbindAppResult{
-			Unbound: true,
-			Meta:    newMeta,
-		}
+		res := &UnbindResult{Meta: meta, Unbound: true}
 		if releaseActive {
-			res.HostConnID = oldItem.HostConnID
-			res.ReleasedAttempt = deadAttempt
-			newMeta.Record.State = pb.RequestState_REQUEST_STATE_PENDING
-			newMeta.Record.ActiveDeviceId = nil
-			newMeta.AttemptLeaseUntil = 0
-			resetDeliveryFields(newMeta)
+			res.ReleasedAttempt = meta.Record.Attempt
 		}
 		return res, nil
 	}
 	return nil, ErrConflict
 }
 
-func (s *DynamoDBStore) MarkRequestMacNotified(ctx context.Context, requestID string, notifiedAt int64) (bool, error) {
+// Delivery updates only apply while the serverless request is still pending.
+// A concurrent state change is a no-op.
+func (s *DynamoDBStore) updatePendingDelivery(ctx context.Context, requestID, update, condition string, values map[string]types.AttributeValue) (bool, error) {
+	values[":serverlessMode"] = &types.AttributeValueMemberS{Value: ddbRelayModeServerless}
+	values[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
 	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &s.tableName,
-		Key:              ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String("SET mac_notified_at = :ts, mac_grace_until = :zero"),
-		ConditionExpression: aws.String(
-			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :pending AND (attribute_not_exists(mac_notified_at) OR mac_notified_at = :zero)",
-		),
-		ExpressionAttributeNames: map[string]string{"#state": "state"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":ts":             &types.AttributeValueMemberN{Value: strconv.FormatInt(notifiedAt, 10)},
-			":zero":           &types.AttributeValueMemberN{Value: "0"},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-		},
+		TableName:                 &s.tableName,
+		Key:                       ddbKey(requestPK(requestID), metaSK()),
+		UpdateExpression:          aws.String(update),
+		ConditionExpression:       aws.String("attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :pending AND " + condition),
+		ExpressionAttributeNames:  map[string]string{"#state": "state"},
+		ExpressionAttributeValues: values,
 	})
-	if err == nil {
-		return true, nil
-	}
 	if isConditionFailed(err) {
 		return false, nil
 	}
-	return false, err
+	return err == nil, err
+}
+
+const notEscalated = "(attribute_not_exists(mobile_escalated) OR mobile_escalated = :false)"
+
+func (s *DynamoDBStore) MarkRequestMacNotified(ctx context.Context, requestID string, notifiedAt int64) (bool, error) {
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET mac_notified_at = :ts, mac_grace_until = :zero",
+		"(attribute_not_exists(mac_notified_at) OR mac_notified_at = :zero)",
+		map[string]types.AttributeValue{
+			":ts":   &types.AttributeValueMemberN{Value: strconv.FormatInt(notifiedAt, 10)},
+			":zero": &types.AttributeValueMemberN{Value: "0"},
+		})
 }
 
 func (s *DynamoDBStore) MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error) {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:           &s.tableName,
-		Key:                 ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression:    aws.String("SET mac_acked = :true"),
-		ConditionExpression: aws.String("attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND #state = :pending"),
-		ExpressionAttributeNames: map[string]string{
-			"#state": "state",
-		},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":true":           &types.AttributeValueMemberBOOL{Value: true},
-			":uid":            &types.AttributeValueMemberS{Value: userID},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-		},
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET mac_acked = :true",
+		"user_id = :uid",
+		map[string]types.AttributeValue{
+			":true": &types.AttributeValueMemberBOOL{Value: true},
+			":uid":  &types.AttributeValueMemberS{Value: userID},
+		})
 }
 
 func (s *DynamoDBStore) SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error) {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &s.tableName,
-		Key:              ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String("SET mac_grace_until = :grace"),
-		ConditionExpression: aws.String(
-			"attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND #state = :pending AND (attribute_not_exists(mobile_escalated) OR mobile_escalated = :false) AND (attribute_not_exists(mac_grace_until) OR mac_grace_until < :nowSec)",
-		),
-		ExpressionAttributeNames: map[string]string{"#state": "state"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":grace":          &types.AttributeValueMemberN{Value: strconv.FormatInt(graceUntil, 10)},
-			":uid":            &types.AttributeValueMemberS{Value: userID},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-			":false":          &types.AttributeValueMemberBOOL{Value: false},
-			":nowSec":         &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
-		},
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET mac_grace_until = :grace",
+		"user_id = :uid AND "+notEscalated+" AND (attribute_not_exists(mac_grace_until) OR mac_grace_until < :nowSec)",
+		map[string]types.AttributeValue{
+			":grace":  &types.AttributeValueMemberN{Value: strconv.FormatInt(graceUntil, 10)},
+			":uid":    &types.AttributeValueMemberS{Value: userID},
+			":false":  &types.AttributeValueMemberBOOL{Value: false},
+			":nowSec": &types.AttributeValueMemberN{Value: strconv.FormatInt(nowSec, 10)},
+		})
 }
 
 func (s *DynamoDBStore) ClearRequestMacGrace(ctx context.Context, userID, requestID string) (bool, error) {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &s.tableName,
-		Key:              ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String("SET mac_grace_until = :zero"),
-		ConditionExpression: aws.String(
-			"attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND #state = :pending AND (attribute_not_exists(mobile_escalated) OR mobile_escalated = :false)",
-		),
-		ExpressionAttributeNames: map[string]string{"#state": "state"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":zero":           &types.AttributeValueMemberN{Value: "0"},
-			":uid":            &types.AttributeValueMemberS{Value: userID},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-			":false":          &types.AttributeValueMemberBOOL{Value: false},
-		},
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET mac_grace_until = :zero",
+		"user_id = :uid AND "+notEscalated,
+		map[string]types.AttributeValue{
+			":zero":  &types.AttributeValueMemberN{Value: "0"},
+			":uid":   &types.AttributeValueMemberS{Value: userID},
+			":false": &types.AttributeValueMemberBOOL{Value: false},
+		})
 }
 
 func (s *DynamoDBStore) MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error) {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &s.tableName,
-		Key:              ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String("SET mobile_escalated = :true, apns_retry_at = :zero"),
-		ConditionExpression: aws.String(
-			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :pending AND (attribute_not_exists(mobile_escalated) OR mobile_escalated = :false)",
-		),
-		ExpressionAttributeNames: map[string]string{"#state": "state"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":true":           &types.AttributeValueMemberBOOL{Value: true},
-			":false":          &types.AttributeValueMemberBOOL{Value: false},
-			":zero":           &types.AttributeValueMemberN{Value: "0"},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-		},
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET mobile_escalated = :true, apns_retry_at = :zero",
+		notEscalated,
+		map[string]types.AttributeValue{
+			":true":  &types.AttributeValueMemberBOOL{Value: true},
+			":false": &types.AttributeValueMemberBOOL{Value: false},
+			":zero":  &types.AttributeValueMemberN{Value: "0"},
+		})
 }
 
 func (s *DynamoDBStore) SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error) {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &s.tableName,
-		Key:              ddbKey(requestPK(requestID), metaSK()),
-		UpdateExpression: aws.String("SET apns_retry_at = :retryAt"),
-		ConditionExpression: aws.String(
-			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :pending AND (attribute_not_exists(mobile_escalated) OR mobile_escalated = :false)",
-		),
-		ExpressionAttributeNames: map[string]string{"#state": "state"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":serverlessMode": &types.AttributeValueMemberS{Value: ddbRelayModeServerless},
-			":retryAt":        &types.AttributeValueMemberN{Value: strconv.FormatInt(retryAt, 10)},
-			":false":          &types.AttributeValueMemberBOOL{Value: false},
-			":pending":        &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))},
-		},
-	})
-	if err == nil {
-		return true, nil
-	}
-	if isConditionFailed(err) {
-		return false, nil
-	}
-	return false, err
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET apns_retry_at = :retryAt",
+		notEscalated,
+		map[string]types.AttributeValue{
+			":retryAt": &types.AttributeValueMemberN{Value: strconv.FormatInt(retryAt, 10)},
+			":false":   &types.AttributeValueMemberBOOL{Value: false},
+		})
 }
 
 func (s *DynamoDBStore) UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error {

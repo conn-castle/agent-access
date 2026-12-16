@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,43 +27,18 @@ func sessionBlobKey(requestID string, attempt uint32, direction string, seq uint
 	return fmt.Sprintf("blobs/%s/%d/%s/%d", requestID, attempt, direction, seq)
 }
 
-// S3BlobAPI defines the subset of the AWS S3 client used by S3BlobStore.
-type S3BlobAPI interface {
-	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
-	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
-}
-
-var _ S3BlobAPI = (*s3.Client)(nil)
-
 // S3BlobStore implements BlobStore backed by an S3 bucket.
 type S3BlobStore struct {
-	client S3BlobAPI
-	bucket string
-}
-
-var _ BlobStore = (*S3BlobStore)(nil)
-
-// NewS3BlobStore creates an S3BlobStore targeting bucket.
-func NewS3BlobStore(client S3BlobAPI, bucket string) (*S3BlobStore, error) {
-	if client == nil {
-		return nil, errors.New("s3 client is required")
-	}
-	bucket = strings.TrimSpace(bucket)
-	if bucket == "" {
-		return nil, errors.New("s3 bucket name is required")
-	}
-	return &S3BlobStore{
-		client: client,
-		bucket: bucket,
-	}, nil
+	Client *s3.Client
+	Bucket string
 }
 
 func (s *S3BlobStore) Put(ctx context.Context, key string, data []byte) error {
 	if len(data) > protocol.MaxBlobBytes {
 		return fmt.Errorf("blob exceeds %d bytes", protocol.MaxBlobBytes)
 	}
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(s.bucket),
+	_, err := s.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(s.Bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(data),
 		ContentType: aws.String(protocol.ContentTypeProtobuf),
@@ -73,8 +47,8 @@ func (s *S3BlobStore) Put(ctx context.Context, key string, data []byte) error {
 }
 
 func (s *S3BlobStore) Get(ctx context.Context, key string) ([]byte, error) {
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
+	out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
@@ -100,15 +74,13 @@ func (s *S3BlobStore) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 const (
-	defaultMaxMemoryBlobs     = 256
-	defaultMaxMemoryBlobBytes = 64 * 1024 * 1024
+	maxMemoryBlobs     = 256
+	maxMemoryBlobBytes = 64 * 1024 * 1024
 )
 
 // MemoryBlobStore is a bounded in-memory BlobStore for local development and tests.
 type MemoryBlobStore struct {
 	mu         sync.Mutex
-	maxEntries int
-	maxBytes   int
 	totalBytes int
 	order      []string
 	blobs      map[string][]byte
@@ -117,11 +89,7 @@ type MemoryBlobStore struct {
 var _ BlobStore = (*MemoryBlobStore)(nil)
 
 func NewMemoryBlobStore() *MemoryBlobStore {
-	return &MemoryBlobStore{
-		maxEntries: defaultMaxMemoryBlobs,
-		maxBytes:   defaultMaxMemoryBlobBytes,
-		blobs:      make(map[string][]byte),
-	}
+	return &MemoryBlobStore{blobs: make(map[string][]byte)}
 }
 
 func (m *MemoryBlobStore) Put(_ context.Context, key string, data []byte) error {
@@ -138,7 +106,7 @@ func (m *MemoryBlobStore) Put(_ context.Context, key string, data []byte) error 
 	}
 	m.blobs[key] = cp
 	m.totalBytes += len(cp)
-	for (len(m.blobs) > m.maxEntries || m.totalBytes > m.maxBytes) && len(m.order) > 1 {
+	for (len(m.blobs) > maxMemoryBlobs || m.totalBytes > maxMemoryBlobBytes) && len(m.order) > 1 {
 		evict := m.order[0]
 		m.order = m.order[1:]
 		if evict == key {

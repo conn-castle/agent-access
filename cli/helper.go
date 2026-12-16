@@ -1138,16 +1138,18 @@ func serveHostConnection(
 	gapSweep := time.NewTicker(250 * time.Millisecond)
 	defer gapSweep.Stop()
 
-	abortPreCipherAttempt := func(att uint32, event string, cause error) (bool, *hostSocket, error) {
-		logHelperEventFields(requestID, event, cause, fmt.Sprintf("attempt=%d", att))
-		if att > *highestAttempt {
-			*highestAttempt = att
-		}
-		for k := range preCipherBufs {
-			if k <= att {
-				delete(preCipherBufs, k)
+	// Retire attempts monotonically, keeping any buffered frames for newer attempts.
+	retireThrough := func(attempt uint32) {
+		*highestAttempt = max(*highestAttempt, attempt)
+		for att := range preCipherBufs {
+			if att <= attempt {
+				delete(preCipherBufs, att)
 			}
 		}
+	}
+	abortPreCipherAttempt := func(att uint32, event string, cause error) (bool, *hostSocket, error) {
+		logHelperEventFields(requestID, event, cause, fmt.Sprintf("attempt=%d", att))
+		retireThrough(att)
 		return false, nil, fmt.Errorf("abort attempt %d (%s): %w", att, event, cause)
 	}
 
@@ -1200,16 +1202,9 @@ func serveHostConnection(
 				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
 					abortedAtt := item.closed.Attempt
 					if abortedAtt > 0 {
-						if abortedAtt > *highestAttempt {
-							*highestAttempt = abortedAtt
-						}
-						for att := range preCipherBufs {
-							if att <= abortedAtt {
-								delete(preCipherBufs, att)
-							}
-						}
+						retireThrough(abortedAtt)
 					} else {
-						preCipherBufs = make(map[uint32]*SessionReorderBuffer)
+						clear(preCipherBufs)
 					}
 					logHelperEventFields(requestID, "attempt_aborted_idle", nil,
 						fmt.Sprintf("aborted_attempt=%d", abortedAtt),
@@ -1239,7 +1234,9 @@ func serveHostConnection(
 				continue
 			}
 
-			// First ready frame is seq=1 (StartCommand). Resolve blob if needed.
+			// The first ready frame must be StartCommand. Discard this buffer
+			// on validation failure, or transfer it to the running attempt.
+			delete(preCipherBufs, item.attempt)
 			wf, resErr := resolveReorderEntry(connCtx, client, ready[0])
 			buf.ResetGapClock(time.Now())
 			if resErr != nil {
@@ -1247,53 +1244,32 @@ func serveHostConnection(
 			}
 			if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hs.hostNonce) {
 				logHelperEvent(requestID, "session_nonce_mismatch", nil)
-				delete(preCipherBufs, item.attempt)
 				continue
 			}
 
 			sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hs.hostNonce, wf.AppNonce)
 			if err != nil {
 				logHelperEvent(requestID, "session_cipher_init_failed", err)
-				delete(preCipherBufs, item.attempt)
 				continue
 			}
 			frame, err := sessCipher.Open(wf)
 			if err != nil {
 				// Cannot decrypt (forged by relay or wrong key) -> never start command!
 				logHelperEvent(requestID, "decrypt_start_frame_failed", err)
-				delete(preCipherBufs, item.attempt)
 				continue
 			}
 			startCmd := frame.GetStartCommand()
 			if startCmd == nil {
-				delete(preCipherBufs, item.attempt)
 				continue
 			}
 			if !hmac.Equal(startCmd.HostNonce, hs.hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
 				logHelperEvent(requestID, "start_command_nonce_mismatch", nil)
-				delete(preCipherBufs, item.attempt)
 				continue
 			}
 
-			*highestAttempt = wf.Attempt
-			activeBuf := buf
-			initialReady := ready[1:]
-			// Clear stale pre-cipher buffers for this or earlier attempts.
-			for att := range preCipherBufs {
-				if att <= wf.Attempt {
-					delete(preCipherBufs, att)
-				}
-			}
-
-			completed, retiredAtt, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, activeBuf, initialReady, sessCipher, command, startCmd)
-			if retiredAtt > *highestAttempt {
-				*highestAttempt = retiredAtt
-			}
-			for att := range preCipherBufs {
-				if att <= *highestAttempt {
-					delete(preCipherBufs, att)
-				}
-			}
+			retireThrough(wf.Attempt)
+			completed, retiredAtt, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, buf, ready[1:], sessCipher, command, startCmd)
+			retireThrough(retiredAtt)
 			if completed {
 				return true, nil, nil
 			}

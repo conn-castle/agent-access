@@ -10,12 +10,12 @@ import (
 )
 
 const (
-	reorderMaxWindow = 64
+	reorderMaxWindow        = 64
+	reorderBlobFetchTimeout = 15 * time.Second
 )
 
 var (
-	reorderGapTimeout       = 5 * time.Second
-	reorderBlobFetchTimeout = 15 * time.Second
+	reorderGapTimeout = 5 * time.Second
 
 	errReorderWindowExceeded = errors.New("reorder window exceeded")
 	errReorderGapTimeout     = errors.New("reorder gap timeout")
@@ -42,7 +42,6 @@ func (e ReorderEntry) Seq() uint64 {
 // Lambda WebSocket invocations before E2EE decryption (ARCHITECTURE.md §3.5).
 type SessionReorderBuffer struct {
 	nextExpectedSeq uint64
-	maxWindow       uint64
 	pending         map[uint64]ReorderEntry
 	gapSince        time.Time
 }
@@ -50,7 +49,6 @@ type SessionReorderBuffer struct {
 func NewSessionReorderBuffer() *SessionReorderBuffer {
 	return &SessionReorderBuffer{
 		nextExpectedSeq: 1,
-		maxWindow:       reorderMaxWindow,
 		pending:         make(map[uint64]ReorderEntry),
 	}
 }
@@ -68,8 +66,8 @@ func (b *SessionReorderBuffer) Push(entry ReorderEntry, now time.Time) ([]Reorde
 	if _, exists := b.pending[seq]; exists {
 		return nil, nil
 	}
-	if seq >= b.nextExpectedSeq+b.maxWindow {
-		return nil, fmt.Errorf("%w: seq=%d next=%d window=%d", errReorderWindowExceeded, seq, b.nextExpectedSeq, b.maxWindow)
+	if seq >= b.nextExpectedSeq+reorderMaxWindow {
+		return nil, fmt.Errorf("%w: seq=%d next=%d window=%d", errReorderWindowExceeded, seq, b.nextExpectedSeq, reorderMaxWindow)
 	}
 
 	b.pending[seq] = entry
