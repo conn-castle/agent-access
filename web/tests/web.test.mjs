@@ -9,6 +9,7 @@ import { onRequest } from "../functions/lantern/[[path]].ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
 
 function readWebFile(relPath) {
   return fs.readFileSync(path.join(WEB_ROOT, relPath), "utf8");
@@ -620,6 +621,12 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
   }
 });
 
+test("pages verified byte for byte contain no email addresses Cloudflare could rewrite", () => {
+  for (const rel of ["index.html", "docs/index.html"]) {
+    assert.doesNotMatch(readWebFile(rel), EMAIL_PATTERN, `Use an email placeholder in ${rel}`);
+  }
+});
+
 test("web/ satisfies public-repo hygiene rules", () => {
   const files = walkFiles(WEB_ROOT);
   const allowedEmailDomains = new Set(["agent-access.dev", "example.com"]);
@@ -648,7 +655,7 @@ test("web/ satisfies public-repo hygiene rules", () => {
       );
     }
 
-    const emailMatches = content.matchAll(/[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g);
+    const emailMatches = content.matchAll(EMAIL_PATTERN);
     for (const m of emailMatches) {
       const domain = m[1].toLowerCase();
       assert.ok(

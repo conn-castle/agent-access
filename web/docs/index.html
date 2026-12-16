@@ -259,8 +259,8 @@ agent-access wait --timeout 60s "$req_id"</code></pre>
           </p>
           <pre><code>req_id=$(agent-access request \
   --reason "Authenticate Claude CLI using subscription login" \
-  --account "user@example.com" \
-  -- claude auth login --claudeai --email user@example.com)
+  --account "&lt;email&gt;" \
+  -- claude auth login --claudeai --email "&lt;email&gt;")
 
 agent-access wait --timeout 60s "$req_id"</code></pre>
 
