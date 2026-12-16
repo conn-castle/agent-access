@@ -1,4 +1,4 @@
-"""Exercise the delivery entry point offline, including failures after a stable waiter."""
+"""Exercise the delivery entry point offline, including ECS rollout and rollback."""
 import json
 import os
 from pathlib import Path
@@ -35,12 +35,22 @@ aws() {
       {"OutputKey":"DynamoTableName","OutputValue":"table"},{"OutputKey":"EcsClusterName","OutputValue":"cluster"},
       {"OutputKey":"EcsServiceName","OutputValue":"service"}]}]}';;
     'ecs describe-services')
-      task=family:6
-      if [[ -f "$RUNNER_TEMP/updated" && $FAIL != rollback ]]; then task=family:8; fi
-      echo '{"services":[{"desiredCount":1,"runningCount":1,"taskDefinition":"'$task'",
+      task=family:6 state=COMPLETED
+      if [[ -f "$RUNNER_TEMP/updated" ]]; then
+        echo poll >> "$RUNNER_TEMP/calls"
+        case "$FAIL:$(grep -c '^poll$' "$RUNNER_TEMP/calls")" in
+          api:*) echo 'DescribeServices denied' >&2; return 1;;
+          failed:*) task=family:8 state=FAILED;;
+          *:1) ;;  # stale old service
+          *:2|timeout:*) task=family:8 state=IN_PROGRESS;;
+          rollback:*) ;;
+          *) task=family:8;;
+        esac
+      fi
+      echo '{"services":[{"status":"ACTIVE","desiredCount":1,"runningCount":1,"taskDefinition":"'$task'",
         "deploymentConfiguration":{"minimumHealthyPercent":0,"maximumPercent":100,
         "deploymentCircuitBreaker":{"enable":true,"rollback":true}},
-        "deployments":[{"status":"PRIMARY","rolloutState":"COMPLETED","taskDefinition":"'$task'"}]}]}';;
+        "deployments":[{"status":"PRIMARY","rolloutState":"'$state'","taskDefinition":"'$task'"}]}]}';;
     'ecs describe-task-definition') [[ $4 == family:6 ]] && echo "$TASK";;
     'ecr get-login-password') ;;
     'ecs register-task-definition')
@@ -54,7 +64,6 @@ aws() {
       else echo '{"Count":0}'; fi;;
     'ecs update-service') [[ "$*" == 'ecs update-service --cluster cluster --service service --task-definition family:8' ]] &&
       touch "$RUNNER_TEMP/updated";;
-    'ecs wait') [[ $3 == services-stable ]];;
     *) exit 1;;
   esac
 }
@@ -96,7 +105,7 @@ class Relay(unittest.TestCase):
                     "containerDefinitions": [{"name": "RelayContainer", "image": IMAGE + "d" * 64 if revision else "legacy",
                                               "environment": [dict(name=k, value=v) for k, v in env.items()],
                                               "secrets": [{"name": "key", "valueFrom": "reference"}]}]}
-            result = subprocess.run(["bash", "-c", STUBS, "offline", str(SCRIPT)], capture_output=True, text=True,
+            result = subprocess.run(["bash", "-c", STUBS, "offline", str(SCRIPT)], capture_output=True, text=True, timeout=30,
                 env=dict(PATH=os.environ["PATH"], RUNNER_TEMP=tmp, GITHUB_REF="refs/heads/main",
                          GITHUB_REPOSITORY="conn-castle/agent-access", GITHUB_REPOSITORY_OWNER_ID="1",
                          GITHUB_REPOSITORY_ID="2", GITHUB_SHA=SHA, GITHUB_JOB="relay", GITHUB_RUN_ID="3",
@@ -111,8 +120,12 @@ class Relay(unittest.TestCase):
                 self.assertIn({"trust": "exact immutable repository and relay environment OIDC trust",
                                "unknown": "Unrecognized live relay", "inactive": "Expected an ACTIVE task definition",
                                "table": "Relay table differs from stack", "partial": "Incomplete relay scan",
+                               "api": "DescribeServices denied", "failed": "Relay rollout failed",
+                               "timeout": "Timed out waiting for relay rollout",
                                "rollback": "ECS did not retain the requested task revision"}[fail], result.stderr)
-                self.assertEqual("ecs update-service" in calls, fail == "rollback")
+                self.assertEqual("ecs update-service" in calls, fail in ("api", "failed", "timeout", "rollback"))
+                if fail in ("api", "failed"):
+                    self.assertEqual(calls.count("poll"), 1)
                 if fail == "inactive":
                     self.assertNotIn("ecs register-task-definition", calls)
                 return
@@ -123,7 +136,7 @@ class Relay(unittest.TestCase):
                 self.assertNotIn("ecs update", calls)
                 return
             self.assertEqual(calls.split("ecs update-service")[0].count("dynamodb scan"), 4)
-            self.assertIn("ecs wait services-stable", calls)
+            self.assertEqual(calls.count("poll"), 3)  # stale, IN_PROGRESS, COMPLETED
             self.assertEqual("ecr get-login-password" in calls, revision != SHA)
             registered = json.loads((root / "registered").read_text())
             container, = registered.pop("containerDefinitions")
@@ -149,4 +162,7 @@ class Relay(unittest.TestCase):
         self.deploy(fail="inactive")
         self.deploy(fail="table")
         self.deploy(fail="partial")
+        self.deploy(fail="api")
+        self.deploy(fail="failed")
+        self.deploy(fail="timeout")
         self.deploy(fail="rollback")

@@ -35,12 +35,17 @@ service=$(jq -er .EcsServiceName <<<"$outputs")
 
 stable_task() {
   aws ecs describe-services --cluster "$cluster" --services "$service" |
-    jq -er 'select(.services|length==1) | .services[0] |
-      select(.desiredCount==1 and .runningCount==1 and (.deployments|length)==1 and
-        .deployments[0].rolloutState=="COMPLETED" and .deployments[0].status=="PRIMARY" and
-        .deployments[0].taskDefinition==.taskDefinition and .deploymentConfiguration.minimumHealthyPercent==0 and
+    jq -er --arg target "${1:-}" '
+      select((.failures|length)==0 and (.services|length)==1) | .services[0] |
+      select(.status=="ACTIVE" and .desiredCount==1 and .deploymentConfiguration.minimumHealthyPercent==0 and
         .deploymentConfiguration.maximumPercent==100 and .deploymentConfiguration.deploymentCircuitBreaker.rollback==true
-        and .deploymentConfiguration.deploymentCircuitBreaker.enable==true) | .taskDefinition | strings' ||
+        and .deploymentConfiguration.deploymentCircuitBreaker.enable==true) |
+      if any(.deployments[]; .taskDefinition==$target and .rolloutState=="FAILED") then error("Relay rollout failed")
+      elif .runningCount==1 and (.deployments|length)==1 and .deployments[0].rolloutState=="COMPLETED"
+        and .deployments[0].status=="PRIMARY" and .deployments[0].taskDefinition==.taskDefinition
+        then .taskDefinition | strings
+      elif $target!="" then "pending"
+      else empty end' ||
     { echo 'Expected one stable relay task with rollback enabled' >&2; return 1; }
 }
 previous=$(stable_task)
@@ -133,10 +138,19 @@ if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
   [[ "$(stack)" == "$outputs" && "$(stable_task)" == "$previous" ]] ||
     { echo 'Stack or service changed during delivery' >&2; exit 1; }
   aws ecs update-service --cluster "$cluster" --service "$service" --task-definition "$expected" >/dev/null
-  aws ecs wait services-stable --cluster "$cluster" --services "$service"
+  # Task counts can settle before ALB health checks complete. Allow briefly stale reads
+  # of the old revision after UpdateService, but never accept it as a successful rollout.
+  for attempt in {1..60}; do
+    observed=$(stable_task "$expected")
+    [[ "$observed" == "$expected" ]] && break
+    if [[ "$observed" != pending && ( "$observed" != "$previous" || $attempt -gt 3 ) ]]; then break; fi
+    if ((attempt == 60)); then echo 'Timed out waiting for relay rollout' >&2; exit 1; fi
+    sleep 10
+  done
+else
+  observed=$(stable_task)
 fi
-# A successful waiter can also mean ECS rolled back.
-[[ "$(stack)" == "$outputs" && "$(stable_task)" == "$expected" ]] ||
+[[ "$(stack)" == "$outputs" && "$observed" == "$expected" ]] ||
   { echo 'Stack changed or ECS did not retain the requested task revision' >&2; exit 1; }
 curl -fsS "$url/healthz" | grep -qx ok
 curl -fsS "$url/v1/cli/version" | jq -e --arg sha "$GITHUB_SHA" --arg min "$MIN_CLI_VERSION" \
