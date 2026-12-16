@@ -4224,4 +4224,45 @@ func TestEvaluateRequestErrorPropagationAndMacGraceRaceOrdering(t *testing.T) {
 			t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on host after device revocation, got %+v err=%v", hostAbort2, err)
 		}
 	})
+
+	t.Run("memory_blob_store_overwrites_remain_evictable_within_byte_cap", func(t *testing.T) {
+		bs := NewMemoryBlobStore()
+		oneMiB := bytes.Repeat([]byte{0x11}, 1024*1024)
+		twoHalfMiB := bytes.Repeat([]byte{0x22}, protocol.MaxBlobBytes)
+
+		// Fill to the 64 MiB cap with 64 x 1 MiB blobs.
+		for i := 0; i < 64; i++ {
+			if err := bs.Put(ctx, fmt.Sprintf("k-%02d", i), oneMiB); err != nil {
+				t.Fatalf("initial put %d: %v", i, err)
+			}
+		}
+		// Repeatedly overwrite older keys with larger 2.5 MiB blobs: previously skipping
+		// evict==key dropped overwritten keys from m.order and blew past maxMemoryBlobBytes.
+		for i := 0; i < 32; i++ {
+			key := fmt.Sprintf("k-%02d", i)
+			if err := bs.Put(ctx, key, twoHalfMiB); err != nil {
+				t.Fatalf("overwrite put %d: %v", i, err)
+			}
+			bs.mu.Lock()
+			total := bs.totalBytes
+			blobCount := len(bs.blobs)
+			orderCount := len(bs.order)
+			bs.mu.Unlock()
+			if total > maxMemoryBlobBytes {
+				t.Fatalf("after overwrite %d: totalBytes %d exceeded cap %d", i, total, maxMemoryBlobBytes)
+			}
+			if blobCount != orderCount {
+				t.Fatalf("after overwrite %d: blobs (%d) != eviction queue (%d)", i, blobCount, orderCount)
+			}
+		}
+		// Earliest overwritten keys must have been evicted by later 2.5 MiB overwrites.
+		if _, err := bs.Get(ctx, "k-00"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected earliest overwritten key k-00 to be evicted, got err=%v", err)
+		}
+		// Most recently overwritten key must still be present with its new payload.
+		got, err := bs.Get(ctx, "k-31")
+		if err != nil || len(got) != len(twoHalfMiB) {
+			t.Fatalf("expected latest overwritten key k-31 intact, len=%d err=%v", len(got), err)
+		}
+	})
 }

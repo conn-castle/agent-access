@@ -101,17 +101,19 @@ func (m *MemoryBlobStore) Put(_ context.Context, key string, data []byte) error 
 	defer m.mu.Unlock()
 	if old, exists := m.blobs[key]; exists {
 		m.totalBytes -= len(old)
-	} else {
-		m.order = append(m.order, key)
+		for i, k := range m.order {
+			if k == key {
+				m.order = append(m.order[:i], m.order[i+1:]...)
+				break
+			}
+		}
 	}
+	m.order = append(m.order, key)
 	m.blobs[key] = cp
 	m.totalBytes += len(cp)
 	for (len(m.blobs) > maxMemoryBlobs || m.totalBytes > maxMemoryBlobBytes) && len(m.order) > 1 {
 		evict := m.order[0]
 		m.order = m.order[1:]
-		if evict == key {
-			continue
-		}
 		if b, ok := m.blobs[evict]; ok {
 			m.totalBytes -= len(b)
 			delete(m.blobs, evict)

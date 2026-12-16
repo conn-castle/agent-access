@@ -523,12 +523,17 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 		t.Fatal("expected backward clock jump to mint fresh JWT")
 	}
 
-	// 3. Transient transport error (e.g. stale HTTP/2 EOF) retries once and succeeds.
-	var rtAttempts int
+	// 3. Transient transport error (e.g. stale HTTP/2 EOF) retries once and reuses cached JWT (no forced refresh).
+	var rtMu sync.Mutex
+	var rtAuths []string
+	rtStore := NewMemoryStore()
 	rtClient := &http.Client{
-		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			rtAttempts++
-			if rtAttempts == 1 {
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rtMu.Lock()
+			rtAuths = append(rtAuths, r.Header.Get("authorization"))
+			attempt := len(rtAuths)
+			rtMu.Unlock()
+			if attempt == 1 {
 				return nil, io.ErrUnexpectedEOF
 			}
 			return &http.Response{
@@ -545,13 +550,17 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 		PrivateKeyPEM: esPEM,
 		HTTPClient:    rtClient,
 		Clock:         clk,
+		JWTStore:      rtStore,
 	})
 	if err != nil {
 		t.Fatalf("NewAPNsNotifier rt: %v", err)
 	}
 	rtNotifier.NotifyMobilePush(context.Background(), "user-1", "req-eof-retry", devs)
-	if rtAttempts != 2 {
-		t.Fatalf("expected 2 transport attempts (1 transient EOF + 1 successful retry), got %d", rtAttempts)
+	if len(rtAuths) != 2 {
+		t.Fatalf("expected 2 transport attempts (1 transient EOF + 1 successful retry), got %d", len(rtAuths))
+	}
+	if rtAuths[0] != rtAuths[1] {
+		t.Fatalf("expected transport retry to reuse cached JWT, got %q then %q", rtAuths[0], rtAuths[1])
 	}
 }
 
@@ -615,6 +624,106 @@ func TestAPNsNotifier_SharedJWTStoreAdoptionAndAgeCheck(t *testing.T) {
 	}
 	if got[1] == got[2] {
 		t.Fatal("expected instance C to rotate JWT once shared token reached 40m age")
+	}
+}
+
+func TestAPNsNotifier_InvalidProviderTokenRotatesSharedCacheAfterMinAge(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	_, esPEM := generateTestES256PEM(t)
+	store := NewMemoryStore()
+
+	var mu sync.Mutex
+	var authHeaders []string
+	rejectFirstToken := ""
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("authorization")
+		mu.Lock()
+		authHeaders = append(authHeaders, auth)
+		reject := rejectFirstToken
+		mu.Unlock()
+		if reject != "" && auth == reject {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	makeNotifier := func() *APNsNotifier {
+		n, err := NewAPNsNotifier(APNsConfig{
+			Topic:            "com.conncastle.agentaccess",
+			TeamID:           "TEAM123456",
+			KeyID:            "APNSKEY123",
+			PrivateKeyPEM:    esPEM,
+			EndpointOverride: ts.URL,
+			TLSClientConfig:  testTLSConfigForServer(t, ts),
+			Clock:            clk,
+			JWTStore:         store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-invalid-shared"}}
+	n := makeNotifier()
+	// 1. Initial push mints and stores T1 in shared cache.
+	res1 := n.NotifyMobilePush(context.Background(), "user-1", "req-1", devs)
+	if res1.Sent != 1 {
+		t.Fatalf("expected initial send to succeed, got %+v", res1)
+	}
+	mu.Lock()
+	rejectFirstToken = authHeaders[0]
+	mu.Unlock()
+
+	// 2. Before 20m minAPNsTokenTTL, InvalidProviderToken does NOT rotate T1 (protects against TooManyProviderTokenUpdates).
+	clk.Advance(10 * time.Minute)
+	res2 := n.NotifyMobilePush(context.Background(), "user-1", "req-2", devs)
+	if res2.TransientErr != 1 {
+		t.Fatalf("expected InvalidProviderToken transient error, got %+v", res2)
+	}
+	res3 := n.NotifyMobilePush(context.Background(), "user-1", "req-3", devs)
+	if res3.TransientErr != 1 {
+		t.Fatalf("expected T1 still reused under 20m min age, got %+v", res3)
+	}
+
+	// 3. Past 20m minAPNsTokenTTL (still < 40m tokenTTL), InvalidProviderToken invalidates T1;
+	// next push MUST NOT re-adopt rejected T1 from shared store and must conditionally replace it with T2!
+	clk.Advance(11 * time.Minute) // total age 21m
+	res4 := n.NotifyMobilePush(context.Background(), "user-1", "req-4", devs)
+	if res4.TransientErr != 1 {
+		t.Fatalf("expected InvalidProviderToken at 21m, got %+v", res4)
+	}
+	res5 := n.NotifyMobilePush(context.Background(), "user-1", "req-5", devs)
+	if res5.Sent != 1 || res5.TransientErr != 0 {
+		t.Fatalf("expected next push after 21m InvalidProviderToken to rotate shared JWT and succeed, got %+v", res5)
+	}
+
+	// Cold instance B now adopts rotated T2 from shared store (never T1).
+	nB := makeNotifier()
+	res6 := nB.NotifyMobilePush(context.Background(), "user-1", "req-6", devs)
+	if res6.Sent != 1 {
+		t.Fatalf("expected cold instance to adopt rotated shared T2, got %+v", res6)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("expected 6 APNs attempts, got %d", len(got))
+	}
+	if got[0] != got[1] || got[1] != got[2] || got[2] != got[3] {
+		t.Fatalf("expected T1 reused through age 21m rejection, got %v", got[:4])
+	}
+	if got[4] == got[0] {
+		t.Fatal("expected rotated T2 after InvalidProviderToken past 20m, not re-adopted T1 from shared store")
+	}
+	if got[5] != got[4] {
+		t.Fatal("expected cold instance to adopt rotated T2 from shared store")
 	}
 }
 

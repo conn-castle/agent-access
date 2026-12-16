@@ -98,9 +98,10 @@ type APNsNotifier struct {
 	jwtStore       APNsJWTStore
 	onUnregistered func(ctx context.Context, userID, deviceID, sentToken string, apnsGen uint64, apns410TimestampMs int64)
 
-	jwtMu       sync.Mutex
-	cachedJWT   string
-	jwtIssuedAt time.Time
+	jwtMu          sync.Mutex
+	cachedJWT      string
+	jwtIssuedAt    time.Time
+	invalidatedJWT string
 }
 
 var _ Notifier = (*APNsNotifier)(nil)
@@ -338,8 +339,10 @@ func (n *APNsNotifier) sendPush(
 	}
 
 	reqURL := n.endpoint + "/3/device/" + url.PathEscape(target.token)
+	forceRefresh := false
 	for attempt := 0; attempt < 2; attempt++ {
-		jwtToken, err := n.providerJWT(ctx, attempt > 0)
+		jwtToken, err := n.providerJWT(ctx, forceRefresh)
+		forceRefresh = false
 		if err != nil {
 			return apnsErrTransient, err
 		}
@@ -397,6 +400,7 @@ func (n *APNsNotifier) sendPush(
 		case resp.StatusCode == http.StatusForbidden && reason == "ExpiredProviderToken":
 			n.invalidateJWT(jwtToken, 0)
 			if attempt == 0 && ctx.Err() == nil {
+				forceRefresh = true
 				continue
 			}
 		case resp.StatusCode == http.StatusForbidden && reason == "InvalidProviderToken":
@@ -433,9 +437,10 @@ func (n *APNsNotifier) providerJWT(ctx context.Context, forceRefresh bool) (stri
 		}
 		if err == nil && shared != nil && shared.JWT != "" {
 			prevIssuedAt = shared.IssuedAt
-			if !forceRefresh && n.isFresh(shared.IssuedAt, now) {
+			if !forceRefresh && shared.JWT != n.invalidatedJWT && n.isFresh(shared.IssuedAt, now) {
 				n.cachedJWT = shared.JWT
 				n.jwtIssuedAt = shared.IssuedAt
+				n.invalidatedJWT = ""
 				return shared.JWT, nil
 			}
 		}
@@ -473,17 +478,19 @@ func (n *APNsNotifier) providerJWT(ctx context.Context, forceRefresh bool) (stri
 			if getErr != nil {
 				return "", fmt.Errorf("reread shared apns jwt winner: %w", getErr)
 			}
-			if winner == nil || winner.JWT == "" || !n.isFresh(winner.IssuedAt, now) {
+			if winner == nil || winner.JWT == "" || winner.JWT == n.invalidatedJWT || !n.isFresh(winner.IssuedAt, now) {
 				return "", errors.New("shared apns jwt winner unavailable or stale")
 			}
 			n.cachedJWT = winner.JWT
 			n.jwtIssuedAt = winner.IssuedAt
+			n.invalidatedJWT = ""
 			return winner.JWT, nil
 		}
 	}
 
 	n.cachedJWT = tok
 	n.jwtIssuedAt = now
+	n.invalidatedJWT = ""
 	return tok, nil
 }
 
@@ -499,6 +506,7 @@ func (n *APNsNotifier) invalidateJWT(sentJWT string, minAge time.Duration) {
 	}
 	n.cachedJWT = ""
 	n.jwtIssuedAt = time.Time{}
+	n.invalidatedJWT = sentJWT
 }
 
 func apnsCollapseID(requestID string) string {

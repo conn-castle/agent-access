@@ -1664,4 +1664,104 @@ func TestEndToEndHostAbortOrderingWithLocalGatewayInterceptor(t *testing.T) {
 		}
 		waitForHelperCompletion(t, helperDone)
 	})
+
+	t.Run("newer_attempt_start_command_before_abort_supersedes_and_launches", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayWithStore(t, store)
+
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-supersede",
+			[]string{"/bin/sh", "-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+		)
+
+		// Hold ATTEMPT_ABORTED(1) so attempt 1 is still actively running in runPTYAttempt
+		// when attempt 2 sends StartCommand(2) and StdinInput(2).
+		delayedAbort1 := make(chan func() error, 1)
+		var holdOnce sync.Once
+		srv.LocalGateway().SetPostInterceptor(func(_ string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err != nil {
+				return next(payload)
+			}
+			if closed := frame.GetSocketClosed(); closed != nil &&
+				closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED && closed.Attempt == 1 {
+				held := false
+				holdOnce.Do(func() {
+					held = true
+					payloadCopy := append([]byte(nil), payload...)
+					delayedAbort1 <- func() error { return next(payloadCopy) }
+				})
+				if held {
+					return nil
+				}
+			}
+			return next(payload)
+		})
+
+		helperDone := startInProcessHelper(t, cfg, reqID)
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1 starts and blocks waiting for stdin.
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		cipher1 := sendStartCommand(t, ctx, appWS1, reqID, att1, hostKey, hostNonce1)
+		var out1 strings.Builder
+		for !strings.Contains(out1.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS1, cipher1)
+			if to := f.GetTerminalOutput(); to != nil {
+				out1.Write(to.Data)
+			}
+		}
+		// Disconnect app 1 -> relay releases attempt 1, interceptor holds ATTEMPT_ABORTED(1).
+		_ = appWS1.CloseNow()
+		var deliverDelayedAbort1 func() error
+		select {
+		case deliverDelayedAbort1 = <-delayedAbort1:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ATTEMPT_ABORTED(1) to be held")
+		}
+
+		// Before ATTEMPT_ABORTED(1) reaches the helper, app 2 acquires attempt 2 and sends StartCommand(2).
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		cipher2 := sendStartCommand(t, ctx, appWS2, reqID, att2, hostKey, hostNonce2)
+		var out2 strings.Builder
+		for !strings.Contains(out2.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+		}
+
+		// Delivering the delayed ATTEMPT_ABORTED(1) now must also not interrupt attempt 2.
+		if err := deliverDelayedAbort1(); err != nil {
+			t.Fatalf("deliver delayed ATTEMPT_ABORTED(1): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("attempt-2-ok\n")}},
+		})
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("attempt 2 failed after superseding attempt 1: exit=%d err=%q out=%q", ex.ExitCode, ex.ErrorMessage, out2.String())
+				}
+				break
+			}
+		}
+		if !strings.Contains(out2.String(), "GOT:attempt-2-ok") {
+			t.Fatalf("expected GOT:attempt-2-ok on attempt 2, got %q", out2.String())
+		}
+		waitForHelperCompletion(t, helperDone)
+	})
 }

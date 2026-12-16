@@ -1135,6 +1135,7 @@ func serveHostConnection(
 	}
 
 	preCipherBufs := make(map[uint32]*SessionReorderBuffer)
+	var pendingItems []wsReadItem
 	gapSweep := time.NewTicker(250 * time.Millisecond)
 	defer gapSweep.Stop()
 
@@ -1154,7 +1155,7 @@ func serveHostConnection(
 	}
 
 	for {
-		if proactiveDue && len(preCipherBufs) == 0 {
+		if proactiveDue && len(preCipherBufs) == 0 && len(pendingItems) == 0 {
 			newHS, isTerm, swapErr := tryProactiveSwap()
 			if isTerm {
 				return true, nil, nil
@@ -1171,117 +1172,128 @@ func serveHostConnection(
 			}
 		}
 
-		select {
-		case <-connCtx.Done():
-			return false, nil, connCtx.Err()
-
-		case <-proactiveCh:
-			proactiveDue = true
-			continue
-
-		case now := <-gapSweep.C:
-			for att, buf := range preCipherBufs {
-				if buf.HasGap() && now.Sub(buf.GapSince()) >= reorderGapTimeout {
-					return abortPreCipherAttempt(att, "pre_cipher_reorder_gap_timeout", errReorderGapTimeout)
-				}
-			}
-			continue
-
-		case item, ok := <-inbound:
-			if !ok {
-				return false, nil, nil
-			}
-			if item.err != nil {
-				return false, nil, item.err
-			}
-			if item.closed != nil {
-				switch item.closed.Reason {
-				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
-					pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
-					return false, nil, &socketClosedError{Reason: item.closed.Reason, Detail: item.closed.Detail}
-				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
-					abortedAtt := item.closed.Attempt
-					if abortedAtt > 0 {
-						retireThrough(abortedAtt)
-					} else {
-						clear(preCipherBufs)
-					}
-					logHelperEventFields(requestID, "attempt_aborted_idle", nil,
-						fmt.Sprintf("aborted_attempt=%d", abortedAtt),
-						fmt.Sprintf("highest_attempt=%d", *highestAttempt),
-					)
-					continue
-				default:
-					continue
-				}
-			}
-
-			if item.attempt <= *highestAttempt {
-				logHelperEvent(requestID, "attempt_replay_rejected", nil)
-				continue
-			}
-
-			buf := preCipherBufs[item.attempt]
-			if buf == nil {
-				buf = NewSessionReorderBuffer()
-				preCipherBufs[item.attempt] = buf
-			}
-			ready, pushErr := buf.Push(item.entry, time.Now())
-			if pushErr != nil {
-				return abortPreCipherAttempt(item.attempt, "pre_cipher_reorder_failed", pushErr)
-			}
-			if len(ready) == 0 {
-				continue
-			}
-
-			// The first ready frame must be StartCommand. Discard this buffer
-			// on validation failure, or transfer it to the running attempt.
-			delete(preCipherBufs, item.attempt)
-			wf, resErr := resolveReorderEntry(connCtx, client, ready[0])
-			buf.ResetGapClock(time.Now())
-			if resErr != nil {
-				return abortPreCipherAttempt(item.attempt, "start_blob_fetch_failed", resErr)
-			}
-			if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hs.hostNonce) {
-				logHelperEvent(requestID, "session_nonce_mismatch", nil)
-				continue
-			}
-
-			sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hs.hostNonce, wf.AppNonce)
-			if err != nil {
-				logHelperEvent(requestID, "session_cipher_init_failed", err)
-				continue
-			}
-			frame, err := sessCipher.Open(wf)
-			if err != nil {
-				// Cannot decrypt (forged by relay or wrong key) -> never start command!
-				logHelperEvent(requestID, "decrypt_start_frame_failed", err)
-				continue
-			}
-			startCmd := frame.GetStartCommand()
-			if startCmd == nil {
-				continue
-			}
-			if !hmac.Equal(startCmd.HostNonce, hs.hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
-				logHelperEvent(requestID, "start_command_nonce_mismatch", nil)
-				continue
-			}
-
-			retireThrough(wf.Attempt)
-			completed, retiredAtt, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, buf, ready[1:], sessCipher, command, startCmd)
-			retireThrough(retiredAtt)
-			if completed {
-				return true, nil, nil
-			}
-			if readErr != nil {
-				return false, nil, readErr
-			}
-			// Check if proactive reconnect fired while this attempt was attached.
+		var item wsReadItem
+		if len(pendingItems) > 0 {
+			item = pendingItems[0]
+			pendingItems = pendingItems[1:]
+		} else {
 			select {
+			case <-connCtx.Done():
+				return false, nil, connCtx.Err()
+
 			case <-proactiveCh:
 				proactiveDue = true
-			default:
+				continue
+
+			case now := <-gapSweep.C:
+				for att, buf := range preCipherBufs {
+					if buf.HasGap() && now.Sub(buf.GapSince()) >= reorderGapTimeout {
+						return abortPreCipherAttempt(att, "pre_cipher_reorder_gap_timeout", errReorderGapTimeout)
+					}
+				}
+				continue
+
+			case nextItem, ok := <-inbound:
+				if !ok {
+					return false, nil, nil
+				}
+				item = nextItem
 			}
+		}
+
+		if item.err != nil {
+			return false, nil, item.err
+		}
+		if item.closed != nil {
+			switch item.closed.Reason {
+			case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
+				pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+				return false, nil, &socketClosedError{Reason: item.closed.Reason, Detail: item.closed.Detail}
+			case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+				abortedAtt := item.closed.Attempt
+				if abortedAtt > 0 {
+					retireThrough(abortedAtt)
+				} else {
+					clear(preCipherBufs)
+				}
+				logHelperEventFields(requestID, "attempt_aborted_idle", nil,
+					fmt.Sprintf("aborted_attempt=%d", abortedAtt),
+					fmt.Sprintf("highest_attempt=%d", *highestAttempt),
+				)
+				continue
+			default:
+				continue
+			}
+		}
+
+		if item.attempt <= *highestAttempt {
+			logHelperEvent(requestID, "attempt_replay_rejected", nil)
+			continue
+		}
+
+		buf := preCipherBufs[item.attempt]
+		if buf == nil {
+			buf = NewSessionReorderBuffer()
+			preCipherBufs[item.attempt] = buf
+		}
+		ready, pushErr := buf.Push(item.entry, time.Now())
+		if pushErr != nil {
+			return abortPreCipherAttempt(item.attempt, "pre_cipher_reorder_failed", pushErr)
+		}
+		if len(ready) == 0 {
+			continue
+		}
+
+		// The first ready frame must be StartCommand. Discard this buffer
+		// on validation failure, or transfer it to the running attempt.
+		delete(preCipherBufs, item.attempt)
+		wf, resErr := resolveReorderEntry(connCtx, client, ready[0])
+		buf.ResetGapClock(time.Now())
+		if resErr != nil {
+			return abortPreCipherAttempt(item.attempt, "start_blob_fetch_failed", resErr)
+		}
+		if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hs.hostNonce) {
+			logHelperEvent(requestID, "session_nonce_mismatch", nil)
+			continue
+		}
+
+		sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hs.hostNonce, wf.AppNonce)
+		if err != nil {
+			logHelperEvent(requestID, "session_cipher_init_failed", err)
+			continue
+		}
+		frame, err := sessCipher.Open(wf)
+		if err != nil {
+			// Cannot decrypt (forged by relay or wrong key) -> never start command!
+			logHelperEvent(requestID, "decrypt_start_frame_failed", err)
+			continue
+		}
+		startCmd := frame.GetStartCommand()
+		if startCmd == nil {
+			continue
+		}
+		if !hmac.Equal(startCmd.HostNonce, hs.hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
+			logHelperEvent(requestID, "start_command_nonce_mismatch", nil)
+			continue
+		}
+
+		retireThrough(wf.Attempt)
+		completed, retiredAtt, deferred, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, buf, ready[1:], sessCipher, command, startCmd)
+		retireThrough(retiredAtt)
+		if len(deferred) > 0 {
+			pendingItems = append(deferred, pendingItems...)
+		}
+		if completed {
+			return true, nil, nil
+		}
+		if readErr != nil {
+			return false, nil, readErr
+		}
+		// Check if proactive reconnect fired while this attempt was attached.
+		select {
+		case <-proactiveCh:
+			proactiveDue = true
+		default:
 		}
 	}
 }
@@ -1298,7 +1310,7 @@ func runPTYAttempt(
 	sessCipher *e2ee.SessionCipher,
 	command []string,
 	startCmd *pb.StartCommand,
-) (completed bool, retiredAttempt uint32, connErr error) {
+) (completed bool, retiredAttempt uint32, deferredItems []wsReadItem, connErr error) {
 	retiredAttempt = attempt
 	attemptStartedAt := time.Now()
 	var terminalBytes atomic.Uint64
@@ -1355,7 +1367,7 @@ func runPTYAttempt(
 		sendMu.Lock()
 		defer sendMu.Unlock()
 		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, err.Error(), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
-		return comp, attempt, cErr
+		return comp, attempt, nil, cErr
 	}
 	defer shim.Close()
 
@@ -1382,7 +1394,7 @@ func runPTYAttempt(
 		sendMu.Lock()
 		defer sendMu.Unlock()
 		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, fmt.Sprintf("start command: %v", err), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
-		return comp, attempt, cErr
+		return comp, attempt, nil, cErr
 	}
 	defer ptmx.Close()
 
@@ -1564,6 +1576,7 @@ func runPTYAttempt(
 	// 3. Dispatch inbound app frames (through SessionReorderBuffer + head-of-line blob fetch) while command runs.
 	var readErrMu sync.Mutex
 	var wsReadErr error
+	var deferred []wsReadItem
 	var inboundWG sync.WaitGroup
 	inboundWG.Add(1)
 	go func() {
@@ -1707,8 +1720,22 @@ func runPTYAttempt(
 						return
 					}
 				}
-				if item.attempt != attempt {
+				if item.attempt < attempt {
 					continue
+				}
+				if item.attempt > attempt {
+					// A newer attempt already started on the relay (e.g., after lease expiry
+					// before ATTEMPT_ABORTED(attempt) reached this helper). Preserve the frame
+					// for the outer pre-cipher loop and terminate this superseded attempt.
+					logHelperEventFields(requestID, "attempt_superseded_by_newer_frame", nil,
+						fmt.Sprintf("active_attempt=%d", attempt),
+						fmt.Sprintf("newer_attempt=%d", item.attempt),
+					)
+					readErrMu.Lock()
+					deferred = append(deferred, item)
+					readErrMu.Unlock()
+					killChildGroup()
+					return
 				}
 				ready, pushErr := attemptBuf.Push(item.entry, time.Now())
 				if pushErr != nil {
@@ -1776,6 +1803,7 @@ func runPTYAttempt(
 
 	readErrMu.Lock()
 	rErr := wsReadErr
+	deferredOut := deferred
 	readErrMu.Unlock()
 
 	exitCode := 0
@@ -1807,7 +1835,7 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=aborted",
 		)
-		return false, highestAbortedAttempt.Load(), rErr
+		return false, highestAbortedAttempt.Load(), deferredOut, rErr
 	}
 	sendMu.Lock()
 	confirmedCompleted, confirmErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, int32(exitCode), errMsg, outcome)
@@ -1823,7 +1851,7 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=completed",
 		)
-		return confirmedCompleted, highestAbortedAttempt.Load(), confirmErr
+		return confirmedCompleted, highestAbortedAttempt.Load(), deferredOut, confirmErr
 	}
 	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), confirmErr,
 		fmt.Sprintf("attempt=%d", attempt),
@@ -1835,5 +1863,5 @@ func runPTYAttempt(
 		fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 		"outcome=failed",
 	)
-	return confirmedCompleted, highestAbortedAttempt.Load(), confirmErr
+	return confirmedCompleted, highestAbortedAttempt.Load(), deferredOut, confirmErr
 }
