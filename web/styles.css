@@ -256,6 +256,12 @@ pre code {
   border-bottom: 1px solid var(--border);
 }
 
+@media (min-width: 801px) {
+  .hero {
+    padding-top: clamp(2.5rem, 4.2vw, 4.5rem);
+  }
+}
+
 .hero::before {
   content: "";
   position: absolute;
@@ -289,13 +295,25 @@ pre code {
   text-wrap: balance;
 }
 
+.hero .app-download {
+  display: block;
+  width: fit-content;
+  margin: 1.65rem auto 0;
+}
+
+.app-download img {
+  display: block;
+  width: auto;
+  height: 54px;
+}
+
 strong {
   font-weight: 610;
   color: var(--fg);
 }
 
 .handoff {
-  margin: clamp(2.75rem, 4.5vw, 4.5rem) auto 0;
+  margin: clamp(2.25rem, 3.2vw, 3rem) auto 0;
   display: grid;
   grid-template-columns: 46% 15% 39%;
   align-items: center;
@@ -630,9 +648,17 @@ strong {
     max-width: 28rem;
   }
 
+  .hero .app-download {
+    margin-top: 1.45rem;
+  }
+
+  .app-download img {
+    height: 50px;
+  }
+
   .handoff {
     grid-template-columns: minmax(0, 1fr);
-    margin-top: 1.75rem;
+    margin-top: 1.9rem;
     justify-items: center;
     max-width: 28rem;
   }
