@@ -2,9 +2,12 @@
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import apple
 import plan
@@ -167,6 +170,16 @@ class Planner(unittest.TestCase):
 
 
 class Apple(unittest.TestCase):
+    def test_api_http_error_redacts_resource_id_and_query(self):
+        path = "builds/sample-build/buildBetaDetail?cursor=sample-page"
+        body = BytesIO(b'{"errors":[{"code":"FORBIDDEN"},{"code":"NOT_AUTHORIZED"}]}')
+        error = HTTPError(path, 403, "Forbidden", {}, body)
+        with patch.dict("sys.modules", jwt=Mock(encode=Mock(return_value="offline"))), \
+             patch.object(apple, "urlopen", side_effect=error), self.assertRaises(RuntimeError) as raised:
+            apple.api(path)
+        self.assertEqual(str(raised.exception),
+                         "ASC GET builds/{id}/buildBetaDetail: 403 ['FORBIDDEN', 'NOT_AUTHORIZED']")
+
     def test_one_platform_or_mismatched_build_never_activates(self):
         with patch.dict(os.environ, FIRST_READERS="ios,mac"):
             for ios, mac, expected in [(None, "mac", False), ("ios", None, False),
@@ -223,13 +236,41 @@ class Apple(unittest.TestCase):
              patch.object(apple, "receipts", side_effect=[["delivery/IOS/9-0.2.0-candidate"], [], []]), \
              patch.object(apple, "qualify", return_value="qualified"), patch("builtins.print") as output, \
              patch.object(apple, "prepare_review", return_value=("IOS", "0.2.0", "review")) as prepare:
-            apple.deliver_platforms("app", "group", dict(IOS=False, MAC_OS=True), True, True)
+            apple.deliver_platforms("app", "group", dict(first=False, IOS=False, MAC_OS=True), True, True)
             prepare.assert_called_once_with("app", "IOS", [], "0.2.0", "qualified")
             submit.assert_called_once_with("IOS", "0.2.0", "review")
             self.assertIn("::warning::MAC_OS", output.call_args.args[0])
 
+    def test_first_promotion_checks_both_ids_before_any_draft(self):
+        def stored(state, number):
+            attrs = dict(appVersionState=state, versionString="0.1.0" if number == "7" else "0.2.0", downloadable=True)
+            return [[{"id": "v", "attributes": attrs}], {"id": "mac", "attributes": {"version": number}}]
+
+        review, public = "IN_REVIEW", "READY_FOR_DISTRIBUTION"
+        for ios, mac, responses, count in [
+            ("", "mac", [], 0), ("ios", "", [], 0), ("other", "mac", [], 0), ("ios", "older", [], 0),
+            ("ios", "mac", [], 2), ("ios", "mac", [[]], 0), ("ios", "other", stored(review, "8"), 0),
+            ("ios", "mac", stored(review, "7"), 0), ("ios", "mac", stored(public, "7"), 0),
+            ("ios", "mac", stored(review, "9"), 0),
+            ("ios", "mac", stored(review, "8"), 1), ("ios", "mac", stored(public, "8"), 1),
+        ]:
+            inputs = dict(tested_ios_build_id=ios, tested_mac_os_build_id=mac)
+            candidates = [("IOS", [], "0.2.0", "ios"), None if responses else ("MAC_OS", [], "0.2.0", "mac")]
+            tag = "delivery/MAC_OS/8-0.2.0-candidate"
+            with self.subTest(inputs=inputs, responses=responses), patch.multiple(
+                apple, guard=Mock(), dispatch_inputs=Mock(return_value=inputs), deliver=Mock(side_effect=candidates),
+                api=Mock(side_effect=responses), receipts=Mock(return_value=[tag]), verified_source=Mock(),
+                prepare_review=Mock(return_value=("review",)), submit=Mock(),
+            ):
+                with nullcontext() if count else self.assertRaisesRegex(RuntimeError, "build ID"):
+                    apple.deliver_platforms("app", "group", dict(first=True, IOS=False, MAC_OS=False), True, True)
+                self.assertEqual([c.args[-1] for c in apple.prepare_review.call_args_list], ["ios", "mac"][:count])
+                self.assertEqual(apple.submit.call_count, count)
+                if count == 1:
+                    apple.verified_source.assert_called_once_with(tag)
+
     def test_no_partial_submission(self):
-        plan = dict(IOS=True, MAC_OS=True)
+        plan = dict(first=False, IOS=True, MAC_OS=True)
         with patch.object(apple, "guard"), patch.object(apple, "submit") as submit, \
              patch.object(apple, "deliver", side_effect=[("ios",), ("mac",)]), \
              patch.object(apple, "prepare_review", side_effect=[("ios",), RuntimeError("bad Mac draft")]):

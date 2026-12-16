@@ -15,6 +15,12 @@ on:
         description: Submit qualified Apple changes now
         type: boolean
         default: false
+      tested_ios_build_id:
+        description: Tested iOS App Store Connect build ID (required for promotion before activation)
+        type: string
+      tested_mac_os_build_id:
+        description: Tested native macOS App Store Connect build ID (required for promotion before activation)
+        type: string
       retry_upload:
         description: Exact PLATFORM/build-version-kind reservation after confirming failed or missing upload
         type: string
