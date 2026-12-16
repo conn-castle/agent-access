@@ -107,10 +107,25 @@ on both platforms before promotion. Offline tests cannot prove store acceptance.
    0.1.4, including pairing continuity, retained and pending requests, a live
    session and bare denial. Upgrade native Mac over TestFlight 0.1.0 (7).
    Preserve path, team, bundle, Keychain, privacy and launch approvals.
-2. Review the corrected store draft and approved copy. Once both signed
-   upgrades pass, confirm the latest candidates on green main are the builds
-   you tested. Dispatch **Delivery** on main with `promote=true` to submit
-   both readers for App Review. Scheduled runs cannot submit before activation.
+   Use the authenticated App Store Connect (ASC) API to look up each tested
+   build by platform, app version and build number. Record the build resource’s
+   `id` privately alongside the test results.
+2. After both signed upgrades pass live tests, review the corrected store
+   draft and approved copy. The steward dispatches **Delivery** on green
+   main with `promote=true`, `tested_ios_build_id` and `tested_mac_os_build_id`
+   using the recorded iOS and native macOS IDs. Do not enter build numbers,
+   receipt names or commit SHAs.
+
+   Before activation, missing or mismatched IDs block both drafts and
+   submissions. Repeat live tests on any replacement, even from the same
+   commit, before using its ID. For a partial retry, supply both IDs again.
+   Delivery skips a build only if it is waiting for review, in review or
+   publicly downloadable and its exact ID matches. It also verifies the
+   `delivery/<platform>/<build>-<version>-candidate` tag against GitHub.
+   The original 0.1.0 (7) cannot qualify on either platform.
+   Scheduled runs cannot submit before activation. Automatic TestFlight and
+   promotions after activation need no IDs.
+
    Verify real public downloads on iPhone/iPad and native Mac, then update
    registered devices. TestFlight and iPad compatibility on Mac do not
    qualify. Check account continuity, paired hosts and stable Homebrew

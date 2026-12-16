@@ -42,7 +42,10 @@ def api(path, method="GET", data=None, **filters):
             result = json.load(response)
     except HTTPError as error:
         codes = [e["code"] for e in json.load(error)["errors"]]
-        raise RuntimeError(f"ASC {method} {path}: {error.code} {codes}") from None
+        endpoint = path.partition("?")[0].split("/")
+        if len(endpoint) > 1:
+            endpoint[1] = "{id}"
+        raise RuntimeError(f"ASC {method} {'/'.join(endpoint)}: {error.code} {codes}") from None
     following = result.get("links", {}).get("next")
     if following:
         base = "https://api.appstoreconnect.apple.com/v1/"
@@ -315,15 +318,56 @@ def deliver(app, group, platform, changed, promote):
         return platform, versions, version, bid
 
 
+def verified_candidate(platform, version, number):
+    name = f"{number}-{version}-candidate"
+    source = f"delivery/{platform}/{name}"
+    if source in receipts(platform):
+        return name, verified_source(source)
+
+
+def already_promoted(app, platform, tested):
+    for record in api(f"apps/{app}/appStoreVersions", platform=platform):
+        attrs = record["attributes"]
+        state = attrs["appVersionState"]
+        if state in ("WAITING_FOR_REVIEW", "IN_REVIEW") or (
+                state == "READY_FOR_DISTRIBUTION" and attrs.get("downloadable") is True):
+            build = api(f"appStoreVersions/{record['id']}/build")
+            if build["id"] == tested:
+                return bool(verified_candidate(platform, attrs["versionString"], build["attributes"]["version"]))
+    return False
+
+
+def dispatch_inputs():
+    # Keep the build IDs out of the step environment printed by Actions.
+    return json.loads(Path(ENV["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+
+
 def deliver_platforms(app, group, plan, maintenance, promote):
-    # Finish qualification and draft checks for the whole run before submitting either platform.
-    candidates = [deliver(app, group, p, plan[p], promote) for p in PLATFORMS if plan[p] or maintenance]
-    if not any(candidates):
+    tested = {}
+    if promote and plan["first"]:
+        inputs = dispatch_inputs()
+        tested = {p: inputs.get(f"tested_{p.lower()}_build_id", "") for p in PLATFORMS}
+        if not all(bid.strip() for bid in tested.values()):
+            raise RuntimeError("First promotion requires both tested iOS and native macOS ASC build IDs")
+
+    # Check both selections before preparing either draft, even on a partial retry.
+    candidates = []
+    for platform in PLATFORMS:
+        if not (plan[platform] or maintenance or tested):
+            continue
+        candidate = deliver(app, group, platform, plan[platform], promote)
+        if candidate:
+            if tested and candidate[-1] != tested[platform]:
+                raise RuntimeError(f"{platform} selected build ID differs from the tested build. Repeat live tests.")
+            candidates.append(candidate)
+        elif tested and not already_promoted(app, platform, tested[platform]):
+            raise RuntimeError(f"No qualified {platform} candidate matches the tested build ID. Check ASC and its tag.")
+    if not candidates:
         if promote:
             print("::warning::No eligible Apple builds to submit on this run")
         return
     guard()
-    reviews = [prepare_review(app, *candidate) for candidate in candidates if candidate]
+    reviews = [prepare_review(app, *candidate) for candidate in candidates]
     guard()
     for review in reviews:
         if review:
@@ -336,10 +380,9 @@ def public_reader(app, platform):
         if a.get("downloadable") is not True or a["appVersionState"] != "READY_FOR_DISTRIBUTION":
             continue
         number = api(f"appStoreVersions/{record['id']}/build")["attributes"]["version"]
-        name = f"{number}-{a['versionString']}-candidate"
-        source = f"delivery/{platform}/{name}"
-        if source in receipts(platform):
-            sha = verified_source(source)
+        candidate = verified_candidate(platform, a["versionString"], number)
+        if candidate:
+            name, sha = candidate
             public = f"public/{platform}/{number}"
             if "delivery/" + public in receipts("public/" + platform) and verified_source("delivery/" + public) != sha:
                 raise RuntimeError(f"{platform} public build source mismatch")
