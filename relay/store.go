@@ -247,6 +247,7 @@ type Store interface {
 	MarkRequestMacNotified(ctx context.Context, requestID string, notifiedAt int64) (bool, error)
 	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)
 	SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error)
+	ClearRequestMacGrace(ctx context.Context, userID, requestID string) (bool, error)
 	MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error)
 	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error)
 	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error

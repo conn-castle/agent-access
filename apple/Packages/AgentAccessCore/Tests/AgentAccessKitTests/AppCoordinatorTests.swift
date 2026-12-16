@@ -2269,3 +2269,144 @@ private func waitUntil(
     #expect(coordinator.activeSession?.terminalText.contains("LARGE_BLOB_OUTPUT_OK") == true)
     #expect(coordinator.activeSession?.isCompleted == true)
 }
+
+@Test @MainActor func sessionReceiveLoopDrainsCompletedExitWhenTerminalCloseArrivesWithEmptyBuffer() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    let reqID = "req_000000000000000000000000000000f2"
+    let hostID = "host-drain-empty"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: reqID, hostID: hostID)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x55, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    let coordinator = AppCoordinator(
+        keychain: keychain,
+        relayClient: relay,
+        subscriptionController: MockSubscriptionController(),
+        loopbackHandler: MockLoopbackHandler(),
+        platform: .macos,
+        deviceName: "Test Mac",
+        completedDrainTimeout: .milliseconds(250),
+        testTranscriptStepDelay: .milliseconds(5),
+        clock: { Date(timeIntervalSince1970: 1_700_000_100) }
+    )
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try await coordinator.startReady(requestID: reqID)
+
+    let startWire = try #require(socket.allSentFrames().first)
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+    let hostCipher = try SessionCipher(
+        hostKey: hostKey,
+        requestID: reqID,
+        attempt: 1,
+        sendDirection: .hostToApp,
+        hostNonce: hostNonce,
+        appNonce: startWire.appNonce
+    )
+
+    var outMsg = Agentaccess_V1_TerminalOutput()
+    outMsg.data = Data("FINAL_OUTPUT_AFTER_PING_CLOSE\n".utf8)
+    var f1 = Agentaccess_V1_SessionFrame()
+    f1.payload = .terminalOutput(outMsg)
+    let wf1 = try hostCipher.seal(f1, outcome: .unspecified)
+
+    var exitMsg = Agentaccess_V1_CommandExited()
+    exitMsg.exitCode = 0
+    var f2 = Agentaccess_V1_SessionFrame()
+    f2.payload = .commandExited(exitMsg)
+    let wf2 = try hostCipher.seal(f2, outcome: .completed)
+
+    // Ping observes COMPLETED and returns SocketClosed(REQUEST_TERMINAL, "completed")
+    // while the reorder buffer is completely empty (no current gap).
+    socket.pushInboundEvent(.socketClosed(reason: .requestTerminal, detail: "completed"))
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(coordinator.activeSession != nil)
+    #expect(coordinator.activeSession?.isCompleted == false)
+
+    // In-flight final output + CommandExited arrive shortly after -> must be rendered and completed.
+    socket.pushInbound(wf1)
+    socket.pushInbound(wf2)
+    await waitUntil {
+        coordinator.activeSession?.isCompleted == true
+    }
+    #expect(coordinator.activeSession?.terminalText.contains("FINAL_OUTPUT_AFTER_PING_CLOSE") == true)
+    #expect(coordinator.activeSession?.isCompleted == true)
+}
+
+@Test @MainActor func sessionReceiveLoopReconcilesCompletedWhenCommandExitedNeverArrives() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    let reqID = "req_000000000000000000000000000000f3"
+    let hostID = "host-drain-timeout"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: reqID, hostID: hostID)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+    relay.getRequestHandler = { _, _ in
+        var done = rec
+        done.state = .completed
+        return done
+    }
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x66, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    let coordinator = AppCoordinator(
+        keychain: keychain,
+        relayClient: relay,
+        subscriptionController: MockSubscriptionController(),
+        loopbackHandler: MockLoopbackHandler(),
+        platform: .macos,
+        deviceName: "Test Mac",
+        completedDrainTimeout: .milliseconds(80),
+        testTranscriptStepDelay: .milliseconds(5),
+        clock: { Date(timeIntervalSince1970: 1_700_000_100) }
+    )
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try await coordinator.startReady(requestID: reqID)
+
+    // SocketClosed(REQUEST_TERMINAL, "completed") arrives, but CommandExited never does.
+    // Bounded drain expires cleanly and reconciles via getRequest() -> marks completed.
+    socket.pushInboundEvent(.socketClosed(reason: .requestTerminal, detail: "completed"))
+    await waitUntil {
+        coordinator.activeSession?.isCompleted == true
+    }
+    #expect(coordinator.activeSession?.isCompleted == true)
+    #expect(coordinator.requests.isEmpty)
+}

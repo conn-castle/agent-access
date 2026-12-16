@@ -23,6 +23,22 @@ aws iam get-role --role-name "$role" |
     and .[0].Condition.StringEquals["token.actions.githubusercontent.com:aud"]=="sts.amazonaws.com"
   ' >/dev/null || { echo 'Require configured deploy role and exact immutable repository and relay environment OIDC trust' >&2; exit 1; }
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=delivery/package-lambda.sh
+source "$script_dir/package-lambda.sh"
+
+hex_to_base64() {
+  python3 -B - "$1" <<'PY'
+import base64
+import sys
+
+raw = bytes.fromhex(sys.argv[1])
+if len(raw) != 32:
+    raise SystemExit("expected 32-byte sha256 hex digest")
+print(base64.b64encode(raw).decode("ascii"))
+PY
+}
+
 stack() {
   aws cloudformation describe-stacks --stack-name AgentAccessStack |
     jq -ecS '.Stacks[0] | select(.StackStatus=="CREATE_COMPLETE" or .StackStatus=="UPDATE_COMPLETE") |
@@ -40,12 +56,15 @@ live_alias_version() {
 }
 
 wait_lambda_updated() {
-  local status attempt
+  local status attempt cfg
   for attempt in {1..60}; do
-    status=$(aws lambda get-function-configuration --function-name "$fn" |
-      jq -er '.LastUpdateStatus // "Successful"')
+    cfg=$(aws lambda get-function-configuration --function-name "$fn")
+    status=$(jq -er '.LastUpdateStatus // "Successful"' <<<"$cfg")
     case "$status" in
-      Successful) return 0 ;;
+      Successful)
+        printf '%s\n' "$cfg"
+        return 0
+        ;;
       Failed) echo 'Lambda update failed' >&2; return 1 ;;
       InProgress)
         if ((attempt == 60)); then echo 'Timed out waiting for Lambda update' >&2; return 1; fi
@@ -76,8 +95,8 @@ else
 fi
 
 # Verify the exact live alias version agrees with CloudFormation outputs and HTTPS.
-live_env=$(aws lambda get-function-configuration --function-name "$fn" --qualifier "$previous_version" |
-  jq -ec --arg ver "$previous_version" --arg table "$table" --arg blob "$blob_bucket" \
+live_cfg=$(aws lambda get-function-configuration --function-name "$fn" --qualifier "$previous_version")
+live_env=$(jq -ec --arg ver "$previous_version" --arg table "$table" --arg blob "$blob_bucket" \
          --arg rev "$revision" --arg min "$live_min" '
     if .State != "Active" then error("Expected an Active Lambda version")
     elif .Version != $ver or .Runtime != "provided.al2023" or .Handler != "bootstrap" or .Architectures != ["arm64"]
@@ -89,10 +108,20 @@ live_env=$(aws lambda get-function-configuration --function-name "$fn" --qualifi
     elif (.Environment.Variables.RELEASE_REVISION // "") != $rev or
          (.Environment.Variables.MIN_CLI_VERSION // "") != $min
       then error("Live Lambda and HTTPS release disagree")
-    else (.Environment.Variables // {}) end')
+    else (.Environment.Variables // {}) end' <<<"$live_cfg")
 
+live_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$live_cfg")
 artifact_key=$(jq -r '.RELAY_ARTIFACT_KEY // ""' <<<"$live_env")
 artifact_sha256=$(jq -r '.RELAY_ARTIFACT_SHA256 // ""' <<<"$live_env")
+if [[ -n "$revision" ]]; then
+  [[ "$artifact_key" =~ ^releases/[A-Za-z0-9._/-]+\.zip$ && "$artifact_key" != *..* ]] ||
+    { echo 'Expected a pinned Lambda artifact key on live version' >&2; exit 1; }
+  [[ "$artifact_sha256" =~ ^[a-f0-9]{64}$ ]] ||
+    { echo 'Expected a pinned Lambda artifact SHA-256 on live version' >&2; exit 1; }
+  live_expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
+  [[ "$live_code_sha256" == "$live_expected_code_sha256" ]] ||
+    { echo 'Live Lambda CodeSha256 does not match pinned RELAY_ARTIFACT_SHA256' >&2; exit 1; }
+fi
 
 # Never undo a stricter operational floor on a routine code deployment.
 MIN_CLI_VERSION=$(PYTHONPATH=delivery python3 -B - "$live_min" "$required" <<'PY'
@@ -105,39 +134,34 @@ export MIN_CLI_VERSION
 
 expected_version=$previous_version
 if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
-  # Floor-only activation on the same SHA reuses the already-deployed Lambda artifact.
   if [[ "$revision" != "$GITHUB_SHA" ]]; then
-    build_dir="$RUNNER_TEMP/lambda-build"
-    rm -rf "$build_dir"
-    mkdir -p "$build_dir/src"
-    git archive "$GITHUB_SHA" go.mod go.sum internal protocol relay | tar -x -C "$build_dir/src"
-    (cd "$build_dir/src" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-      go build -trimpath -buildvcs=false -tags lambda.norpc -o "$build_dir/bootstrap" ./relay/cmd/agent-access-lambda)
-    zip_path="$build_dir/relay-lambda.zip"
-    artifact_sha256=$(python3 -B - "$build_dir/bootstrap" "$zip_path" <<'PY'
-import hashlib
-import sys
-import zipfile
-
-src, dst = sys.argv[1], sys.argv[2]
-with open(src, "rb") as f:
-    data = f.read()
-with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    info = zipfile.ZipInfo("bootstrap", date_time=(2020, 1, 1, 0, 0, 0))
-    info.create_system = 3
-    info.external_attr = 0o100755 << 16
-    zf.writestr(info, data)
-with open(dst, "rb") as f:
-    print(hashlib.sha256(f.read()).hexdigest())
-PY
-    )
-    [[ "$artifact_sha256" =~ ^[a-f0-9]{64}$ ]] || { echo 'Invalid Lambda artifact SHA-256' >&2; exit 1; }
+    zip_path="$RUNNER_TEMP/relay-lambda.zip"
+    artifact_sha256=$(package_lambda "$GITHUB_SHA" "$zip_path")
+    expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
     artifact_key="releases/${GITHUB_SHA}-${artifact_sha256}.zip"
     aws s3 cp "$zip_path" "s3://${artifact_bucket}/${artifact_key}" >/dev/null
     aws lambda update-function-code --function-name "$fn" --s3-bucket "$artifact_bucket" --s3-key "$artifact_key" >/dev/null
-    wait_lambda_updated
+    latest_cfg=$(wait_lambda_updated)
+    latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+    [[ "$latest_code_sha256" == "$expected_code_sha256" ]] ||
+      { echo 'Deployed Lambda code digest does not match uploaded artifact SHA-256' >&2; exit 1; }
+  else
+    # Floor-only activation on the same SHA: verify $LATEST still has the exact
+    # pinned artifact digest (restoring from RelayArtifactBucket if an interrupted
+    # update or rollback left stale code in $LATEST).
+    expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
+    latest_cfg=$(wait_lambda_updated)
+    latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+    if [[ "$latest_code_sha256" != "$expected_code_sha256" ]]; then
+      aws lambda update-function-code --function-name "$fn" --s3-bucket "$artifact_bucket" --s3-key "$artifact_key" >/dev/null
+      latest_cfg=$(wait_lambda_updated)
+      latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+      [[ "$latest_code_sha256" == "$expected_code_sha256" ]] ||
+        { echo 'Deployed Lambda code digest does not match pinned artifact SHA-256' >&2; exit 1; }
+    fi
   fi
 
+  version_desc="delivery rev:${GITHUB_SHA} min:${MIN_CLI_VERSION} sha256:${artifact_sha256}"
   env_file="$RUNNER_TEMP/lambda-env.json"
   jq -c --arg rev "$GITHUB_SHA" --arg min "$MIN_CLI_VERSION" \
         --arg key "$artifact_key" --arg sha "$artifact_sha256" \
@@ -147,15 +171,20 @@ PY
       RELAY_ARTIFACT_KEY: $key,
       RELAY_ARTIFACT_SHA256: $sha
     })}' <<<"$live_env" > "$env_file"
-  aws lambda update-function-configuration --function-name "$fn" --environment "file://$env_file" >/dev/null
-  wait_lambda_updated
+  aws lambda update-function-configuration --function-name "$fn" \
+    --description "$version_desc" --environment "file://$env_file" >/dev/null
+  wait_lambda_updated >/dev/null
 
   [[ "$(stack)" == "$outputs" && "$(live_alias_version)" == "$previous_version" ]] ||
     { echo 'Stack or alias changed during delivery' >&2; exit 1; }
 
-  expected_version=$(aws lambda publish-version --function-name "$fn" \
-    --description "rev:${GITHUB_SHA} sha256:${artifact_sha256}" |
-    jq -er '.Version | strings | select(test("^[0-9]+$"))')
+  pub_json=$(aws lambda publish-version --function-name "$fn" \
+    --code-sha256 "$expected_code_sha256" \
+    --description "$version_desc")
+  pub_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$pub_json")
+  [[ "$pub_code_sha256" == "$expected_code_sha256" ]] ||
+    { echo 'Published Lambda version CodeSha256 does not match pinned artifact SHA-256' >&2; exit 1; }
+  expected_version=$(jq -er '.Version | strings | select(test("^[0-9]+$"))' <<<"$pub_json")
   [[ "$expected_version" != "$previous_version" ]] ||
     { echo 'Expected a new published Lambda version' >&2; exit 1; }
 

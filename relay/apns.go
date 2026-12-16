@@ -428,6 +428,9 @@ func (n *APNsNotifier) providerJWT(ctx context.Context, forceRefresh bool) (stri
 	var prevIssuedAt time.Time
 	if n.jwtStore != nil {
 		shared, err := n.jwtStore.GetAPNsJWT(ctx)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return "", fmt.Errorf("read shared apns jwt: %w", err)
+		}
 		if err == nil && shared != nil && shared.JWT != "" {
 			prevIssuedAt = shared.IssuedAt
 			if !forceRefresh && n.isFresh(shared.IssuedAt, now) {
@@ -462,12 +465,20 @@ func (n *APNsNotifier) providerJWT(ctx context.Context, forceRefresh bool) (stri
 			JWT:      tok,
 			IssuedAt: now,
 		})
-		if putErr == nil && !won {
-			if winner, getErr := n.jwtStore.GetAPNsJWT(ctx); getErr == nil && winner != nil && winner.JWT != "" && n.isFresh(winner.IssuedAt, now) {
-				n.cachedJWT = winner.JWT
-				n.jwtIssuedAt = winner.IssuedAt
-				return winner.JWT, nil
+		if putErr != nil {
+			return "", fmt.Errorf("write shared apns jwt: %w", putErr)
+		}
+		if !won {
+			winner, getErr := n.jwtStore.GetAPNsJWT(ctx)
+			if getErr != nil {
+				return "", fmt.Errorf("reread shared apns jwt winner: %w", getErr)
 			}
+			if winner == nil || winner.JWT == "" || !n.isFresh(winner.IssuedAt, now) {
+				return "", errors.New("shared apns jwt winner unavailable or stale")
+			}
+			n.cachedJWT = winner.JWT
+			n.jwtIssuedAt = winner.IssuedAt
+			return winner.JWT, nil
 		}
 	}
 

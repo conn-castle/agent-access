@@ -2473,3 +2473,170 @@ func TestRunHelperPreCipherReorderBlobSideChannelAndProactiveReconnect(t *testin
 		t.Fatalf("expected pre-cipher reordered stdin + full output, got len=%d", len(outStr))
 	}
 }
+
+func TestLoadConfigMigratesLegacyProductionRelayURLOnly(t *testing.T) {
+	hostKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x44}, e2ee.KeySize))
+	cases := []struct {
+		name     string
+		stored   string
+		wantHTTP string
+		wantWS   string
+	}{
+		{"legacy_prod_exact", "https://relay.agent-access.dev", DefaultRelayURL, DefaultWSURL},
+		{"legacy_prod_trailing_slash", "https://relay.agent-access.dev/", DefaultRelayURL, DefaultWSURL},
+		{"legacy_prod_443_mixed_case", "HTTPS://RELAY.AGENT-ACCESS.DEV:443", DefaultRelayURL, DefaultWSURL},
+		{"current_prod_preserved", DefaultRelayURL, DefaultRelayURL, DefaultWSURL},
+		{"custom_relay_preserved", "https://custom.relay.example.com", "https://custom.relay.example.com", "wss://custom.relay.example.com"},
+		{"loopback_preserved", "http://127.0.0.1:8080", "http://127.0.0.1:8080", "ws://127.0.0.1:8080"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvConfigDir, t.TempDir())
+			t.Setenv(EnvWSURL, "")
+			orig := &HostConfig{
+				RelayURL:      tc.stored,
+				HostID:        "host-1",
+				HostName:      "dev",
+				HostKeyBase64: hostKey,
+				HostToken:     "tok-1",
+				UserID:        "user-1",
+			}
+			if err := SaveConfig(orig); err != nil {
+				t.Fatalf("SaveConfig: %v", err)
+			}
+			loaded, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if loaded.RelayURL != tc.wantHTTP {
+				t.Fatalf("RelayURL: got %q, want %q", loaded.RelayURL, tc.wantHTTP)
+			}
+			if loaded.HostID != orig.HostID || loaded.HostToken != orig.HostToken || loaded.HostKeyBase64 != orig.HostKeyBase64 {
+				t.Fatalf("credentials altered during load: %+v", loaded)
+			}
+			gotWS, err := ResolveWebSocketBaseURL(loaded.RelayURL)
+			if err != nil || gotWS != tc.wantWS {
+				t.Fatalf("ResolveWebSocketBaseURL(%q): got %q err=%v, want %q", loaded.RelayURL, gotWS, err, tc.wantWS)
+			}
+		})
+	}
+}
+
+func TestHelperPreCipherAbortDisconnectsAndRejectsLateSeq1(t *testing.T) {
+	origGap := reorderGapTimeout
+	reorderGapTimeout = 150 * time.Millisecond
+	defer func() { reorderGapTimeout = origGap }()
+
+	hostKey := bytes.Repeat([]byte{0x61}, e2ee.KeySize)
+	const reqID = "req_00000000000000000000000000000099"
+	const hostID = "host-precipher"
+	cfgDir := t.TempDir()
+	t.Setenv(EnvConfigDir, cfgDir)
+	markerPath := filepath.Join(cfgDir, "ran.txt")
+
+	payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   []string{"/bin/sh", "-c", fmt.Sprintf("echo ran >> %q", markerPath)},
+		Reason:    "verify pre-cipher abort",
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  "dev",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	state := pb.RequestState_REQUEST_STATE_PENDING
+	var connCount atomic.Int32
+	var conn1Closed atomic.Bool
+	appNonce := bytes.Repeat([]byte{0x22}, protocol.SessionNonceSize)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/requests/"+reqID {
+			mu.Lock()
+			st := state
+			mu.Unlock()
+			rec := validTestRecord(reqID, st)
+			rec.HostId = hostID
+			rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+			rec.Payload = payload
+			raw, _ := proto.Marshal(rec)
+			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+			_, _ = w.Write(raw)
+			return
+		}
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
+				return
+			}
+			defer conn.CloseNow()
+			n := connCount.Add(1)
+			switch n {
+			case 1:
+				// Connection 1: send seq=2 without seq=1 for attempt=1 -> triggers pre-cipher gap timeout abort + disconnect!
+				c1, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+				_, _ = c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				seq2WF, _ := c1.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("hi\n")}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: seq2WF}})
+				// Expect helper to disconnect cleanly so relay releases the attempt lock.
+				_, _, _ = conn.Read(r.Context())
+				conn1Closed.Store(true)
+				return
+
+			case 2:
+				// Connection 2: send a LATE seq=1 for aborted attempt=1 (must be rejected!), then valid attempt=2!
+				cLate, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+				lateStart1, _ := cLate.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: lateStart1}})
+
+				time.Sleep(150 * time.Millisecond)
+				if _, statErr := os.Stat(markerPath); statErr == nil {
+					t.Errorf("aborted attempt=1 late seq=1 launched command!")
+				}
+
+				// Now send attempt=2 StartCommand -> should run once and complete!
+				c2, _ := e2ee.NewSessionCipher(hostKey, reqID, 2, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+				start2, _ := c2.Seal(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}}}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				_ = writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: start2}})
+				for {
+					f, err := readTestRelaySocketFrame(r.Context(), conn)
+					if err != nil {
+						return
+					}
+					if wf := f.GetWireFrame(); wf != nil && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+						mu.Lock()
+						state = pb.RequestState_REQUEST_STATE_COMPLETED
+						mu.Unlock()
+						_ = conn.Close(websocket.StatusNormalClosure, "completed")
+						return
+					}
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := &HostConfig{
+		RelayURL:      srv.URL,
+		HostID:        hostID,
+		HostName:      "dev",
+		HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+		HostToken:     "host-tok",
+		UserID:        "user-test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := RunHelper(ctx, cfg, reqID); err != nil {
+		t.Fatalf("RunHelper: %v", err)
+	}
+	if !conn1Closed.Load() || connCount.Load() < 2 {
+		t.Fatalf("expected helper to disconnect on pre-cipher gap timeout and reconnect (conn1Closed=%v, conns=%d)", conn1Closed.Load(), connCount.Load())
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil || strings.Count(string(data), "ran") != 1 {
+		t.Fatalf("expected command to run exactly once on attempt 2, got data=%q err=%v", string(data), err)
+	}
+}

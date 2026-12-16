@@ -1011,3 +1011,117 @@ private func encodeServerTextWSFrame(_ text: String) -> Data {
         _ = try await client.getSessionBlob(requestID: reqID, attempt: 1, direction: .hostToApp, seq: 10)
     }
 }
+
+@Test func pongWaiterBoxHandlesEarlyPongIndependentTimeoutsAndCancelCleanup() async throws {
+    let box = PongWaiterBox()
+
+    // 1. Early pong arriving BEFORE wait() is buffered and resolves immediately.
+    let earlyTicket = try box.register()
+    box.resolveOne()
+    try await box.wait(earlyTicket, timeout: .milliseconds(50))
+
+    // 2. First waiter finishes quickly; its timeout MUST NOT prematurely time out
+    // a second waiter registered shortly before the first waiter's original timeout.
+    let t1 = try box.register()
+    let t1Task = Task { try await box.wait(t1, timeout: .milliseconds(80)) }
+    try await Task.sleep(for: .milliseconds(10))
+    box.resolveOne()
+    try await t1Task.value
+
+    try await Task.sleep(for: .milliseconds(45))
+    let t2 = try box.register()
+    let t2Task = Task { try await box.wait(t2, timeout: .milliseconds(250)) }
+    // Wait past t1's original 80ms deadline; t2 must still be waiting and then resolve cleanly.
+    try await Task.sleep(for: .milliseconds(60))
+    box.resolveOne()
+    try await t2Task.value
+
+    // 3. Cancelled waiter (simulating task.send failure) does not consume the next waiter's pong.
+    let failedSend = try box.register()
+    box.cancel(failedSend)
+    let t3 = try box.register()
+    box.resolveOne()
+    try await box.wait(t3, timeout: .milliseconds(50))
+}
+
+@Test func relayClientConnectAppSessionEnforcesJoinTimeoutWhenPeerIsSilentOrSendsGatewayJSON() async throws {
+    let listener = try NWListener(using: .tcp, on: .any)
+    let portQueue = DispatchQueue(label: "dev.agentaccess.test-ws-join-timeout")
+
+    final class SilentPeer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var conn: NWConnection?
+        func hold(_ c: NWConnection) { lock.withLock { conn = c } }
+        func close() {
+            let c = lock.withLock { defer { conn = nil }; return conn }
+            c?.cancel()
+        }
+    }
+    let peer = SilentPeer()
+
+    let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+        nonisolated(unsafe) var resumed = false
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if !resumed, let port = listener.port?.rawValue {
+                    resumed = true
+                    continuation.resume(returning: port)
+                }
+            case .failed(let error):
+                if !resumed {
+                    resumed = true
+                    continuation.resume(throwing: error)
+                }
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            peer.hold(conn)
+            conn.start(queue: portQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                guard let data, let requestText = String(data: data, encoding: .utf8) else { return }
+                var secKey = ""
+                for line in requestText.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("sec-websocket-key:") {
+                    secKey = line.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                }
+                let magic = secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                let accept = Data(Insecure.SHA1.hash(data: Data(magic.utf8))).base64EncodedString()
+                let handshake = [
+                    "HTTP/1.1 101 Switching Protocols",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    "Sec-WebSocket-Accept: \(accept)",
+                    "",
+                    "",
+                ].joined(separator: "\r\n")
+                conn.send(content: Data(handshake.utf8), completion: .contentProcessed { _ in
+                    // Send only a non-protocol API Gateway JSON frame and NEVER send AppSessionJoined.
+                    let gwJSON = #"{"message":"Internal server error","connectionId":"c-hang","requestId":"r-hang"}"#
+                    conn.send(content: encodeServerTextWSFrame(gwJSON), completion: .contentProcessed { _ in })
+                })
+            }
+        }
+        listener.start(queue: portQueue)
+    }
+    defer {
+        peer.close()
+        listener.cancel()
+    }
+
+    let client = try URLSessionRelayClient(
+        baseURL: URL(string: "http://127.0.0.1:\(boundPort)")!,
+        deviceToken: "tok-timeout",
+        joinTimeout: .milliseconds(250)
+    )
+    let started = ContinuousClock.now
+    do {
+        _ = try await client.connectAppSession(requestID: "req_000000000000000000000000000000a5", attempt: 1)
+        Issue.record("Expected handshakeTimeout")
+    } catch let err as RelayClientError {
+        #expect(err == .handshakeTimeout)
+    }
+    let elapsed = started.duration(to: .now)
+    #expect(elapsed < .seconds(2), "Expected prompt cancellation on join timeout, elapsed=\(elapsed)")
+}

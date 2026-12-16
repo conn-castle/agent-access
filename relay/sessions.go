@@ -159,11 +159,9 @@ func (s *Server) HandleWSMessage(ctx context.Context, connID string, rawText []b
 	// frames drain cleanly across terminal/release transitions.
 	switch k := frame.Kind.(type) {
 	case *pb.RelaySocketFrame_WireFrame:
-		s.handleSessionForward(ctx, connID, rawText, k.WireFrame.RequestId, k.WireFrame.Attempt, k.WireFrame.Direction, k.WireFrame.TerminalOutcome, now)
-		return http.StatusOK
+		return s.handleSessionForward(ctx, connID, rawText, k.WireFrame.RequestId, k.WireFrame.Attempt, k.WireFrame.Direction, k.WireFrame.TerminalOutcome, now)
 	case *pb.RelaySocketFrame_WireFrameBlobRef:
-		s.handleSessionForward(ctx, connID, rawText, k.WireFrameBlobRef.RequestId, k.WireFrameBlobRef.Attempt, k.WireFrameBlobRef.Direction, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED, now)
-		return http.StatusOK
+		return s.handleSessionForward(ctx, connID, rawText, k.WireFrameBlobRef.RequestId, k.WireFrameBlobRef.Attempt, k.WireFrameBlobRef.Direction, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED, now)
 	}
 
 	// Control frames require authenticated WS_CONN tuple.
@@ -219,37 +217,98 @@ func (s *Server) handleSessionForward(
 	dir pb.FrameDirection,
 	terminalOutcome pb.CommandOutcome,
 	now time.Time,
-) {
+) int {
 	meta, err := s.store.GetRequestMeta(ctx, reqID)
-	if err != nil || meta == nil || meta.Record == nil {
-		return
+	if errors.Is(err, ErrNotFound) {
+		return http.StatusOK
+	}
+	if err != nil {
+		s.logger.Error("failed reading request meta for forward", slog.String("request_id", reqID), slog.String("error", err.Error()))
+		return http.StatusInternalServerError
+	}
+	if meta == nil || meta.Record == nil {
+		return http.StatusOK
 	}
 
 	switch dir {
 	case pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP:
 		if connID != meta.HostConnID || attempt != meta.AppAttempt || meta.AppConnID == "" {
-			return
+			return http.StatusOK
 		}
 		// Commit-before-forward on CommandExited so request state is durable before
 		// the app receives CommandExited and closes its session (never closing either
 		// socket from the server so endpoints drain their reorder buffers cleanly).
+		// Forward ONLY after a successful commit or confirmation that the exact same
+		// outcome for this attempt was already committed (idempotent duplicate).
 		switch terminalOutcome {
 		case pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED:
-			if _, err := s.store.CompleteRequest(ctx, reqID, attempt, now); err == nil {
+			_, err := s.store.CompleteRequest(ctx, reqID, attempt, now)
+			switch {
+			case err == nil:
 				s.logger.Info("request completed",
 					slog.String("request_id", reqID),
 					slog.Uint64("attempt", uint64(attempt)),
 				)
 				s.NotifyRequestTerminal(ctx, reqID, false)
+			case errors.Is(err, ErrExpired):
+				s.NotifyRequestTerminal(ctx, reqID, true)
+				return http.StatusOK
+			case errors.Is(err, ErrNotFound):
+				return http.StatusOK
+			case errors.Is(err, ErrInvalidState), errors.Is(err, ErrConflict):
+				cur, getErr := s.store.GetRequestMeta(ctx, reqID)
+				if errors.Is(getErr, ErrNotFound) {
+					return http.StatusOK
+				}
+				if getErr != nil {
+					s.logger.Error("failed confirming completed request state", slog.String("request_id", reqID), slog.String("error", getErr.Error()))
+					return http.StatusInternalServerError
+				}
+				if cur == nil || cur.Record == nil ||
+					cur.Record.State != pb.RequestState_REQUEST_STATE_COMPLETED ||
+					cur.Record.Attempt != attempt {
+					return http.StatusOK
+				}
+			default:
+				s.logger.Error("failed committing completed request", slog.String("request_id", reqID), slog.String("error", err.Error()))
+				return http.StatusInternalServerError
 			}
+
 		case pb.CommandOutcome_COMMAND_OUTCOME_FAILED:
-			if _, released, err := s.store.ReleaseReadyLock(ctx, reqID, attempt, now); err == nil && released {
+			_, released, err := s.store.ReleaseReadyLock(ctx, reqID, attempt, now)
+			switch {
+			case errors.Is(err, ErrExpired):
+				s.NotifyRequestTerminal(ctx, reqID, true)
+				return http.StatusOK
+			case errors.Is(err, ErrNotFound):
+				return http.StatusOK
+			case err != nil:
+				s.logger.Error("failed releasing lock on failed command", slog.String("request_id", reqID), slog.String("error", err.Error()))
+				return http.StatusInternalServerError
+			case released:
 				s.logger.Info("attempt failed; lock released",
 					slog.String("request_id", reqID),
 					slog.Uint64("attempt", uint64(attempt)),
 				)
 				s.pokeMacs(ctx, meta.Record.UserId, now, reqID)
-				s.EvaluateRequest(ctx, reqID, now)
+				s.evaluateRequestBestEffort(ctx, reqID, now)
+			default:
+				cur, getErr := s.store.GetRequestMeta(ctx, reqID)
+				if errors.Is(getErr, ErrNotFound) {
+					return http.StatusOK
+				}
+				if getErr != nil {
+					s.logger.Error("failed confirming failed attempt state", slog.String("request_id", reqID), slog.String("error", getErr.Error()))
+					return http.StatusInternalServerError
+				}
+				// Allow idempotent duplicate CommandExited(FAILED) only if this exact
+				// attempt has already released back to PENDING without a newer attempt.
+				if cur == nil || cur.Record == nil ||
+					cur.Record.State != pb.RequestState_REQUEST_STATE_PENDING ||
+					cur.Record.Attempt != attempt ||
+					cur.AppAttempt != attempt {
+					return http.StatusOK
+				}
 			}
 		}
 
@@ -259,12 +318,13 @@ func (s *Server) handleSessionForward(
 
 	case pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST:
 		if connID != meta.AppConnID || attempt != meta.AppAttempt || meta.HostConnID == "" {
-			return
+			return http.StatusOK
 		}
 		if err := s.gateway.PostToConnection(ctx, meta.HostConnID, rawText); errors.Is(err, ErrConnectionGone) {
 			s.handleHostGone(ctx, reqID, meta.HostConnID, now)
 		}
 	}
+	return http.StatusOK
 }
 
 func (s *Server) handleWSMacPresence(ctx context.Context, conn *WSConnRecord, update *pb.MacPresenceUpdate, now time.Time) {
@@ -317,7 +377,15 @@ func (s *Server) handleWSMacPresence(ctx context.Context, conn *WSConnRecord, up
 			}
 			for _, m := range metas {
 				if m.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !m.MobileEscalated {
-					s.EvaluateRequest(ctx, m.Record.Id, now)
+					// Explicit LOCKED/SLEEPING must override any prior disconnect grace window.
+					if _, clearErr := s.store.ClearRequestMacGrace(ctx, conn.UserID, m.Record.Id); clearErr != nil {
+						s.logger.Warn("failed clearing mac disconnect grace on explicit lock/sleep",
+							slog.String("request_id", m.Record.Id),
+							slog.String("error", clearErr.Error()),
+						)
+						continue
+					}
+					s.evaluateRequestBestEffort(ctx, m.Record.Id, now)
 				}
 			}
 		}
@@ -377,7 +445,7 @@ func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join 
 			_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "host reconnected"))
 		}
 		s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
-		s.EvaluateRequest(ctx, conn.RequestID, now)
+		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 	}
 }
 
@@ -399,11 +467,16 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 	res, err := s.store.BindAppSession(ctx, conn.RequestID, conn.UserID, conn.DeviceID, conn.ConnID, conn.Attempt, leaseUntil, now)
 	switch {
 	case errors.Is(err, ErrHostOffline):
-		_, released, _ := s.store.ReleaseReadyLock(ctx, conn.RequestID, conn.Attempt, now)
+		_, released, relErr := s.store.ReleaseReadyLock(ctx, conn.RequestID, conn.Attempt, now)
+		if errors.Is(relErr, ErrExpired) {
+			s.NotifyRequestTerminal(ctx, conn.RequestID, true)
+			_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "expired"))
+			return
+		}
 		if released {
 			s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
 		}
-		s.EvaluateRequest(ctx, conn.RequestID, now)
+		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 		_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, "host offline"))
 		return
 	case errors.Is(err, ErrExpired), errors.Is(err, ErrInvalidState), errors.Is(err, ErrNotFound):
@@ -433,7 +506,7 @@ func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now ti
 		_ = PostSocketFrame(ctx, s.gateway, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new app connection"))
 		_ = s.gateway.DeleteConnection(ctx, res.OldAppConnID)
 	}
-	s.EvaluateRequest(ctx, conn.RequestID, now)
+	s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 }
 
 func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.Time) {
@@ -480,7 +553,7 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			return
 		}
 		if !protocol.IsTerminalState(meta.Record.State) && now.Unix() >= meta.Record.ExpiresAt {
-			s.EvaluateRequest(ctx, conn.RequestID, now)
+			s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 			return
 		}
 		if protocol.IsTerminalState(meta.Record.State) {
@@ -509,7 +582,7 @@ func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.
 			if meta != nil && meta.Record != nil && (protocol.IsTerminalState(meta.Record.State) || now.Unix() >= meta.Record.ExpiresAt) {
 				detail := protocol.FormatRequestState(meta.Record.State)
 				if !protocol.IsTerminalState(meta.Record.State) && now.Unix() >= meta.Record.ExpiresAt {
-					s.EvaluateRequest(ctx, conn.RequestID, now)
+					s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
 					detail = "expired"
 				}
 				_ = PostSocketFrame(ctx, s.gateway, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
@@ -536,7 +609,7 @@ func (s *Server) handleHostGone(ctx context.Context, requestID, deadConnID strin
 		if res.Meta != nil && res.Meta.Record != nil {
 			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
 		}
-		s.EvaluateRequest(ctx, requestID, now)
+		s.evaluateRequestBestEffort(ctx, requestID, now)
 	}
 }
 
@@ -552,7 +625,7 @@ func (s *Server) handleAppGone(ctx context.Context, requestID, deadConnID string
 		if res.Meta != nil && res.Meta.Record != nil {
 			s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
 		}
-		s.EvaluateRequest(ctx, requestID, now)
+		s.evaluateRequestBestEffort(ctx, requestID, now)
 	}
 }
 

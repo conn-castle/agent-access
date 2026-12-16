@@ -1670,8 +1670,9 @@ func TestDynamoDBStoreRound2Hardening(t *testing.T) {
 }
 
 // Captured from v0.1.4 requestToDDBItem + attributevalue.MarshalMapJSON,
-// using dummyEnvelope with a synthetic all-zero host key. Terminal records
-// still carry the original ciphertext throughout the TTL grace period.
+// using dummyEnvelope with a synthetic all-zero host key. During Option 1
+// Phase 1 overlap, legacy ECS rows (lacking relay_mode="serverless") must be
+// invisible to and unmodifiable by serverless direct reads and mutations.
 func TestReleasedDynamoRecord(t *testing.T) {
 	store, db := newTestDDBStore(t)
 	raw, err := os.ReadFile("testdata/denied-v0.1.4.json")
@@ -1683,10 +1684,16 @@ func TestReleasedDynamoRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.items[memCompositeKey("REQ#example", "META")] = attrs
-	rec, err := store.GetRequest(context.Background(), "example", time.Unix(200, 0))
-	if err != nil {
+	if _, err := store.GetRequest(context.Background(), "example", time.Unix(200, 0)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for legacy ECS row without relay_mode=serverless, got %v", err)
+	}
+
+	// Verify the captured legacy payload format still decrypts cleanly when decoded directly.
+	var item ddbRequestItem
+	if err := attributevalue.UnmarshalMap(attrs, &item); err != nil {
 		t.Fatal(err)
 	}
+	rec := item.toAuthRequestRecord()
 	if err := protocol.ValidateRequestEnvelope(rec.Payload); err != nil {
 		t.Fatal(err)
 	}
@@ -1704,5 +1711,83 @@ func TestReleasedDynamoRecord(t *testing.T) {
 	rec.Payload.Salt = make([]byte, 32)
 	if _, err := e2ee.OpenRequestPayload(key, rec.Id, rec.HostId, rec.Payload); err == nil {
 		t.Fatal("retried salted failure as legacy")
+	}
+}
+
+func TestDynamoDBStoreServerlessIsolatesLegacyECSRequestRows(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store, db := newTestDDBStore(t)
+	if err := store.EnsureAccount(ctx, "user-1", now.Add(time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a pending legacy ECS row (no relay_mode attribute, ACTREQ# pointer).
+	const legacyReqID = "req_11111111111111111111111111111111"
+	legacyItem := requestToDDBItem(&pb.AuthRequestRecord{
+		Id:         legacyReqID,
+		UserId:     "user-1",
+		HostId:     "host-1",
+		State:      pb.RequestState_REQUEST_STATE_PENDING,
+		CreatedAt:  now.Unix(),
+		TriggerAt:  now.Unix(),
+		EscalateAt: now.Add(5 * time.Minute).Unix(),
+		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
+		Payload: &pb.SealedEnvelope{
+			Version:    1,
+			Salt:       bytes.Repeat([]byte{0x11}, protocol.KeySize),
+			Ciphertext: bytes.Repeat([]byte{0x22}, protocol.AESGCMTagSize+4),
+		},
+	})
+	legacyItem.RelayMode = "" // legacy ECS row
+	legacyAV, err := attributevalue.MarshalMap(legacyItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.items[memCompositeKey(requestPK(legacyReqID), metaSK())] = legacyAV
+
+	// Every direct read, binding, and conditional mutation must reject the legacy row with ErrNotFound / false
+	// and leave its stored state untouched.
+	if _, err := store.GetRequest(ctx, legacyReqID, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.GetRequestMeta(ctx, legacyReqID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRequestMeta legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.TryAcquireReadyLock(ctx, "user-1", legacyReqID, "dev-1", now.Add(45*time.Second), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("TryAcquireReadyLock legacy: got %v, want ErrNotFound", err)
+	}
+	if _, _, err := store.SnoozeRequest(ctx, "user-1", legacyReqID, now.Add(time.Minute), now.Add(5*time.Minute), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SnoozeRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.DenyRequest(ctx, "user-1", legacyReqID, nil, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DenyRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.CancelRequest(ctx, "user-1", "host-1", legacyReqID, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("CancelRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.BindHostSession(ctx, legacyReqID, "host-1", "conn-h", bytes.Repeat([]byte{0x33}, protocol.SessionNonceSize), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BindHostSession legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.BindAppSession(ctx, legacyReqID, "user-1", "dev-1", "conn-a", 1, now.Add(45*time.Second), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BindAppSession legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.ExpireRequest(ctx, legacyReqID, now.Add(48*time.Hour)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ExpireRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if ok, err := store.SetRequestMacGrace(ctx, "user-1", legacyReqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || ok {
+		t.Fatalf("SetRequestMacGrace legacy: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID); err != nil || ok {
+		t.Fatalf("MarkRequestMobileEscalated legacy: ok=%v err=%v", ok, err)
+	}
+
+	// Confirm the legacy row in DynamoDB remained completely unmodified (still PENDING, no bindings).
+	var stored ddbRequestItem
+	if err := attributevalue.UnmarshalMap(db.items[memCompositeKey(requestPK(legacyReqID), metaSK())], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if pb.RequestState(stored.State) != pb.RequestState_REQUEST_STATE_PENDING || stored.Attempt != 0 || stored.HostConnID != "" || stored.MobileEscalated {
+		t.Fatalf("legacy ECS row was mutated: %+v", stored)
 	}
 }

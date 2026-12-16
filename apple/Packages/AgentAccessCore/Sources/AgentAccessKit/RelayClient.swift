@@ -478,57 +478,159 @@ private func isGatewayJSONText(_ text: String) -> Bool {
     text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
 }
 
-private final class PongWaiterBox: @unchecked Sendable {
+private final class AtomicFlag: @unchecked Sendable {
     private let lock = NSLock()
-    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var value = false
+
+    func set() {
+        lock.withLock { value = true }
+    }
+
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+}
+
+internal final class PongWaiterBox: @unchecked Sendable {
+    struct Ticket: Sendable {
+        let id: UInt64
+    }
+
+    private struct Entry {
+        let id: UInt64
+        var continuation: CheckedContinuation<Void, Error>?
+        var resolved = false
+        var error: Error?
+    }
+
+    private let lock = NSLock()
+    private var nextID: UInt64 = 1
+    private var entries: [Entry] = []
     private var closedError: Error?
 
-    func wait(timeout: Duration) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let alreadyClosed: Error? = lock.withLock {
-                if let err = closedError {
-                    return err
-                }
-                waiters.append(cont)
-                return nil
+    /// Registers a waiter before transmitting the outbound frame so an early
+    /// `SocketPong` arriving before `wait(_:timeout:)` is buffered for this ticket.
+    func register() throws -> Ticket {
+        try lock.withLock {
+            if let err = closedError {
+                throw err
             }
-            if let alreadyClosed {
-                cont.resume(throwing: alreadyClosed)
-                return
-            }
-            Task { [weak self] in
-                do {
-                    try await Task.sleep(for: timeout)
-                } catch {
-                    return
-                }
-                self?.failOldestIfStillWaiting()
-            }
+            let id = nextID
+            nextID &+= 1
+            entries.append(Entry(id: id))
+            return Ticket(id: id)
         }
     }
 
-    private func failOldestIfStillWaiting() {
-        let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
-            guard !waiters.isEmpty else { return nil }
-            return waiters.removeFirst()
+    /// Removes only the matching ticket (used when sending fails or the awaiting
+    /// task is cancelled).
+    func cancel(_ ticket: Ticket) {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let idx = entries.firstIndex(where: { $0.id == ticket.id }) else { return nil }
+            let entry = entries.remove(at: idx)
+            return entry.continuation
         }
-        waiter?.resume(throwing: RelayClientError.networkError("WebSocket SocketPing timed out"))
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func wait(_ ticket: Ticket, timeout: Duration) async throws {
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            self?.fail(id: ticket.id, error: RelayClientError.networkError("WebSocket SocketPing timed out"))
+        }
+        defer { timeoutTask.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                enum Immediate {
+                    case success
+                    case failure(Error)
+                    case pending
+                }
+                let immediate: Immediate = lock.withLock {
+                    guard let idx = entries.firstIndex(where: { $0.id == ticket.id }) else {
+                        if let err = closedError {
+                            return .failure(err)
+                        }
+                        return .failure(CancellationError())
+                    }
+                    if entries[idx].resolved {
+                        entries.remove(at: idx)
+                        return .success
+                    }
+                    if let err = entries[idx].error {
+                        entries.remove(at: idx)
+                        return .failure(err)
+                    }
+                    if let err = closedError {
+                        entries.remove(at: idx)
+                        return .failure(err)
+                    }
+                    entries[idx].continuation = cont
+                    return .pending
+                }
+                switch immediate {
+                case .success:
+                    cont.resume(returning: ())
+                case .failure(let err):
+                    cont.resume(throwing: err)
+                case .pending:
+                    break
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancel(ticket)
+        }
+    }
+
+    private func fail(id: UInt64, error: Error) {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let idx = entries.firstIndex(where: { $0.id == id }) else { return nil }
+            if entries[idx].resolved {
+                return nil
+            }
+            if let c = entries[idx].continuation {
+                entries.remove(at: idx)
+                return c
+            }
+            entries[idx].error = error
+            return nil
+        }
+        cont?.resume(throwing: error)
     }
 
     func resolveOne() {
-        let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
-            guard !waiters.isEmpty else { return nil }
-            return waiters.removeFirst()
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let idx = entries.firstIndex(where: { !$0.resolved && $0.error == nil }) else {
+                return nil
+            }
+            if let c = entries[idx].continuation {
+                entries.remove(at: idx)
+                return c
+            }
+            entries[idx].resolved = true
+            return nil
         }
-        waiter?.resume(returning: ())
+        cont?.resume(returning: ())
     }
 
     func failAll(_ error: Error) {
         let pending: [CheckedContinuation<Void, Error>] = lock.withLock {
             closedError = error
-            let current = waiters
-            waiters.removeAll()
-            return current
+            var conts: [CheckedContinuation<Void, Error>] = []
+            for i in entries.indices {
+                if let c = entries[i].continuation {
+                    conts.append(c)
+                } else if !entries[i].resolved && entries[i].error == nil {
+                    entries[i].error = error
+                }
+            }
+            entries.removeAll(where: { $0.continuation != nil })
+            return conts
         }
         for waiter in pending {
             waiter.resume(throwing: error)
@@ -744,8 +846,14 @@ public final class URLSessionAppSessionSocket: AppSessionSocket, @unchecked Send
             pingFrame.kind = .socketPing(Agentaccess_V1_SocketPing())
             do {
                 let text = try encodeRelaySocketFrame(pingFrame)
-                try await task.send(.string(text))
-                try await pongBox.wait(timeout: timeout)
+                let ticket = try pongBox.register()
+                do {
+                    try await task.send(.string(text))
+                } catch {
+                    pongBox.cancel(ticket)
+                    throw error
+                }
+                try await pongBox.wait(ticket, timeout: timeout)
                 let elapsed = pingStart.duration(to: .now)
                 let rttMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded()))
                 DiagnosticLog.info("relay.ws", "ws_ping_ok", fields: [
@@ -805,8 +913,14 @@ public final class URLSessionMacPresenceSocket: MacPresenceSocket, @unchecked Se
         var frame = Agentaccess_V1_RelaySocketFrame()
         frame.kind = .macPresenceUpdate(update)
         let text = try encodeRelaySocketFrame(frame)
-        try await task.send(.string(text))
-        try await pongBox.wait(timeout: .seconds(10))
+        let ticket = try pongBox.register()
+        do {
+            try await task.send(.string(text))
+        } catch {
+            pongBox.cancel(ticket)
+            throw error
+        }
+        try await pongBox.wait(ticket, timeout: .seconds(10))
     }
 
     public func ping(timeout: Duration = .seconds(15)) async throws -> Int {
@@ -814,8 +928,14 @@ public final class URLSessionMacPresenceSocket: MacPresenceSocket, @unchecked Se
         var frame = Agentaccess_V1_RelaySocketFrame()
         frame.kind = .socketPing(Agentaccess_V1_SocketPing())
         let text = try encodeRelaySocketFrame(frame)
-        try await task.send(.string(text))
-        try await pongBox.wait(timeout: timeout)
+        let ticket = try pongBox.register()
+        do {
+            try await task.send(.string(text))
+        } catch {
+            pongBox.cancel(ticket)
+            throw error
+        }
+        try await pongBox.wait(ticket, timeout: timeout)
         let elapsed = pingStart.duration(to: .now)
         let rttMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded()))
         DiagnosticLog.info("relay.ws", "ws_ping_ok", fields: [
@@ -1412,60 +1532,75 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         task: URLSessionWebSocketTask,
         timeout: Duration
     ) async throws -> Data {
-        try await withThrowingTaskGroup(of: Data.self) { group in
-            group.addTask {
-                while !Task.isCancelled {
-                    let message: URLSessionWebSocketTask.Message
-                    do {
-                        message = try await task.receive()
-                    } catch {
-                        let code = task.closeCode
-                        if code != .invalid {
-                            let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
-                            throw RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
-                        }
-                        throw RelayClientError.networkError(error.localizedDescription)
-                    }
-                    guard case .string(let text) = message else {
-                        continue
-                    }
-                    if isGatewayJSONText(text) {
-                        DiagnosticLog.warning("relay.ws", "ws_gateway_json_ignored")
-                        continue
-                    }
-                    let frame: Agentaccess_V1_RelaySocketFrame
-                    do {
-                        frame = try decodeRelaySocketFrame(text)
-                    } catch {
-                        throw RelayClientError.protobufDecodeError("\(error)")
-                    }
-                    switch frame.kind {
-                    case .appSessionJoined(let joined):
-                        guard joined.hostNonce.count == ProtocolConstants.sessionNonceSize else {
-                            throw RelayClientError.invalidHostNonce
-                        }
-                        return joined.hostNonce
-                    case .socketClosed(let closed):
-                        if closed.reason == .attemptAborted && closed.detail.lowercased().contains("offline") {
-                            throw RelayClientError.serviceUnreachable(closed.detail)
-                        }
-                        if closed.reason == .requestTerminal {
-                            throw RelayClientError.expired(closed.detail)
-                        }
-                        throw RelayClientError.socketClosed(reason: closed.reason, detail: closed.detail)
-                    default:
-                        continue
-                    }
-                }
-                throw CancellationError()
-            }
-            group.addTask {
+        let timedOut = AtomicFlag()
+        let timeoutTask = Task {
+            do {
                 try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            timedOut.set()
+            task.cancel(with: .goingAway, reason: Data("handshake timeout".utf8))
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            while !Task.isCancelled {
+                let message: URLSessionWebSocketTask.Message
+                do {
+                    message = try await task.receive()
+                } catch {
+                    if timedOut.isSet {
+                        throw RelayClientError.handshakeTimeout
+                    }
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    let code = task.closeCode
+                    if code != .invalid {
+                        let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                        throw RelayClientError.sessionClosed(closeCode: code.rawValue, reason: reason)
+                    }
+                    throw RelayClientError.networkError(error.localizedDescription)
+                }
+                guard case .string(let text) = message else {
+                    continue
+                }
+                if isGatewayJSONText(text) {
+                    DiagnosticLog.warning("relay.ws", "ws_gateway_json_ignored")
+                    continue
+                }
+                let frame: Agentaccess_V1_RelaySocketFrame
+                do {
+                    frame = try decodeRelaySocketFrame(text)
+                } catch {
+                    throw RelayClientError.protobufDecodeError("\(error)")
+                }
+                switch frame.kind {
+                case .appSessionJoined(let joined):
+                    guard joined.hostNonce.count == ProtocolConstants.sessionNonceSize else {
+                        throw RelayClientError.invalidHostNonce
+                    }
+                    return joined.hostNonce
+                case .socketClosed(let closed):
+                    if closed.reason == .attemptAborted && closed.detail.lowercased().contains("offline") {
+                        throw RelayClientError.serviceUnreachable(closed.detail)
+                    }
+                    if closed.reason == .requestTerminal {
+                        throw RelayClientError.expired(closed.detail)
+                    }
+                    throw RelayClientError.socketClosed(reason: closed.reason, detail: closed.detail)
+                default:
+                    continue
+                }
+            }
+            if timedOut.isSet {
                 throw RelayClientError.handshakeTimeout
             }
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+            throw CancellationError()
+        } onCancel: {
+            timeoutTask.cancel()
+            task.cancel(with: .goingAway, reason: Data("handshake cancelled".utf8))
         }
     }
 

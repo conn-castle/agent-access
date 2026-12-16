@@ -31,11 +31,21 @@ export interface AgentAccessStackProps extends cdk.StackProps {
    * When omitted, reads SERVERLESS_ACM_CERTIFICATE_ARN from env or creates a CfnParameter.
    */
   readonly serverlessCertificateArn?: string;
+  /** Legacy ECS pins preserved untouched during Phase 1 App Review overlap. */
   readonly imageDigest: string;
-  readonly artifactKey: string;
-  readonly artifactSha256: string;
-  readonly releaseRevision: string;
-  readonly minimum: string;
+  readonly ecsReleaseRevision: string;
+  readonly ecsMinimum: string;
+  /**
+   * One-time first-deploy staging mode: creates RelayArtifactBucket and
+   * RelayBlobBucket (leaving RelayTable and ECS untouched) so the operator can
+   * upload the pinned Lambda zip before creating RelayFunction.
+   */
+  readonly bootstrapBucketsOnly?: boolean;
+  /** Serverless Lambda pins (required unless bootstrapBucketsOnly is true). */
+  readonly artifactKey?: string;
+  readonly artifactSha256?: string;
+  readonly releaseRevision?: string;
+  readonly minimum?: string;
 }
 
 export class AgentAccessStack extends cdk.Stack {
@@ -45,14 +55,14 @@ export class AgentAccessStack extends cdk.Stack {
   public readonly loadBalancer: elbv2.ApplicationLoadBalancer;
   public readonly logGroup: logs.LogGroup;
   public readonly alertTopic: sns.Topic;
-  public readonly relayFunction: lambda.Function;
-  public readonly relayLiveAlias: lambda.Alias;
   public readonly blobBucket: s3.Bucket;
   public readonly artifactBucket: s3.Bucket;
-  public readonly httpApi: apigwv2.HttpApi;
-  public readonly webSocketApi: apigwv2.WebSocketApi;
-  public readonly timerMachine: sfn.StateMachine;
-  public readonly serverlessLogGroup: logs.LogGroup;
+  public readonly relayFunction?: lambda.Function;
+  public readonly relayLiveAlias?: lambda.Alias;
+  public readonly httpApi?: apigwv2.HttpApi;
+  public readonly webSocketApi?: apigwv2.WebSocketApi;
+  public readonly timerMachine?: sfn.StateMachine;
+  public readonly serverlessLogGroup?: logs.LogGroup;
 
   public override get availabilityZones(): string[] {
     if (cdk.Token.isUnresolved(this.region)) {
@@ -163,8 +173,8 @@ export class AgentAccessStack extends cdk.Stack {
       portMappings: [{ containerPort: 8080, protocol: ecs.Protocol.TCP }],
       environment: {
         RELAY_ENV: 'production',
-        RELEASE_REVISION: props.releaseRevision,
-        MIN_CLI_VERSION: props.minimum,
+        RELEASE_REVISION: props.ecsReleaseRevision,
+        MIN_CLI_VERSION: props.ecsMinimum,
         RELAY_DYNAMODB_TABLE: table.tableName,
         PORT: '8080',
         APPLE_BUNDLE_ID: 'com.conncastle.agentaccess',
@@ -404,21 +414,6 @@ export class AgentAccessStack extends cdk.Stack {
     // App Review overlap.
     // =========================================================================
 
-    const serverlessCertificateArn =
-      props.serverlessCertificateArn ??
-      (process.env.SERVERLESS_ACM_CERTIFICATE_ARN && process.env.SERVERLESS_ACM_CERTIFICATE_ARN.trim() !== ''
-        ? process.env.SERVERLESS_ACM_CERTIFICATE_ARN.trim()
-        : new cdk.CfnParameter(this, 'ServerlessAcmCertificateArn', {
-            type: 'String',
-            description: 'ACM certificate ARN covering api.agent-access.dev and ws.agent-access.dev.',
-          }).valueAsString);
-
-    const serverlessCertificate = acm.Certificate.fromCertificateArn(
-      this,
-      'ServerlessCertificate',
-      serverlessCertificateArn,
-    );
-
     const blobBucket = new s3.Bucket(this, 'RelayBlobBucket', {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
@@ -444,6 +439,40 @@ export class AgentAccessStack extends cdk.Stack {
     });
     this.artifactBucket = artifactBucket;
 
+    new cdk.CfnOutput(this, 'RelayArtifactBucketName', {
+      value: artifactBucket.bucketName,
+    });
+    new cdk.CfnOutput(this, 'RelayBlobBucketName', {
+      value: blobBucket.bucketName,
+    });
+
+    if (props.bootstrapBucketsOnly) {
+      return;
+    }
+
+    const artifactKey = props.artifactKey?.trim();
+    const artifactSha256 = props.artifactSha256?.trim();
+    const releaseRevision = props.releaseRevision?.trim();
+    const minimum = props.minimum;
+    if (!artifactKey || !artifactSha256 || !/^[a-f0-9]{64}$/.test(artifactSha256) || !releaseRevision || minimum === undefined) {
+      throw new Error('artifactKey, artifactSha256 (64 lower-hex), releaseRevision, and minimum are required unless bootstrapBucketsOnly is true');
+    }
+
+    const serverlessCertificateArn =
+      props.serverlessCertificateArn ??
+      (process.env.SERVERLESS_ACM_CERTIFICATE_ARN && process.env.SERVERLESS_ACM_CERTIFICATE_ARN.trim() !== ''
+        ? process.env.SERVERLESS_ACM_CERTIFICATE_ARN.trim()
+        : new cdk.CfnParameter(this, 'ServerlessAcmCertificateArn', {
+            type: 'String',
+            description: 'ACM certificate ARN covering api.agent-access.dev and ws.agent-access.dev.',
+          }).valueAsString);
+
+    const serverlessCertificate = acm.Certificate.fromCertificateArn(
+      this,
+      'ServerlessCertificate',
+      serverlessCertificateArn,
+    );
+
     const serverlessLogGroup = new logs.LogGroup(this, 'ServerlessRelayLogGroup', {
       logGroupName: '/aws/lambda/agent-access-relay',
       retention: logs.RetentionDays.ONE_MONTH,
@@ -467,25 +496,32 @@ export class AgentAccessStack extends cdk.Stack {
     });
 
     const wsStageName = 'prod';
+    const artifactCodeSha256Base64 = Buffer.from(artifactSha256, 'hex').toString('base64');
+    // Distinct CDK prefix + full pinned metadata (rev, min, sha256) guarantees
+    // CloudFormation mutates $LATEST configuration before PublishVersion even
+    // after an out-of-band Delivery release or floor-only activation.
+    const versionDescription = `cdk rev:${releaseRevision} min:${minimum} sha256:${artifactSha256}`;
+
     const relayFunction = new lambda.Function(this, 'RelayFunction', {
       runtime: lambda.Runtime.PROVIDED_AL2023,
       architecture: lambda.Architecture.ARM_64,
       handler: 'bootstrap',
       memorySize: 256,
       timeout: cdk.Duration.seconds(30),
-      code: lambda.Code.fromBucket(artifactBucket, props.artifactKey),
-      description: `Agent Access serverless relay (sha256:${props.artifactSha256})`,
+      code: lambda.Code.fromBucket(artifactBucket, artifactKey),
+      description: versionDescription,
       logGroup: serverlessLogGroup,
       currentVersionOptions: {
         removalPolicy: cdk.RemovalPolicy.RETAIN,
-        description: `rev:${props.releaseRevision} sha256:${props.artifactSha256}`,
+        codeSha256: artifactCodeSha256Base64,
+        description: versionDescription,
       },
       environment: {
         RELAY_ENV: 'production',
-        RELEASE_REVISION: props.releaseRevision,
-        MIN_CLI_VERSION: props.minimum,
-        RELAY_ARTIFACT_KEY: props.artifactKey,
-        RELAY_ARTIFACT_SHA256: props.artifactSha256,
+        RELEASE_REVISION: releaseRevision,
+        MIN_CLI_VERSION: minimum,
+        RELAY_ARTIFACT_KEY: artifactKey,
+        RELAY_ARTIFACT_SHA256: artifactSha256,
         RELAY_DYNAMODB_TABLE: table.tableName,
         RELAY_BLOB_BUCKET: blobBucket.bucketName,
         RELAY_WS_ENDPOINT: `https://${webSocketApi.apiId}.execute-api.${this.region}.${this.urlSuffix}/${wsStageName}`,
@@ -691,12 +727,6 @@ export class AgentAccessStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, 'RelayFunctionAliasArn', {
       value: relayLiveAlias.functionArn,
-    });
-    new cdk.CfnOutput(this, 'RelayArtifactBucketName', {
-      value: artifactBucket.bucketName,
-    });
-    new cdk.CfnOutput(this, 'RelayBlobBucketName', {
-      value: blobBucket.bucketName,
     });
     new cdk.CfnOutput(this, 'ServerlessLogGroupName', {
       value: serverlessLogGroup.logGroupName,

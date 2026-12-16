@@ -374,7 +374,9 @@ func (d *dispatcher) handleTimer(ctx context.Context, raw json.RawMessage) (any,
 			evalTime = parsed.UTC()
 		}
 	}
-	d.server.EvaluateRequest(ctx, ev.RequestID, evalTime)
+	if err := d.server.EvaluateRequest(ctx, ev.RequestID, evalTime); err != nil {
+		return nil, err
+	}
 	return map[string]string{"status": "ok"}, nil
 }
 

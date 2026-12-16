@@ -1077,7 +1077,7 @@ func (s *MemoryStore) ReleaseReadyLock(_ context.Context, requestID string, atte
 	r := m.Record
 	if applyExpiryInPlace(r, now) {
 		m.AttemptLeaseUntil = 0
-		return cloneRecord(r), false, nil
+		return nil, false, ErrExpired
 	}
 	if r.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || r.Attempt != attempt {
 		return cloneRecord(r), false, nil
@@ -1428,6 +1428,17 @@ func (s *MemoryStore) SetRequestMacGrace(_ context.Context, userID, requestID st
 		return false, nil
 	}
 	m.MacGraceUntil = graceUntil
+	return true, nil
+}
+
+func (s *MemoryStore) ClearRequestMacGrace(_ context.Context, userID, requestID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+		return false, nil
+	}
+	m.MacGraceUntil = 0
 	return true, nil
 }
 

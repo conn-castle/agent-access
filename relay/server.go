@@ -236,7 +236,7 @@ func NewServer(store Store, clock Clock, notifier Notifier, logger *slog.Logger,
 			if fireAt.After(evalTime) {
 				evalTime = fireAt
 			}
-			s.EvaluateRequest(ctx, reqID, evalTime)
+			s.evaluateRequestBestEffort(ctx, reqID, evalTime)
 		})
 		s.timerScheduler = lt
 		s.localTimer = lt
@@ -1298,7 +1298,7 @@ func (s *Server) handleRevokeDeviceOrHost(w http.ResponseWriter, r *http.Request
 					s.pokeMacs(r.Context(), principal.UserID, now, m.Record.Id)
 				}
 			}
-			s.EvaluateRequest(r.Context(), m.Record.Id, now)
+			s.evaluateRequestBestEffort(r.Context(), m.Record.Id, now)
 		}
 	default:
 		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "device or host not found")
@@ -1467,7 +1467,7 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("host_id", rec.HostId),
 		slog.String("state", protocol.FormatRequestState(rec.State)),
 	)
-	s.EvaluateRequest(r.Context(), rec.Id, now)
+	s.evaluateRequestBestEffort(r.Context(), rec.Id, now)
 	s.writeProto(w, http.StatusCreated, rec)
 }
 
@@ -1479,7 +1479,7 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, prin
 	now := s.clock.Now()
 	if metas, err := s.store.ListActiveRequestMetas(r.Context(), principal.UserID); err == nil {
 		for _, m := range metas {
-			s.EvaluateRequest(r.Context(), m.Record.Id, now)
+			s.evaluateRequestBestEffort(r.Context(), m.Record.Id, now)
 		}
 	}
 	active, err := s.store.ListActiveRequests(r.Context(), principal.UserID, now)
@@ -1507,7 +1507,7 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, princi
 		return
 	}
 	if !protocol.IsTerminalState(meta.Record.State) {
-		s.EvaluateRequest(r.Context(), reqID, now)
+		s.evaluateRequestBestEffort(r.Context(), reqID, now)
 	}
 	rec, err := s.store.GetRequest(r.Context(), reqID, now)
 	if err != nil {
@@ -1578,7 +1578,7 @@ func (s *Server) handleReadyRequest(w http.ResponseWriter, r *http.Request, prin
 		slog.Uint64("attempt", uint64(rec.Attempt)),
 	)
 	s.pokeMacs(r.Context(), principal.UserID, now, reqID)
-	s.EvaluateRequest(r.Context(), reqID, now)
+	s.evaluateRequestBestEffort(r.Context(), reqID, now)
 	s.writeProto(w, http.StatusOK, &pb.ReadyResponse{Request: rec})
 }
 
@@ -1617,7 +1617,7 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 		s.clearMobileNotifications(r.Context(), rec.UserId, reqID)
 	}
 	s.pokeMacs(r.Context(), rec.UserId, now, reqID)
-	s.EvaluateRequest(r.Context(), reqID, now)
+	s.evaluateRequestBestEffort(r.Context(), reqID, now)
 	s.writeProto(w, http.StatusOK, rec)
 }
 

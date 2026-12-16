@@ -141,9 +141,17 @@ ECS service in `AgentAccessStack`:
   and `wss://ws.agent-access.dev` (API Gateway WebSocket API), sharing a single
   ACM certificate (`ServerlessAcmCertificateArn`).
 - Existing `RelayTable` keeps its original logical ID (zero table replacement);
-  the serverless relay isolates its active-request pointers under `SACTREQ#` so
-  existing ECS (`relay.agent-access.dev`) stays undisturbed during Apple App
-  Review overlap.
+  the serverless relay stamps `relay_mode="serverless"` on its `REQ#<id>/META`
+  rows and isolates its active-request pointers under `SACTREQ#` so existing
+  ECS (`relay.agent-access.dev`) stays undisturbed during Apple App Review
+  overlap.
+- Legacy ECS and serverless Lambda have separate CDK pins so updating Lambda
+  revisions or raising the serverless `MIN_CLI_VERSION` floor never restarts or
+  alters the legacy ECS task:
+  - Legacy ECS pins: `RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`,
+    `ECS_MIN_CLI_VERSION`, `ACM_CERTIFICATE_ARN`.
+  - Serverless Lambda pins: `RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`,
+    `RELEASE_REVISION`, `MIN_CLI_VERSION`, `SERVERLESS_ACM_CERTIFICATE_ARN`.
 - Scope the delivery OIDC role to its own `iam:GetRole`,
   `cloudformation:DescribeStacks` on `AgentAccessStack`, `s3:PutObject` on
   `RelayArtifactBucket` (`releases/*`), and `lambda:GetAlias`,
@@ -152,6 +160,33 @@ ECS service in `AgentAccessStack`:
   `lambda:UpdateAlias` on `RelayFunction` in `us-east-1`. No bootstrap roles,
   shared asset writes or CloudFormation writes. Review all workflow and Lambda
   artifact inputs as production code with access to relay data and SSM secrets.
+
+### First serverless deployment (bootstrap sequence)
+
+Because `RelayArtifactBucket` and `RelayFunction` live in the same stack and
+`RelayFunction` validates `CodeSha256` against the pinned S3 object at creation,
+perform the initial Phase 1 deployment in three operator steps while Delivery is
+paused:
+
+1. **Stage S3 buckets (no ECS or `RelayTable` changes):** Synthesize and deploy
+   with `RELAY_BOOTSTRAP_BUCKETS_ONLY=1` alongside the live legacy ECS pins
+   (`RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`, `ECS_MIN_CLI_VERSION`,
+   `ACM_CERTIFICATE_ARN`). Confirm the change set only adds `RelayArtifactBucket`
+   and `RelayBlobBucket`, then record the `RelayArtifactBucketName` stack output.
+2. **Build and upload the initial pinned Lambda zip:** From the reviewed `main`
+   commit, run `./delivery/package-lambda.sh HEAD bin/relay-lambda.zip`. Note
+   the printed `RELEASE_REVISION`, `RELAY_ARTIFACT_KEY`, and
+   `RELAY_ARTIFACT_SHA256`, then upload the zip:
+   `aws s3 cp bin/relay-lambda.zip "s3://<RelayArtifactBucketName>/<RELAY_ARTIFACT_KEY>"`.
+3. **Create the serverless relay stack and DNS records:** Deploy `AgentAccessStack`
+   without `RELAY_BOOTSTRAP_BUCKETS_ONLY`, pinning both the legacy ECS vars
+   (unchanged) and the serverless vars from step 2 (`RELAY_ARTIFACT_KEY`,
+   `RELAY_ARTIFACT_SHA256`, `RELEASE_REVISION`, `MIN_CLI_VERSION`,
+   `SERVERLESS_ACM_CERTIFICATE_ARN`). Point Cloudflare CNAME records for
+   `api.agent-access.dev` and `ws.agent-access.dev` to
+   `ServerlessHttpApiCustomDomainTarget` and
+   `ServerlessWebSocketApiCustomDomainTarget`, then verify
+   `https://api.agent-access.dev/healthz` and `/v1/cli/version`.
 
 Web and TestFlight can run with `DELIVERY_ENABLED=true` while relay setup
 is pending. Keep `FIRST_READERS` unset until the first activation prerequisites
@@ -168,11 +203,13 @@ code and infrastructure changes stay held until the infrastructure is verified.
 For later infrastructure changes pause Delivery and wait for runs to finish.
 Apply changes separately as an operator. Pin the live Lambda artifact's
 `RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`, `RELEASE_REVISION`,
-`MIN_CLI_VERSION`, and `SERVERLESS_ACM_CERTIFICATE_ARN` (plus the parallel
-legacy ECS `RELAY_IMAGE_DIGEST` and `ACM_CERTIFICATE_ARN` during Phase 1
-overlap) at CDK synth. Review the change set to confirm `RelayTable` is never
-replaced. CDK retains published Lambda versions for instant rollback. Verify
-actual roles, `live` alias version, table, `https://api.agent-access.dev`
+`MIN_CLI_VERSION`, and `SERVERLESS_ACM_CERTIFICATE_ARN` alongside the separate
+legacy ECS pins (`RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`,
+`ECS_MIN_CLI_VERSION`, `ACM_CERTIFICATE_ARN`) at CDK synth. Review the change
+set to confirm `RelayTable` and legacy ECS are untouched. Both CDK and
+`delivery/relay.sh` enforce the pinned zip SHA-256 via `CodeSha256` on
+`PublishVersion` and retain published Lambda versions for instant rollback.
+Verify actual roles, `live` alias version, table, `https://api.agent-access.dev`
 revision, and CLI floor after applying. Only then update `VERIFIED_INFRA_TREE`
 and resume. Infrastructure alone needs no relay code receipt.
 

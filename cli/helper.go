@@ -1048,6 +1048,19 @@ func serveHostConnection(
 	gapSweep := time.NewTicker(250 * time.Millisecond)
 	defer gapSweep.Stop()
 
+	abortPreCipherAttempt := func(att uint32, event string, cause error) (bool, *hostSocket, error) {
+		logHelperEventFields(requestID, event, cause, fmt.Sprintf("attempt=%d", att))
+		if att > *highestAttempt {
+			*highestAttempt = att
+		}
+		for k := range preCipherBufs {
+			if k <= att {
+				delete(preCipherBufs, k)
+			}
+		}
+		return false, nil, fmt.Errorf("abort attempt %d (%s): %w", att, event, cause)
+	}
+
 	for {
 		if proactiveDue && len(preCipherBufs) == 0 {
 			newHS, isTerm, swapErr := tryProactiveSwap()
@@ -1077,8 +1090,7 @@ func serveHostConnection(
 		case now := <-gapSweep.C:
 			for att, buf := range preCipherBufs {
 				if buf.HasGap() && now.Sub(buf.GapSince()) >= reorderGapTimeout {
-					logHelperEventFields(requestID, "pre_cipher_reorder_gap_timeout", errReorderGapTimeout, fmt.Sprintf("attempt=%d", att))
-					delete(preCipherBufs, att)
+					return abortPreCipherAttempt(att, "pre_cipher_reorder_gap_timeout", errReorderGapTimeout)
 				}
 			}
 			continue
@@ -1116,9 +1128,7 @@ func serveHostConnection(
 			}
 			ready, pushErr := buf.Push(item.entry, time.Now())
 			if pushErr != nil {
-				logHelperEventFields(requestID, "pre_cipher_reorder_failed", pushErr, fmt.Sprintf("attempt=%d", item.attempt))
-				delete(preCipherBufs, item.attempt)
-				continue
+				return abortPreCipherAttempt(item.attempt, "pre_cipher_reorder_failed", pushErr)
 			}
 			if len(ready) == 0 {
 				continue
@@ -1128,9 +1138,7 @@ func serveHostConnection(
 			wf, resErr := resolveReorderEntry(connCtx, client, ready[0])
 			buf.ResetGapClock(time.Now())
 			if resErr != nil {
-				logHelperEventFields(requestID, "start_blob_fetch_failed", resErr, fmt.Sprintf("attempt=%d", item.attempt))
-				delete(preCipherBufs, item.attempt)
-				continue
+				return abortPreCipherAttempt(item.attempt, "start_blob_fetch_failed", resErr)
 			}
 			if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hs.hostNonce) {
 				logHelperEvent(requestID, "session_nonce_mismatch", nil)

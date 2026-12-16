@@ -112,6 +112,7 @@ public final class AppCoordinator {
     private let attemptTracker: AttemptTracker
     private let accountKeyRetryDelays: [Duration]
     private let loopbackTimeout: Duration
+    private let completedDrainTimeout: Duration
     private let testTranscriptStepDelay: Duration
     private let localMachineFingerprint: String?
     private let clock: @Sendable () -> Date
@@ -149,6 +150,7 @@ public final class AppCoordinator {
             .milliseconds(2000),
         ],
         loopbackTimeout: Duration = .seconds(15),
+        completedDrainTimeout: Duration = .seconds(5),
         testTranscriptStepDelay: Duration = .seconds(2),
         localMachineFingerprint: String? = nil,
         clock: @escaping @Sendable () -> Date = Date.init
@@ -162,6 +164,7 @@ public final class AppCoordinator {
         self.deviceName = deviceName
         self.accountKeyRetryDelays = accountKeyRetryDelays
         self.loopbackTimeout = loopbackTimeout
+        self.completedDrainTimeout = completedDrainTimeout
         self.testTranscriptStepDelay = testTranscriptStepDelay
         if let localMachineFingerprint {
             self.localMachineFingerprint = localMachineFingerprint
@@ -1188,27 +1191,52 @@ public final class AppCoordinator {
     private func receiveWithGapDeadline(
         socket: AppSessionSocket,
         reorderBuffer: SessionReorderBuffer,
-        gapTimeout: Duration
+        gapTimeout: Duration,
+        extraDeadline: ContinuousClock.Instant? = nil
     ) async throws -> AppSessionInboundEvent {
-        guard let gapSince = reorderBuffer.gapSince, reorderBuffer.hasGap else {
+        let now = ContinuousClock.now
+        var deadline = extraDeadline
+        if let gapSince = reorderBuffer.gapSince, reorderBuffer.hasGap {
+            let gapDeadline = gapSince + gapTimeout
+            if let existing = deadline {
+                deadline = min(existing, gapDeadline)
+            } else {
+                deadline = gapDeadline
+            }
+        }
+        guard let deadline else {
             return try await socket.receive()
         }
-        let elapsed = gapSince.duration(to: .now)
-        if elapsed >= gapTimeout {
+        if now >= deadline {
             throw SessionReorderError.gapTimeout
         }
-        let remaining = gapTimeout - elapsed
-        return try await withThrowingTaskGroup(of: AppSessionInboundEvent.self) { group in
-            group.addTask {
-                try await socket.receive()
-            }
-            group.addTask {
+        let remaining = now.duration(to: deadline)
+
+        final class TimeoutFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            var isSet: Bool { lock.withLock { value } }
+        }
+        let timedOut = TimeoutFlag()
+        let timeoutTask = Task {
+            do {
                 try await Task.sleep(for: remaining)
+            } catch {
+                return
+            }
+            timedOut.set()
+            socket.close(reason: "receive deadline expired")
+        }
+        defer { timeoutTask.cancel() }
+
+        do {
+            return try await socket.receive()
+        } catch {
+            if timedOut.isSet {
                 throw SessionReorderError.gapTimeout
             }
-            let event = try await group.next()!
-            group.cancelAll()
-            return event
+            throw error
         }
     }
 
@@ -1253,6 +1281,47 @@ public final class AppCoordinator {
         }
     }
 
+    private func reconcileTerminalSessionClose(
+        requestID: String,
+        attempt: UInt32,
+        sessionInstanceID: UUID,
+        detail: String,
+        expectedCompleted: Bool
+    ) async {
+        guard activeSessionInstanceID == sessionInstanceID else { return }
+        if expectedCompleted {
+            if let authoritative = try? await relayClient.getRequest(id: requestID) {
+                guard activeSessionInstanceID == sessionInstanceID else { return }
+                if authoritative.state == .completed {
+                    activeSession?.isCompleted = true
+                    requests.removeAll { $0.id == requestID }
+                    cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
+                    scheduleCompletedAutoDismiss(for: sessionInstanceID)
+                    return
+                }
+                finalizeTerminalSessionClose(
+                    requestID: requestID,
+                    attempt: attempt,
+                    sessionInstanceID: sessionInstanceID,
+                    detail: formatRequestState(authoritative.state)
+                )
+                return
+            }
+            guard activeSessionInstanceID == sessionInstanceID else { return }
+            activeSession?.isCompleted = true
+            requests.removeAll { $0.id == requestID }
+            cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
+            scheduleCompletedAutoDismiss(for: sessionInstanceID)
+            return
+        }
+        finalizeTerminalSessionClose(
+            requestID: requestID,
+            attempt: attempt,
+            sessionInstanceID: sessionInstanceID,
+            detail: detail
+        )
+    }
+
     private func runSessionReceiveLoop(
         requestID: String,
         attempt: UInt32,
@@ -1263,6 +1332,8 @@ public final class AppCoordinator {
         var reorderBuffer = SessionReorderBuffer()
         var sawTerminalClose = false
         var terminalDetail = ""
+        var awaitingCompletedExit = false
+        var terminalDrainDeadline: ContinuousClock.Instant?
 
         while !Task.isCancelled {
             guard activeSessionInstanceID == sessionInstanceID else { return }
@@ -1270,7 +1341,8 @@ public final class AppCoordinator {
                 let event = try await receiveWithGapDeadline(
                     socket: socket,
                     reorderBuffer: reorderBuffer,
-                    gapTimeout: SessionReorderBuffer.defaultGapTimeout
+                    gapTimeout: SessionReorderBuffer.defaultGapTimeout,
+                    extraDeadline: terminalDrainDeadline
                 )
                 guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
 
@@ -1292,10 +1364,20 @@ public final class AppCoordinator {
                     entry = .blobRef(ref)
                 case .socketClosed(let reason, let detail):
                     if reason == .requestTerminal {
-                        if reorderBuffer.hasGap {
-                            // Finish draining buffered frames & head-of-line blobs before closing UI.
+                        let isCompleted = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "completed"
+                        if reorderBuffer.hasGap || isCompleted {
+                            // Finish draining buffered frames & any in-flight ordered
+                            // CommandExited (e.g. when SocketPing observed COMPLETED
+                            // while the relay was clearing APNs notifications before
+                            // forwarding CommandExited).
                             sawTerminalClose = true
                             terminalDetail = detail
+                            if isCompleted {
+                                awaitingCompletedExit = true
+                                if terminalDrainDeadline == nil {
+                                    terminalDrainDeadline = .now + completedDrainTimeout
+                                }
+                            }
                             continue
                         }
                         finalizeTerminalSessionClose(
@@ -1328,8 +1410,12 @@ public final class AppCoordinator {
                             ref: ref,
                             timeout: SessionReorderBuffer.defaultBlobFetchTimeout
                         )
-                        // Exclude blob download time from the 5s reorder gap timeout.
-                        reorderBuffer.resetGapClock(now: .now)
+                        // Exclude blob download time from reorder & completed drain timeouts.
+                        let afterBlob = ContinuousClock.now
+                        reorderBuffer.resetGapClock(now: afterBlob)
+                        if awaitingCompletedExit {
+                            terminalDrainDeadline = afterBlob + completedDrainTimeout
+                        }
                     }
                     guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
                     let sessionFrame = try cipher.open(wireFrame)
@@ -1343,7 +1429,7 @@ public final class AppCoordinator {
                     }
                 }
 
-                if sawTerminalClose && !reorderBuffer.hasGap {
+                if sawTerminalClose && !awaitingCompletedExit && !reorderBuffer.hasGap {
                     finalizeTerminalSessionClose(
                         requestID: requestID,
                         attempt: attempt,
@@ -1357,11 +1443,12 @@ public final class AppCoordinator {
             } catch let reorderErr as SessionReorderError {
                 guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
                 if sawTerminalClose {
-                    finalizeTerminalSessionClose(
+                    await reconcileTerminalSessionClose(
                         requestID: requestID,
                         attempt: attempt,
                         sessionInstanceID: sessionInstanceID,
-                        detail: terminalDetail
+                        detail: terminalDetail,
+                        expectedCompleted: awaitingCompletedExit
                     )
                     return
                 }
@@ -1376,11 +1463,12 @@ public final class AppCoordinator {
             } catch let relayErr as RelayClientError {
                 guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
                 if sawTerminalClose {
-                    finalizeTerminalSessionClose(
+                    await reconcileTerminalSessionClose(
                         requestID: requestID,
                         attempt: attempt,
                         sessionInstanceID: sessionInstanceID,
-                        detail: terminalDetail
+                        detail: terminalDetail,
+                        expectedCompleted: awaitingCompletedExit
                     )
                     return
                 }

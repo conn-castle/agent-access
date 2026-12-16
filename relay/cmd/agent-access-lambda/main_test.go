@@ -339,3 +339,44 @@ func TestLambdaDispatcherDisconnectAndMissingEnv(t *testing.T) {
 		t.Fatalf("unexpected non-empty marshaled empty ListRequestsResponse")
 	}
 }
+
+type failingTimerStore struct {
+	*relay.MemoryStore
+	getErr error
+}
+
+func (f *failingTimerStore) GetRequestMeta(ctx context.Context, requestID string) (*relay.RequestMeta, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return f.MemoryStore.GetRequestMeta(ctx, requestID)
+}
+
+func TestLambdaTimerPropagatesOperationalErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clk := &fakeClock{now: now}
+	store := &failingTimerStore{
+		MemoryStore: relay.NewMemoryStore(),
+		getErr:      errors.New("dynamodb transient timeout"),
+	}
+	cfg := relay.DefaultConfig()
+	cfg.Gateway = newFakeGateway()
+	srv := relay.NewServer(store, clk, nil, nil, cfg)
+	disp := &dispatcher{server: srv, clock: clk}
+
+	timerEv, _ := json.Marshal(relay.TimerEvent{
+		Source:    "timer",
+		RequestID: "req_0123456789abcdef0123456789abcdef",
+		FireAt:    now.Format(time.RFC3339),
+	})
+	if _, err := disp.Handle(ctx, timerEv); err == nil {
+		t.Fatal("expected handleTimer to return error on transient store failure so Step Functions retries")
+	}
+
+	// Missing request must still succeed idempotently.
+	store.getErr = nil
+	if _, err := disp.Handle(ctx, timerEv); err != nil {
+		t.Fatalf("expected nil on missing request timer event, got %v", err)
+	}
+}

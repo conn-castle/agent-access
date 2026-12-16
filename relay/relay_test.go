@@ -3752,3 +3752,366 @@ func TestRequestReaderUpgrade(t *testing.T) {
 		t.Fatalf("unsalted write without released version: %d", code)
 	}
 }
+
+type hookedRelayStore struct {
+	*MemoryStore
+	onGetRequestMeta func() error
+	onComplete       func() error
+	onReleaseReady   func() error
+	onSetMacGrace    func() error
+	onListWSMacs     func() ([]*WSMacRecord, error, bool)
+}
+
+func (h *hookedRelayStore) GetRequestMeta(ctx context.Context, requestID string) (*RequestMeta, error) {
+	if h.onGetRequestMeta != nil {
+		if err := h.onGetRequestMeta(); err != nil {
+			return nil, err
+		}
+	}
+	return h.MemoryStore.GetRequestMeta(ctx, requestID)
+}
+
+func (h *hookedRelayStore) CompleteRequest(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
+	if h.onComplete != nil {
+		if err := h.onComplete(); err != nil {
+			return nil, err
+		}
+	}
+	return h.MemoryStore.CompleteRequest(ctx, requestID, attempt, now)
+}
+
+func (h *hookedRelayStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
+	if h.onReleaseReady != nil {
+		if err := h.onReleaseReady(); err != nil {
+			return nil, false, err
+		}
+	}
+	return h.MemoryStore.ReleaseReadyLock(ctx, requestID, attempt, now)
+}
+
+func (h *hookedRelayStore) SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error) {
+	if h.onSetMacGrace != nil {
+		if err := h.onSetMacGrace(); err != nil {
+			return false, err
+		}
+	}
+	return h.MemoryStore.SetRequestMacGrace(ctx, userID, requestID, graceUntil, nowSec)
+}
+
+func (h *hookedRelayStore) ListWSMacs(ctx context.Context, userID string, now time.Time) ([]*WSMacRecord, error) {
+	if h.onListWSMacs != nil {
+		if macs, err, override := h.onListWSMacs(); override {
+			return macs, err
+		}
+	}
+	return h.MemoryStore.ListWSMacs(ctx, userID, now)
+}
+
+type failingTimerScheduler struct {
+	err error
+}
+
+func (f *failingTimerScheduler) Schedule(context.Context, string, time.Time) error {
+	return f.err
+}
+
+type capturingGateway struct {
+	mu     sync.Mutex
+	frames map[string][]*pb.RelaySocketFrame
+}
+
+func newCapturingGateway() *capturingGateway {
+	return &capturingGateway{frames: make(map[string][]*pb.RelaySocketFrame)}
+}
+
+func (g *capturingGateway) PostToConnection(_ context.Context, connID string, payload []byte) error {
+	frame, err := protocol.DecodeRelaySocketFrame(payload)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.frames[connID] = append(g.frames[connID], frame)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *capturingGateway) DeleteConnection(context.Context, string) error { return nil }
+
+func (g *capturingGateway) count(connID string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.frames[connID])
+}
+
+func (g *capturingGateway) last(connID string) *pb.RelaySocketFrame {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	list := g.frames[connID]
+	if len(list) == 0 {
+		return nil
+	}
+	return list[len(list)-1]
+}
+
+func TestCommandExitedCommitBeforeForwardErrorAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	setupBound := func(t *testing.T, reqID string) (*Server, *hookedRelayStore, *capturingGateway, *fakeClock) {
+		t.Helper()
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, &recordingNotifier{}, nil, cfg)
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if _, err := hs.BindHostSession(ctx, reqID, "h1", "conn-host", bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hs.TryAcquireReadyLock(ctx, "u1", reqID, "dev-1", now.Add(45*time.Second), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hs.BindAppSession(ctx, reqID, "u1", "dev-1", "conn-app", 1, now.Add(45*time.Second), now); err != nil {
+			t.Fatal(err)
+		}
+		return srv, hs, gw, clk
+	}
+
+	makeExitFrame := func(reqID string, outcome pb.CommandOutcome) []byte {
+		raw, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_WireFrame{
+				WireFrame: &pb.WireFrame{
+					RequestId:       reqID,
+					Attempt:         1,
+					Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+					HostNonce:       bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize),
+					AppNonce:        bytes.Repeat([]byte{0x22}, protocol.SessionNonceSize),
+					TerminalOutcome: outcome,
+					Envelope: &pb.EncryptedEnvelope{
+						Version:    1,
+						Seq:        2,
+						Ciphertext: bytes.Repeat([]byte{0xaa}, protocol.AESGCMTagSize+4),
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// 1. CompleteRequest store error -> returns 500 and MUST NOT forward CommandExited(COMPLETED).
+	req1 := testReqID(911)
+	srv1, hs1, gw1, _ := setupBound(t, req1)
+	hs1.onComplete = func() error { return errors.New("ddb unavailable") }
+	if status := srv1.HandleWSMessage(ctx, "conn-host", makeExitFrame(req1, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)); status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on CompleteRequest store error, got %d", status)
+	}
+	if gw1.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames on CompleteRequest error, got %d", gw1.count("conn-app"))
+	}
+
+	// 2. Concurrent cancellation before CommandExited(COMPLETED) -> MUST NOT forward COMPLETED.
+	req2 := testReqID(912)
+	srv2, hs2, gw2, _ := setupBound(t, req2)
+	if _, err := hs2.CancelRequest(ctx, "u1", "h1", req2, now); err != nil {
+		t.Fatal(err)
+	}
+	if status := srv2.HandleWSMessage(ctx, "conn-host", makeExitFrame(req2, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)); status != http.StatusOK {
+		t.Fatalf("expected 200 on cancelled CompleteRequest, got %d", status)
+	}
+	if gw2.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames after cancellation, got %d", gw2.count("conn-app"))
+	}
+
+	// 3. Expired before CommandExited(COMPLETED) -> triggers NotifyRequestTerminal(REQUEST_TERMINAL), NOT COMPLETED.
+	req3 := testReqID(913)
+	srv3, _, gw3, clk3 := setupBound(t, req3)
+	clk3.Advance(2 * time.Hour)
+	srv3.HandleWSMessage(ctx, "conn-host", makeExitFrame(req3, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED))
+	last3 := gw3.last("conn-app")
+	if last3 == nil || last3.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected REQUEST_TERMINAL close on expired CommandExited, got %+v", last3)
+	}
+
+	// 4. Successful COMPLETED + idempotent duplicate COMPLETED both forward cleanly.
+	req4 := testReqID(914)
+	srv4, _, gw4, _ := setupBound(t, req4)
+	exitCompleted := makeExitFrame(req4, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)
+	if status := srv4.HandleWSMessage(ctx, "conn-host", exitCompleted); status != http.StatusOK {
+		t.Fatalf("first COMPLETED status %d", status)
+	}
+	if status := srv4.HandleWSMessage(ctx, "conn-host", exitCompleted); status != http.StatusOK {
+		t.Fatalf("duplicate COMPLETED status %d", status)
+	}
+	if gw4.count("conn-app") != 2 {
+		t.Fatalf("expected 2 forwarded COMPLETED frames (initial + idempotent duplicate), got %d", gw4.count("conn-app"))
+	}
+
+	// 5. ReleaseReadyLock store error on FAILED -> returns 500 and MUST NOT forward.
+	req5 := testReqID(915)
+	srv5, hs5, gw5, _ := setupBound(t, req5)
+	hs5.onReleaseReady = func() error { return errors.New("ddb write error") }
+	if status := srv5.HandleWSMessage(ctx, "conn-host", makeExitFrame(req5, pb.CommandOutcome_COMMAND_OUTCOME_FAILED)); status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on ReleaseReadyLock error, got %d", status)
+	}
+	if gw5.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames on ReleaseReadyLock error, got %d", gw5.count("conn-app"))
+	}
+
+	// 6. Expired before CommandExited(FAILED) -> runs NotifyRequestTerminal(REQUEST_TERMINAL), NOT FAILED.
+	req6 := testReqID(916)
+	srv6, _, gw6, clk6 := setupBound(t, req6)
+	clk6.Advance(2 * time.Hour)
+	srv6.HandleWSMessage(ctx, "conn-host", makeExitFrame(req6, pb.CommandOutcome_COMMAND_OUTCOME_FAILED))
+	last6 := gw6.last("conn-app")
+	if last6 == nil || last6.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected REQUEST_TERMINAL on expired FAILED exit, got %+v", last6)
+	}
+}
+
+func TestEvaluateRequestErrorPropagationAndMacGraceRaceOrdering(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("propagates_store_and_scheduler_errors_while_missing_and_terminal_are_nil", func(t *testing.T) {
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		cfg := DefaultConfig()
+		cfg.TimerScheduler = &failingTimerScheduler{err: errors.New("sfn throttled")}
+		srv := NewServer(hs, clk, &recordingNotifier{}, nil, cfg)
+
+		// Missing request -> idempotent nil.
+		if err := srv.EvaluateRequest(ctx, testReqID(920), now); err != nil {
+			t.Fatalf("expected nil for missing request, got %v", err)
+		}
+
+		// Store read error -> non-nil operational error.
+		hs.onGetRequestMeta = func() error { return errors.New("ddb transient read failure") }
+		if err := srv.EvaluateRequest(ctx, testReqID(921), now); err == nil {
+			t.Fatal("expected error from EvaluateRequest on transient GetRequestMeta failure")
+		}
+		hs.onGetRequestMeta = nil
+
+		// Scheduler failure -> non-nil operational error.
+		reqID := testReqID(922)
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_SNOOZED,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Add(5 * time.Minute).Unix(),
+			EscalateAt: now.Add(10 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if err := srv.EvaluateRequest(ctx, reqID, now); err == nil {
+			t.Fatal("expected error from EvaluateRequest on TimerScheduler.Schedule failure")
+		}
+	})
+
+	t.Run("rechecks_grace_after_observing_no_macs_and_retains_wsmac_on_grace_error_and_explicit_lock_clears_grace", func(t *testing.T) {
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		notif := &recordingNotifier{}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, notif, nil, cfg)
+
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_, dHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-mac", UserID: "u1", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, CreatedAt: now,
+		}, dHash)
+		_, iHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-ios", UserID: "u1", Name: "iPhone", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS, APNSToken: "tok-ios", CreatedAt: now,
+		}, iHash)
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac-1",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(time.Hour),
+		})
+
+		reqID := testReqID(923)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if err := srv.EvaluateRequest(ctx, reqID, now); err != nil {
+			t.Fatalf("initial EvaluateRequest: %v", err)
+		}
+		_, _ = hs.MarkRequestMacAcked(ctx, "u1", reqID)
+
+		// Sub-case A: Failed SetRequestMacGrace during handleMacGone must NOT delete WSMAC.
+		hs.onSetMacGrace = func() error { return errors.New("ddb grace write failed") }
+		srv.handleMacGone(ctx, "u1", "dev-mac", "conn-mac-1", now.Add(5*time.Second), "")
+		hs.onSetMacGrace = nil
+		macsAfterErr, _ := hs.ListWSMacs(ctx, "u1", now.Add(5*time.Second))
+		if len(macsAfterErr) != 1 {
+			t.Fatalf("expected WSMAC retained when SetRequestMacGrace fails, got %d", len(macsAfterErr))
+		}
+
+		// Sub-case B: Race where EvaluateRequest reads MacGraceUntil==0, then handleMacGone writes
+		// grace and deletes WSMAC BEFORE ListWSMacs returns 0 Macs. Recheck must prevent immediate APNs!
+		raceInjected := false
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			if !raceInjected {
+				raceInjected = true
+				srv.handleMacGone(ctx, "u1", "dev-mac", "conn-mac-1", now.Add(5*time.Second), reqID)
+			}
+			return nil, nil, false
+		}
+		if err := srv.EvaluateRequest(ctx, reqID, now.Add(5*time.Second)); err != nil {
+			t.Fatalf("race EvaluateRequest: %v", err)
+		}
+		hs.onListWSMacs = nil
+		if pushes, _ := notif.counts(); pushes != 0 {
+			t.Fatalf("expected 0 APNs pushes during 45s disconnect grace despite stale initial meta, got %d", pushes)
+		}
+
+		// Sub-case C: Mac reconnects during the 45s grace window, then user explicitly sends LOCKED.
+		// Explicit LOCKED must clear the leftover future mac_grace_until and escalate immediately!
+		_ = hs.PutWSConn(ctx, &WSConnRecord{
+			ConnID: "conn-mac-2", Role: WSRoleMac, UserID: "u1", DeviceID: "dev-mac", ExpiresAt: now.Add(time.Hour),
+		})
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac-2",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(time.Hour),
+		})
+		clk.Advance(10 * time.Second) // still 40s left in old disconnect grace!
+		lockBytes, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+				MacPresenceUpdate: &pb.MacPresenceUpdate{
+					Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.HandleWSMessage(ctx, "conn-mac-2", lockBytes)
+		if pushes, _ := notif.counts(); pushes != 1 {
+			t.Fatalf("expected explicit LOCKED after reconnect to override old grace and escalate immediately, got %d pushes", pushes)
+		}
+	})
+}

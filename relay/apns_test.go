@@ -617,3 +617,143 @@ func TestAPNsNotifier_SharedJWTStoreAdoptionAndAgeCheck(t *testing.T) {
 		t.Fatal("expected instance C to rotate JWT once shared token reached 40m age")
 	}
 }
+
+type faultAPNsJWTStore struct {
+	getFn func(ctx context.Context) (*APNsJWTRecord, error)
+	putFn func(ctx context.Context, prev time.Time, rec *APNsJWTRecord) (bool, error)
+}
+
+func (f *faultAPNsJWTStore) GetAPNsJWT(ctx context.Context) (*APNsJWTRecord, error) {
+	return f.getFn(ctx)
+}
+
+func (f *faultAPNsJWTStore) PutAPNsJWT(ctx context.Context, prev time.Time, rec *APNsJWTRecord) (bool, error) {
+	return f.putFn(ctx, prev, rec)
+}
+
+func TestAPNsNotifier_SharedJWTFailClosedOnStoreErrorsAndContention(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	_, esPEM := generateTestES256PEM(t)
+
+	cases := []struct {
+		name      string
+		jwtStore  func(now time.Time) APNsJWTStore
+		wantSent  int
+		wantTrans int
+		wantAuth  string
+	}{
+		{
+			name: "get_store_error_fails_transiently_without_sending",
+			jwtStore: func(time.Time) APNsJWTStore {
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) { return nil, errors.New("ddb throttled") },
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) {
+						t.Fatal("put must not be called on GetAPNsJWT error")
+						return false, nil
+					},
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+		{
+			name: "put_store_error_fails_transiently_without_caching_loser",
+			jwtStore: func(time.Time) APNsJWTStore {
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) { return nil, ErrNotFound },
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) {
+						return false, errors.New("ddb write failed")
+					},
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+		{
+			name: "lost_contention_adopts_fresh_winner",
+			jwtStore: func(now time.Time) APNsJWTStore {
+				calls := 0
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) {
+						calls++
+						if calls == 1 {
+							return nil, ErrNotFound
+						}
+						return &APNsJWTRecord{JWT: "winner.jwt.token", IssuedAt: now}, nil
+					},
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) { return false, nil },
+				}
+			},
+			wantSent:  1,
+			wantTrans: 0,
+			wantAuth:  "bearer winner.jwt.token",
+		},
+		{
+			name: "lost_contention_with_failed_or_stale_reread_fails_transiently",
+			jwtStore: func(now time.Time) APNsJWTStore {
+				calls := 0
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) {
+						calls++
+						if calls == 1 {
+							return nil, ErrNotFound
+						}
+						return &APNsJWTRecord{JWT: "stale.winner", IssuedAt: now.Add(-50 * time.Minute)}, nil
+					},
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) { return false, nil },
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var auths []string
+			ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auths = append(auths, r.Header.Get("authorization"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			ts.EnableHTTP2 = true
+			ts.StartTLS()
+			defer ts.Close()
+
+			n, err := NewAPNsNotifier(APNsConfig{
+				Topic:            "com.conncastle.agentaccess",
+				TeamID:           "TEAM123456",
+				KeyID:            "APNSKEY123",
+				PrivateKeyPEM:    esPEM,
+				EndpointOverride: ts.URL,
+				TLSClientConfig:  testTLSConfigForServer(t, ts),
+				Clock:            &testClock{now: now},
+				JWTStore:         tc.jwtStore(now),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := n.NotifyMobilePush(context.Background(), "user-1", "req-jwt-test", []*StoredDevice{
+				{ID: "dev-1", APNSToken: "tok-1"},
+			})
+			if res.Sent != tc.wantSent || res.TransientErr != tc.wantTrans {
+				t.Fatalf("got MobilePushResult=%+v, want Sent=%d TransientErr=%d", res, tc.wantSent, tc.wantTrans)
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			if tc.wantSent == 0 && len(gotAuths) != 0 {
+				t.Fatalf("expected 0 APNs HTTP sends on JWT failure, got %v", gotAuths)
+			}
+			if tc.wantAuth != "" && (len(gotAuths) != 1 || gotAuths[0] != tc.wantAuth) {
+				t.Fatalf("expected auth %q, got %v", tc.wantAuth, gotAuths)
+			}
+			// Verify locally signed loser was NOT cached on failure.
+			if tc.wantSent == 0 && n.cachedJWT != "" {
+				t.Fatalf("expected empty cachedJWT after shared store failure, got %q", n.cachedJWT)
+			}
+		})
+	}
+}
