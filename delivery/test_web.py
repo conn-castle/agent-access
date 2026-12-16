@@ -68,6 +68,7 @@ class Pages(unittest.TestCase):
 
         def serve(req, timeout):
             self.assertEqual(req.get_header("User-agent"), headers["User-Agent"])
+            self.assertEqual(req.get_header("Accept"), "text/plain")
             self.assertTrue(req.full_url.startswith("https://agent-access.dev/"))
             return io.BytesIO(live[urlsplit(req.full_url).path])
 
