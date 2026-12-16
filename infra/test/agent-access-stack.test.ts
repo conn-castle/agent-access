@@ -8,6 +8,9 @@ function synthStack(): Template {
   const app = new cdk.App();
   const stack = new AgentAccessStack(app, 'TestAgentAccessStack', {
     env: { account: '000000000000', region: 'us-east-1' },
+    imageDigest: 'sha256:' + 'a'.repeat(64),
+    releaseRevision: 'b'.repeat(40),
+    minimum: '0.3.0',
   });
   return Template.fromStack(stack);
 }
@@ -33,8 +36,8 @@ test('ECS task definition uses ARM64, production env, SSM SecureString secrets, 
         ],
         Environment: Match.arrayWith([
           { Name: 'RELAY_ENV', Value: 'production' },
-          { Name: 'RELEASE_REVISION', Value: process.env.GITHUB_SHA ?? 'local' },
-          { Name: 'MIN_CLI_VERSION', Value: process.env.MIN_CLI_VERSION ?? '' },
+          { Name: 'RELEASE_REVISION', Value: 'b'.repeat(40) },
+          { Name: 'MIN_CLI_VERSION', Value: '0.3.0' },
           { Name: 'RELAY_DYNAMODB_TABLE', Value: Match.anyValue() },
           { Name: 'PORT', Value: '8080' },
           { Name: 'APPLE_BUNDLE_ID', Value: 'com.conncastle.agentaccess' },
@@ -57,7 +60,7 @@ test('ECS task definition uses ARM64, production env, SSM SecureString secrets, 
   const serialized = JSON.stringify(template.toJSON());
   assert.equal(serialized.includes('--dev-auth'), false, 'template must never contain --dev-auth');
   assert.equal(serialized.includes('scratch:latest'), false, 'template must never fall back to scratch:latest');
-  assert.equal(serialized.includes('RelayImageUri'), false, 'template must not define speculative RelayImageUri parameter');
+  assert.ok(serialized.includes('agent-access-relay@sha256:' + 'a'.repeat(64)));
 
   // Verify all 8 SSM parameter paths are referenced in parameters or IAM policy.
   const expectedSsmPaths = [

@@ -1,12 +1,10 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
-import * as ecrAssets from 'aws-cdk-lib/aws-ecr-assets';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
@@ -20,11 +18,9 @@ export interface AgentAccessStackProps extends cdk.StackProps {
    * When omitted, reads ACM_CERTIFICATE_ARN from env or creates a CfnParameter.
    */
   readonly certificateArn?: string;
-  /**
-   * Optional container image override (primarily for tests).
-   * When omitted, builds from ../relay/Dockerfile.
-   */
-  readonly relayImage?: ecs.ContainerImage;
+  readonly imageDigest: string;
+  readonly releaseRevision: string;
+  readonly minimum: string;
 }
 
 export class AgentAccessStack extends cdk.Stack {
@@ -42,7 +38,7 @@ export class AgentAccessStack extends cdk.Stack {
     return [`${this.region}a`, `${this.region}b`];
   }
 
-  constructor(scope: Construct, id: string, props?: AgentAccessStackProps) {
+  constructor(scope: Construct, id: string, props: AgentAccessStackProps) {
     super(scope, id, props);
 
     const vpc = new ec2.Vpc(this, 'Vpc', {
@@ -115,44 +111,8 @@ export class AgentAccessStack extends cdk.Stack {
     });
     table.grantReadWriteData(taskDefinition.taskRole);
 
-    let containerImage: ecs.ContainerImage;
-    if (props?.relayImage) {
-      containerImage = props.relayImage;
-    } else {
-      const repoRoot = path.resolve(__dirname, '..', '..');
-      const dockerfilePath = path.join(repoRoot, 'relay', 'Dockerfile');
-      if (!fs.existsSync(dockerfilePath)) {
-        throw new Error(
-          `relay/Dockerfile not found at ${dockerfilePath}; pass props.relayImage or provide relay/Dockerfile.`,
-        );
-      }
-      containerImage = ecs.ContainerImage.fromAsset(repoRoot, {
-        file: 'relay/Dockerfile',
-        platform: ecrAssets.Platform.LINUX_ARM64,
-        exclude: [
-          '.*',
-          '.*/**',
-          'apple',
-          'apple/**',
-          'bin',
-          'bin/**',
-          'cli',
-          'cli/**',
-          'dist',
-          'dist/**',
-          'delivery',
-          'delivery/**',
-          'docs',
-          'docs/**',
-          'e2e',
-          'e2e/**',
-          'infra',
-          'infra/**',
-          'web',
-          'web/**',
-        ],
-      });
-    }
+    // Infrastructure deployments must preserve the release selected by Delivery.
+    const repository = ecr.Repository.fromRepositoryName(this, 'RelayImages', 'agent-access-relay');
 
     const ssmSecretMappings: Array<{ envName: string; id: string; parameterName: string }> = [
       { envName: 'APNS_PRIVATE_KEY_P8', id: 'ApnsKeyP8Param', parameterName: '/agent-access/prod/apns-key-p8' },
@@ -174,12 +134,12 @@ export class AgentAccessStack extends cdk.Stack {
     }
 
     taskDefinition.addContainer('RelayContainer', {
-      image: containerImage,
+      image: ecs.ContainerImage.fromEcrRepository(repository, props.imageDigest),
       portMappings: [{ containerPort: 8080, protocol: ecs.Protocol.TCP }],
       environment: {
         RELAY_ENV: 'production',
-        RELEASE_REVISION: process.env.GITHUB_SHA ?? 'local',
-        MIN_CLI_VERSION: process.env.MIN_CLI_VERSION ?? '',
+        RELEASE_REVISION: props.releaseRevision,
+        MIN_CLI_VERSION: props.minimum,
         RELAY_DYNAMODB_TABLE: table.tableName,
         PORT: '8080',
         APPLE_BUNDLE_ID: 'com.conncastle.agentaccess',
@@ -223,7 +183,7 @@ export class AgentAccessStack extends cdk.Stack {
     this.service = service;
 
     const certificateArn =
-      props?.certificateArn ??
+      props.certificateArn ??
       (process.env.ACM_CERTIFICATE_ARN && process.env.ACM_CERTIFICATE_ARN.trim() !== ''
         ? process.env.ACM_CERTIFICATE_ARN.trim()
         : new cdk.CfnParameter(this, 'AcmCertificateArn', {

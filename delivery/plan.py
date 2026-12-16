@@ -12,7 +12,7 @@ SHARED_GO = ["go.mod", "go.sum", "internal/e2ee", "internal/semver",
              "protocol/*.go", "protocol/gen/go", "protocol/agentaccess.proto"]
 PATHS = {
     "cli": ["cli", "internal/renderformula", ".goreleaser.yaml", *SHARED_GO],
-    "relay": ["relay", "infra", *SHARED_GO],
+    "relay": ["relay", *SHARED_GO],
     "web": ["web"],
 }
 for platform, target in zip(PLATFORMS, ["iOS", "Mac"]):
@@ -25,7 +25,7 @@ for platform, target in zip(PLATFORMS, ["iOS", "Mac"]):
         "protocol/Package.swift", "protocol/Package.resolved", "protocol/gen/swift", "protocol/swift/Sources",
         "protocol/agentaccess.proto",
     ]
-EXCLUDE = [":!**/*_test.go", ":!infra/test", ":!relay/testdata", ":!web/tests", ":!**/*.md"]
+EXCLUDE = [":!**/*_test.go", ":!relay/testdata", ":!web/tests", ":!**/*.md"]
 
 
 def run(*args):
@@ -102,6 +102,8 @@ def require_ci(sha):
 def plan():
     sha = guard()
     require_ci(sha)
+    if run("git", "rev-parse", "HEAD:infra") != os.environ.get("VERIFIED_INFRA_TREE"):
+        raise SystemExit("Apply and verify infra on main before setting VERIFIED_INFRA_TREE. See RELEASE.md.")
     activation = receipts("activated")
     first = not activation
     if activation:

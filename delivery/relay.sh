@@ -1,98 +1,135 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == conn-castle/agent-access ]]
-cd infra
-export CDK_DEFAULT_REGION=us-east-1
-[[ "$AWS_REGION" == "$CDK_DEFAULT_REGION" && "$AWS_DEFAULT_REGION" == "$CDK_DEFAULT_REGION" ]] ||
+[[ "$AWS_REGION" == us-east-1 && "$AWS_DEFAULT_REGION" == us-east-1 ]] ||
   { echo 'Expected relay credentials in us-east-1' >&2; exit 1; }
-export CDK_DEFAULT_ACCOUNT
+export AWS_DEFAULT_OUTPUT=json
 caller=$(aws sts get-caller-identity)
-CDK_DEFAULT_ACCOUNT=$(jq -er .Account <<<"$caller")
-role=$(jq -er '.Arn | select(startswith("arn:aws:sts::"+env.CDK_DEFAULT_ACCOUNT+":assumed-role/")) |
+account=$(jq -er .Account <<<"$caller")
+role=$(jq -er --arg account "$account" '.Arn | select(startswith("arn:aws:sts::"+$account+":assumed-role/")) |
   split("/")[1]' <<<"$caller") || { echo 'Expected an assumed relay role' >&2; exit 1; }
 subject="repo:conn-castle@${GITHUB_REPOSITORY_OWNER_ID}/agent-access@${GITHUB_REPOSITORY_ID}:environment:relay"
 # A name-only or wildcard trust must not be accepted even if STS allowed it.
 aws iam get-role --role-name "$role" |
-  jq -e --arg sub "$subject" --arg account "$CDK_DEFAULT_ACCOUNT" '
+  jq -e --arg sub "$subject" --arg account "$account" '
     select(.Role.Arn!=null and .Role.Arn==env.DEPLOY_ROLE) |
     .Role.AssumeRolePolicyDocument.Statement | map(select(.Effect=="Allow")) |
-    length==1 and .[0].Principal.Federated==("arn:aws:iam::"+$account+":oidc-provider/token.actions.githubusercontent.com")
+    length==1 and .[0].Action=="sts:AssumeRoleWithWebIdentity"
+    and .[0].Principal=={Federated:("arn:aws:iam::"+$account+":oidc-provider/token.actions.githubusercontent.com")}
+    and .[0].Condition.StringEquals["token.actions.githubusercontent.com:ref"]=="refs/heads/main"
+    and .[0].Condition.StringEquals["token.actions.githubusercontent.com:workflow"]=="Delivery"
     and .[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"]==$sub
     and .[0].Condition.StringEquals["token.actions.githubusercontent.com:aud"]=="sts.amazonaws.com"
   ' >/dev/null || { echo 'Require configured deploy role and exact immutable repository and relay environment OIDC trust' >&2; exit 1; }
 
 stack() {
   aws cloudformation describe-stacks --stack-name AgentAccessStack |
-    jq -e '.Stacks[0].Outputs | map({key:.OutputKey, value:.OutputValue}) | from_entries'
+    jq -ecS '.Stacks[0] | select(.StackStatus=="CREATE_COMPLETE" or .StackStatus=="UPDATE_COMPLETE") |
+      .Outputs | map({key:.OutputKey, value:.OutputValue}) | from_entries'
 }
-table=$(stack | jq -er .DynamoTableName)
+outputs=$(stack)
+table=$(jq -er .DynamoTableName <<<"$outputs")
+cluster=$(jq -er .EcsClusterName <<<"$outputs")
+service=$(jq -er .EcsServiceName <<<"$outputs")
+
+stable_task() {
+  aws ecs describe-services --cluster "$cluster" --services "$service" |
+    jq -er 'select(.services|length==1) | .services[0] |
+      select(.desiredCount==1 and .runningCount==1 and (.deployments|length)==1 and
+        .deployments[0].rolloutState=="COMPLETED" and .deployments[0].status=="PRIMARY" and
+        .deployments[0].taskDefinition==.taskDefinition and .deploymentConfiguration.minimumHealthyPercent==0 and
+        .deploymentConfiguration.maximumPercent==100 and .deploymentConfiguration.deploymentCircuitBreaker.rollback==true
+        and .deploymentConfiguration.deploymentCircuitBreaker.enable==true) | .taskDefinition | strings' ||
+    { echo 'Expected one stable relay task with rollback enabled' >&2; return 1; }
+}
+previous=$(stable_task)
 url=https://relay.agent-access.dev
 current=$(curl -fsS "$url/v1/cli/version")
 revision=$(jq -r '.revision // ""' <<<"$current")
-if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" ]]; then
-  if [[ -z "${ROLLBACK_RELAY:-}" || "$revision" != "$ROLLBACK_RELAY" ]] ||
-     ! jq -e '.sealed==true' <<<"$current" >/dev/null; then
-    echo 'Unrecognized or incompatible live relay. Reconcile before proceeding.' >&2
+live_min=$(jq -r '.min // ""' <<<"$current")
+required=$MIN_CLI_VERSION
+if [[ -z "$revision" ]]; then
+  if [[ -n "$PREVIOUS_RELAY$required" ]] || ! jq -e '.=={"latest":"0.1.4"}' <<<"$current" >/dev/null; then
+    echo 'Missing live revision outside the first bridge' >&2
     exit 1
   fi
-  echo 'Rolling forward from the preceding verified relay deployment'
+else
+  jq -e '.sealed==true' <<<"$current" >/dev/null || { echo 'Expected sealed relay' >&2; exit 1; }
+  if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" && "$revision" != "${ROLLBACK_RELAY:-}" ]]; then
+    echo 'Unrecognized live relay. Reconcile before proceeding.' >&2
+    exit 1
+  fi
 fi
-required=$MIN_CLI_VERSION
-live_min=$(jq -r '.min // ""' <<<"$current")
+
+# Clone the exact running definition, never the latest (possibly abandoned) registration.
+registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+repository="$registry/agent-access-relay"
+task=$(aws ecs describe-task-definition --task-definition "$previous" |
+  jq -ec --arg arn "$previous" --arg table "$table" --arg rev "$revision" --arg min "$live_min" '
+    .taskDefinition | select(.taskDefinitionArn==$arn and .runtimePlatform.cpuArchitecture=="ARM64" and
+      (.containerDefinitions|length)==1 and .containerDefinitions[0].name=="RelayContainer") |
+    def values_for($name): [.containerDefinitions[0].environment[] | select(.name==$name).value];
+    select(values_for("RELAY_DYNAMODB_TABLE")==[$table] and
+      values_for("RELEASE_REVISION")==(if $rev=="" then [] else [$rev] end) and
+      values_for("MIN_CLI_VERSION")==(if $rev=="" then [] else [$min] end)) |
+    del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy)') ||
+  { echo 'Live task, table and HTTPS release must agree' >&2; exit 1; }
+image=$(jq -er '.containerDefinitions[0].image' <<<"$task")
+if [[ -n "$revision" && ( "${image%@*}" != "$repository" || ! "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ) ]]; then
+  echo 'Expected a pinned relay image in the delivery repository' >&2
+  exit 1
+fi
+
 # Never undo a stricter operational floor on a routine code deployment.
-MIN_CLI_VERSION=$(PYTHONPATH=../delivery python3 -B - "$live_min" "$MIN_CLI_VERSION" <<'PY'
+MIN_CLI_VERSION=$(PYTHONPATH=delivery python3 -B - "$live_min" "$required" <<'PY'
 import sys
 from plan import minimum
 print(minimum(*sys.argv[1:]))
 PY
 )
 export MIN_CLI_VERSION
+expected=$previous
 if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
-  # Production embeds the ACM ARN, with no certificate parameter to reuse.
-  listeners=$(aws cloudformation list-stack-resources --stack-name AgentAccessStack |
-    jq -ec '[.StackResourceSummaries[] | select(.ResourceType=="AWS::ElasticLoadBalancingV2::Listener") |
-      .PhysicalResourceId] | select(length==2 and (unique|length)==2 and
-      all(.[]; startswith("arn:aws:elasticloadbalancing:us-east-1:"+env.CDK_DEFAULT_ACCOUNT+":listener/app/"))) |
-      {ListenerArns:.}') || { echo 'Expected two stack-owned ALB listeners' >&2; exit 1; }
-  https=$(aws elbv2 describe-listeners --cli-input-json "$listeners" |
-    jq -ec --argjson owned "$listeners" '.Listeners | select((map(.ListenerArn)|sort)==($owned.ListenerArns|sort)
-      and any(.[]; .Port==80 and .Protocol=="HTTP")) | .[] |
-      select(.Port==443 and .Protocol=="HTTPS" and (.Certificates|length)==1)') ||
-    { echo 'Expected HTTP 80 and HTTPS 443 with one default certificate' >&2; exit 1; }
-  # ELB can list the default twice when also enabled for SNI.
-  ACM_CERTIFICATE_ARN=$(aws elbv2 describe-listener-certificates --listener-arn "$(jq -er .ListenerArn <<<"$https")" |
-    jq -er --argjson listener "$https" '.Certificates |
-      select((map(.CertificateArn)|unique)==[$listener.Certificates[0].CertificateArn]) |
-      .[] | select(.IsDefault==true) | .CertificateArn') || { echo 'Ambiguous HTTPS certificate' >&2; exit 1; }
-  [[ "$ACM_CERTIFICATE_ARN" =~ ^arn:aws:acm:us-east-1:$CDK_DEFAULT_ACCOUNT:certificate/[a-f0-9-]{36}$ ]] ||
-    { echo 'Expected an ACM certificate in the relay account and region' >&2; exit 1; }
-  export ACM_CERTIFICATE_ARN
-  change="delivery-$GITHUB_RUN_ID-$GITHUB_JOB"
-  npx --no-install cdk deploy AgentAccessStack --require-approval never --method prepare-change-set --change-set-name "$change"
-  aws cloudformation describe-change-set --stack-name AgentAccessStack --change-set-name "$change" |
-    jq -e '.ExecutionStatus=="AVAILABLE" and all(.Changes[].ResourceChange;
-        .ResourceType!="AWS::DynamoDB::Table" or (.Action=="Modify" and .Replacement=="False"))' >/dev/null
-  # Small single-account table. Read counts only and avoid GSI propagation lag.
+  # Floor-only activation on the same SHA must reuse the bridge image.
+  if [[ "$revision" != "$GITHUB_SHA" ]]; then
+    aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+    metadata="$RUNNER_TEMP/relay-image.json"
+    git archive "$GITHUB_SHA" go.mod go.sum internal protocol relay |
+      docker buildx build --platform linux/arm64 -f relay/Dockerfile --push --metadata-file "$metadata" \
+        -t "$repository:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_JOB" -
+    digest=$(jq -er '.["containerimage.digest"] | strings | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+    image="$repository@$digest"
+  fi
+  definition="$RUNNER_TEMP/relay-task.json"
+  jq -c --arg image "$image" '
+    .containerDefinitions[0] |= (.image=$image |
+      .environment |= (map(select(.name!="RELEASE_REVISION" and .name!="MIN_CLI_VERSION")) +
+        [{name:"RELEASE_REVISION",value:env.GITHUB_SHA},{name:"MIN_CLI_VERSION",value:env.MIN_CLI_VERSION}]))' <<<"$task" > "$definition"
+  expected=$(aws ecs register-task-definition --cli-input-json "file://$definition" |
+    jq -er '.taskDefinition.taskDefinitionArn | strings')
+  [[ "${expected%:*}" == "${previous%:*}" && "${expected##*:}" =~ ^[0-9]+$ && "$expected" != "$previous" ]] ||
+    { echo 'Expected a new revision of the same relay task family' >&2; exit 1; }
+
+  # AWS CLI JSON pagination sums Count across all pages. Reject partial results.
   quiet=0
   for _ in {1..60}; do
     count=$(aws dynamodb scan --table-name "$table" --consistent-read --select COUNT \
       --filter-expression 'gsi1_pk = :active' --expression-attribute-values '{":active":{"S":"REQ_STATE#NONTERMINAL"}}' |
-      jq -er '.Count | numbers')
+      jq -er 'select(.LastEvaluatedKey==null and .NextToken==null) | .Count | numbers')
     if [[ "$count" == 0 ]]; then quiet=$((quiet+1)); else quiet=0; fi
     if ((quiet >= 2)); then break; fi
     sleep 10
   done
   ((quiet >= 2)) || { echo 'Active requests did not drain. No restart. Retry Delivery later.' >&2; exit 1; }
-  aws cloudformation execute-change-set --stack-name AgentAccessStack --change-set-name "$change"
-  aws cloudformation wait stack-update-complete --stack-name AgentAccessStack
+  [[ "$(stack)" == "$outputs" && "$(stable_task)" == "$previous" ]] ||
+    { echo 'Stack or service changed during delivery' >&2; exit 1; }
+  aws ecs update-service --cluster "$cluster" --service "$service" --task-definition "$expected" >/dev/null
+  aws ecs wait services-stable --cluster "$cluster" --services "$service"
 fi
-outputs=$(stack)
-[[ $(jq -er .DynamoTableName <<<"$outputs") == "$table" ]]
-cluster=$(jq -er .EcsClusterName <<<"$outputs")
-service=$(jq -er .EcsServiceName <<<"$outputs")
-aws ecs wait services-stable --cluster "$cluster" --services "$service"
-aws ecs describe-services --cluster "$cluster" --services "$service" |
-  jq -e '.services | length==1 and .[0].runningCount==1 and .[0].deployments[0].rolloutState=="COMPLETED"' >/dev/null
+# A successful waiter can also mean ECS rolled back.
+[[ "$(stack)" == "$outputs" && "$(stable_task)" == "$expected" ]] ||
+  { echo 'Stack changed or ECS did not retain the requested task revision' >&2; exit 1; }
 curl -fsS "$url/healthz" | grep -qx ok
 curl -fsS "$url/v1/cli/version" | jq -e --arg sha "$GITHUB_SHA" --arg min "$MIN_CLI_VERSION" \
   '.revision==$sha and (.min // "")==$min and .sealed==true'

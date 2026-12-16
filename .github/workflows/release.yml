@@ -48,6 +48,7 @@ jobs:
         with: {python-version: "3.12"}
       - id: plan
         env:
+          VERIFIED_INFRA_TREE: ${{ vars.VERIFIED_INFRA_TREE }}
           GH_TOKEN: ${{ github.token }}
         run: python3 delivery/plan.py
 
@@ -118,8 +119,6 @@ jobs:
     steps:
       - *checkout
       - *python
-      - &deps
-        run: cd infra && npm ci
       - *guard
       - &aws
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
@@ -237,7 +236,6 @@ jobs:
     steps:
       - *checkout
       - *python
-      - *deps
       - *guard
       - *aws
       - run: delivery/relay.sh

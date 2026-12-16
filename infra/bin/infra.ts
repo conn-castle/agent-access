@@ -11,7 +11,17 @@ if (!account || !region) {
   );
 }
 
+const { RELAY_IMAGE_DIGEST, RELEASE_REVISION, MIN_CLI_VERSION } = process.env;
+if (!RELAY_IMAGE_DIGEST || !/^sha256:[a-f0-9]{64}$/.test(RELAY_IMAGE_DIGEST) ||
+    !RELEASE_REVISION || !/^[a-f0-9]{40}$/.test(RELEASE_REVISION) ||
+    MIN_CLI_VERSION === undefined || (MIN_CLI_VERSION !== '' && !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(MIN_CLI_VERSION))) {
+  throw new Error('Pin live RELAY_IMAGE_DIGEST, RELEASE_REVISION and MIN_CLI_VERSION before synth. See RELEASE.md.');
+}
+
 const app = new cdk.App();
 new AgentAccessStack(app, 'AgentAccessStack', {
   env: { account, region },
+  imageDigest: RELAY_IMAGE_DIGEST,
+  releaseRevision: RELEASE_REVISION,
+  minimum: MIN_CLI_VERSION,
 });
