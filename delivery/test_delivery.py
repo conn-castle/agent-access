@@ -57,7 +57,7 @@ class Planner(unittest.TestCase):
         name = "IOS/10-0.2.0-candidate"
         for tag in ("upload/" + name, "missing/" + name + "/1000"):
             plan.run("git", "tag", "delivery/" + tag)
-        self.commit("delivery/apple.py")
+        self.commit("delivery/signing.py")
         self.assertFalse(plan.changed("IOS", plan.BASE))
         source = plan.run("git", "rev-parse", plan.BASE)
         with patch.object(plan, "github", return_value={"object": {"type": "commit", "sha": source}}), \
@@ -65,7 +65,7 @@ class Planner(unittest.TestCase):
              patch.object(apple, "upload", side_effect=RuntimeError("new upload")) as upload:
             with self.assertRaisesRegex(RuntimeError, "new upload"):
                 apple.deliver("app", "group", "IOS", False, False)
-            upload.assert_called_once_with("IOS", "0.2.0", 11, "11-0.2.0-candidate")
+            upload.assert_called_once_with("app", "IOS", "0.2.0", 11, "11-0.2.0-candidate")
 
     def test_stale_and_red(self):
         for main, status in (("other", "success"), (self.head, "failure"), (self.head, None)):
@@ -315,7 +315,7 @@ class Apple(unittest.TestCase):
                 self.assertEqual(changed.call_args.args[:2], ("IOS", "reserved"))
                 mark.assert_not_called()
                 if corrected:
-                    upload.assert_called_once_with("IOS", "0.2.0", 11, "11-0.2.0-candidate")
+                    upload.assert_called_once_with("app", "IOS", "0.2.0", 11, "11-0.2.0-candidate")
                 else:
                     upload.assert_not_called()
 
@@ -342,7 +342,7 @@ class Apple(unittest.TestCase):
                 else:
                     mark.assert_not_called()
                 if expected == "new upload":
-                    upload.assert_called_once_with("IOS", "0.2.0", 11, "11-0.2.0-candidate")
+                    upload.assert_called_once_with("app", "IOS", "0.2.0", 11, "11-0.2.0-candidate")
                 else:
                     upload.assert_not_called()
 
