@@ -102,24 +102,23 @@ unchanged. Do not revoke existing identities. Resume only with rollout approval.
 Verify distribution signing, provisioning and the installed entitlements
 on both platforms before promotion. Offline tests cannot prove store acceptance.
 
-1. Leave native Mac 0.1.0 review untouched. Delivery ships newer builds to
-   internal TestFlight even while an active public App Review is underway,
-   without modifying that review. Test both against production with
+1. Leave native Mac 0.1.0 review untouched. Ship the new readers to internal
+   TestFlight during review. Test both against production with
    0.1.4, including pairing continuity, retained and pending requests, a live
    session and bare denial. Upgrade native Mac over TestFlight 0.1.0 (7).
    Preserve path, team, bundle, Keychain, privacy and launch approvals.
    Use the authenticated App Store Connect (ASC) API to look up each tested
    build by platform, app version and build number. Record the build resource’s
    `id` privately alongside the test results.
-2. Once both platforms are clear of earlier reviews and both signed upgrades
-   pass live tests, review the corrected store draft and approved copy. The
-   steward dispatches **Delivery** on green main with `promote=true`,
-   `tested_ios_build_id` and `tested_mac_os_build_id` using the recorded iOS
-   and native macOS IDs. Do not enter build numbers, receipt names or commit
-   SHAs.
+2. Wait for earlier reviews to clear before the first promotion.
+   After both signed upgrades pass live tests, review the corrected store
+   draft and approved copy. The steward dispatches **Delivery** on green
+   main with `promote=true`, `tested_ios_build_id` and `tested_mac_os_build_id`
+   using the recorded iOS and native macOS IDs. Do not enter build numbers,
+   receipt names or commit SHAs.
 
-   Before activation, missing, mismatched or held IDs block both drafts and
-   submissions. Repeat live tests on any replacement, even from the same
+   Before activation, review holds and missing or mismatched IDs block both
+   drafts and submissions. Repeat live tests on replacements, even from the same
    commit, before using its ID. For a partial retry, supply both IDs again.
    Delivery skips a build only if it is waiting for review, in review or
    publicly downloadable and its exact ID matches. It also verifies the
@@ -244,20 +243,19 @@ and resume. Infrastructure alone needs no relay code receipt.
 
 Compare each component to its last verified source. CLI starts at 0.2.0,
 then advances minor for protocol schema changes and patch otherwise. Apple
-increments builds per platform, starting a new patch after submission or
-publication. Review user-facing changes in `delivery/apple-notes.json` with
-the code. The reviewed maintenance text covers routine fixes. Conflicting
-draft copy blocks submission. Existing reviews stay untouched. At 15 days
-remaining, an unchanged public build gets a TestFlight-only refresh.
+increments builds per platform, starting a new patch after submission or release.
+Review user-facing changes in `delivery/apple-notes.json` with the code.
+The reviewed maintenance text covers routine fixes. Conflicting draft copy
+blocks submission. Existing reviews stay untouched. At 15 days remaining,
+an unchanged public build gets a TestFlight-only refresh.
 
 Wait for group membership and internal testing even for automatic groups.
-An active review holds only public promotion on its own platform; internal
-TestFlight delivery, upload recovery and refreshes for the next version
-continue without touching the active review, and the tested candidate
-remains eligible once clear. Check promotion warnings and dispatch again
-when clear. Delivery prepares every eligible draft before submitting any.
-Check both platforms if submission stops partway through. The relay and
-CLI still require both verified downloadable readers.
+An active review holds public promotion on that platform. Internal TestFlight
+uploads, recovery and refreshes continue for the next version. Check promotion
+warnings and dispatch again when clear to promote the tested candidate.
+Delivery prepares every eligible draft before submitting any. Check both
+platforms if submission stops partway through.
+The relay and CLI still require both verified downloadable readers.
 
 After an interrupted upload, check the reservation and ASC. If ASC has no
 matching build, dispatch once to record the first absence under
