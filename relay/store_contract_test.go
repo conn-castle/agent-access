@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -520,7 +521,24 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected ErrHostOffline when host not bound, got %v", err)
 		}
 
-		// Host joins while IN_PROGRESS -> atomically releases ready lock!
+		// Host changes preserve the Ready lock until the app binds.
+		first, err := store.BindHostSession(ctx, reqID, "host-sl", "host-a", nonce1, now)
+		if err != nil || first.ReleasedAttempt != 0 || first.Meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+			t.Fatalf("host join before app: %+v err=%v", first, err)
+		}
+		gone, err := store.UnbindHostSession(ctx, reqID, "host-a", now)
+		if err != nil || !gone.Unbound || gone.ReleasedAttempt != 0 || gone.Meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+			t.Fatalf("host disconnect before app: %+v err=%v", gone, err)
+		}
+		if _, err := store.BindHostSession(ctx, reqID, "host-sl", "host-b", nonce2, now); err != nil {
+			t.Fatal(err)
+		}
+		app, err := store.BindAppSession(ctx, reqID, "user-sl", "dev-1", "app-1", 1, now.Add(45*time.Second), now)
+		if err != nil || app.HostConnID != "host-b" || !bytes.Equal(app.HostNonce, nonce2) {
+			t.Fatalf("app join after host reconnect: %+v err=%v", app, err)
+		}
+
+		// Changing the host nonce now invalidates the bound attempt.
 		bindRes, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
 		if err != nil || bindRes.ReleasedAttempt != 1 || bindRes.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
 			t.Fatalf("BindHostSession during IN_PROGRESS: res=%+v err=%v", bindRes, err)

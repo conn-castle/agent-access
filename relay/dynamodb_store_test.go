@@ -36,6 +36,7 @@ type memDynamoDB struct {
 	queryPage        int                                        // optional page cap for testing pagination
 	lagGSIs          bool
 	gsiSnapshot      map[string]map[string]types.AttributeValue
+	beforeUpdate     func()
 	failNextTransact error
 	failNextGetKey   string
 	failNextGetErr   error
@@ -152,6 +153,11 @@ func (m *memDynamoDB) PutItem(_ context.Context, params *dynamodb.PutItemInput, 
 }
 
 func (m *memDynamoDB) UpdateItem(_ context.Context, params *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	// One-shot hook for interleaving another write before the conditional update.
+	if fn := m.beforeUpdate; fn != nil {
+		m.beforeUpdate = nil
+		fn()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if aws.ToString(params.TableName) != m.tableName {
@@ -1412,6 +1418,39 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 			t.Fatalf("%s: expected ErrExpired, got %v", tc.name, err)
 		}
 	}
+
+	t.Run("host_changes_retry_when_app_binds_concurrently", func(t *testing.T) {
+		req := proto.CloneOf(rec)
+		req.Id = testReqID(250)
+		if err := store.CreateRequest(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.BindHostSession(ctx, req.Id, req.HostId, "first", randomSessionNonce(t), now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bind the app between the host's read and conditional write.
+		raceAppBind := func(attempt uint32) {
+			if _, err := store.TryAcquireReadyLock(ctx, req.UserId, req.Id, "dev", leaseUntil, now); err != nil {
+				t.Fatal(err)
+			}
+			ddb.beforeUpdate = func() {
+				if _, err := store.BindAppSession(ctx, req.Id, req.UserId, "dev", "app", attempt, leaseUntil, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		raceAppBind(1)
+		bound, err := store.BindHostSession(ctx, req.Id, req.HostId, "second", randomSessionNonce(t), now)
+		if err != nil || bound.ReleasedAttempt != 1 || bound.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING || bound.Meta.HostConnID != "second" {
+			t.Fatalf("replace during app bind: %+v err=%v", bound, err)
+		}
+		raceAppBind(2)
+		gone, err := store.UnbindHostSession(ctx, req.Id, "second", now)
+		if err != nil || !gone.Unbound || gone.ReleasedAttempt != 2 || gone.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING || gone.Meta.HostConnID != "" {
+			t.Fatalf("disconnect during app bind: %+v err=%v", gone, err)
+		}
+	})
 }
 
 func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {

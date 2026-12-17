@@ -1040,10 +1040,18 @@ func TestTwoPhaseWSJoinConnectStatusCodesAndHostOffline(t *testing.T) {
 		})
 	}
 
-	// App joins while host is offline -> receives ATTEMPT_ABORTED and releases lock back to PENDING!
+	// Disconnect the host between Ready and the app upgrade. The app must
+	// still connect and receive the normal host-offline abort.
+	host := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+	defer host.CloseNow()
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
+	meta, err := srv.store.GetRequestMeta(t.Context(), reqID)
+	if err != nil || meta.HostConnID == "" {
+		t.Fatalf("expected bound host, got %+v err=%v", meta, err)
+	}
+	srv.HandleWSDisconnect(t.Context(), meta.HostConnID)
 	appConn, _, err := dialServerlessWS(t, ts.URL, "role=app&request_id="+reqID+"&attempt=1", macToken, nil)
 	if err != nil {
 		t.Fatalf("dial app WS: %v", err)
@@ -1206,14 +1214,24 @@ func TestHostReplacementAndLocalGatewayFaultInjection(t *testing.T) {
 		t.Fatalf("create status %d", code)
 	}
 
-	hostConn1 := connectHostWS(t, ts.URL, reqID, hostToken, nil)
-	defer hostConn1.CloseNow()
+	original := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+	defer original.CloseNow()
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-	appConn1, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
+	// Replacement before the app binds preserves Ready and supplies the new nonce.
+	nonce := randomSessionNonce(t)
+	hostConn1 := connectHostWS(t, ts.URL, reqID, hostToken, nonce)
+	defer hostConn1.CloseNow()
+	if f, err := readSocketFrame(t, original, 3*time.Second); err != nil || f.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
+		t.Fatalf("expected original host to be replaced, got %+v err=%v", f, err)
+	}
+	appConn1, gotNonce := connectAppWS(t, ts.URL, reqID, 1, macToken)
 	defer appConn1.CloseNow()
+	if !bytes.Equal(gotNonce, nonce) {
+		t.Fatal("app did not receive replacement host nonce")
+	}
 
 	// Host reconnects while IN_PROGRESS -> old host gets REPLACED, active app gets ATTEMPT_ABORTED, lock releases to PENDING.
 	hostNonce2 := randomSessionNonce(t)

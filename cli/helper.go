@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +34,12 @@ import (
 const (
 	EnvWSKeepaliveInterval = "AGENT_ACCESS_WS_KEEPALIVE_INTERVAL"
 	EnvWSKeepaliveTimeout  = "AGENT_ACCESS_WS_KEEPALIVE_TIMEOUT"
+
+	hostWSEarlyMaxItems = reorderMaxWindow
+	hostWSEarlyMaxBytes = 256 * 1024
 )
+
+var errPreJoinBufferExceeded = errors.New("pre-join buffer exceeded")
 
 var (
 	completedConfirmTimeout              = 3 * time.Second
@@ -122,6 +129,9 @@ func safeHelperErrorCode(err error) string {
 	}
 	if errors.Is(err, errReorderGapTimeout) {
 		return "reorder_gap_timeout"
+	}
+	if errors.Is(err, errPreJoinBufferExceeded) {
+		return "pre_join_buffer_exceeded"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "context_canceled"
@@ -287,6 +297,7 @@ type hostSocket struct {
 	gen        uint64
 	writeMu    sync.Mutex
 	pongCh     chan struct{}
+	earlyItems []wsReadItem
 	superseded atomic.Bool
 }
 
@@ -333,6 +344,17 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 		return nil, fmt.Errorf("send HostSessionJoin: %w", err)
 	}
 
+	var earlyItems []wsReadItem
+	earlyBytes := 0
+	bufferEarly := func(item wsReadItem, rawLen int) error {
+		if len(earlyItems) >= hostWSEarlyMaxItems || rawLen > hostWSEarlyMaxBytes-earlyBytes {
+			_ = conn.CloseNow()
+			return fmt.Errorf("%w (%d items, %d bytes)", errPreJoinBufferExceeded, len(earlyItems)+1, earlyBytes+rawLen)
+		}
+		earlyItems = append(earlyItems, item)
+		earlyBytes += rawLen
+		return nil
+	}
 	for {
 		msgType, raw, err := conn.Read(joinCtx)
 		if err != nil {
@@ -354,14 +376,27 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 		switch k := frame.Kind.(type) {
 		case *pb.RelaySocketFrame_HostSessionJoined:
 			return &hostSocket{
-				conn:      conn,
-				hostNonce: hostNonce,
-				gen:       gen,
-				pongCh:    make(chan struct{}, 1),
+				conn:       conn,
+				hostNonce:  hostNonce,
+				gen:        gen,
+				pongCh:     make(chan struct{}, 1),
+				earlyItems: earlyItems,
 			}, nil
 		case *pb.RelaySocketFrame_SocketClosed:
+			if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
+				if err := bufferEarly(wsReadItem{closed: k.SocketClosed}, len(raw)); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return nil, &socketClosedError{Reason: k.SocketClosed.Reason, Detail: k.SocketClosed.Detail}
+		default:
+			if item, ok := appReadItem(frame, requestID); ok {
+				if err := bufferEarly(item, len(raw)); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 }
@@ -1029,6 +1064,36 @@ func isBottomRightProbe(params string) bool {
 		strings.Trim(parts[0], "9") == "" && strings.Trim(parts[1], "9") == ""
 }
 
+func appReadItem(frame *pb.RelaySocketFrame, requestID string) (wsReadItem, bool) {
+	if wf := frame.GetWireFrame(); wf != nil && wf.RequestId == requestID && wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+		return wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}}, true
+	}
+	if ref := frame.GetWireFrameBlobRef(); ref != nil && ref.RequestId == requestID && ref.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+		return wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}}, true
+	}
+	return wsReadItem{}, false
+}
+
+// Compact backwards so a later abort prevents an early StartCommand from
+// launching. Keep the abort itself to retire the attempt against replays.
+func filterAbortedEarlyItems(items []wsReadItem) []wsReadItem {
+	start := len(items)
+	var abortedThrough uint32
+	for _, item := range slices.Backward(items) {
+		if item.closed != nil {
+			abortedThrough = max(abortedThrough, item.closed.Attempt)
+			if item.closed.Attempt == 0 {
+				abortedThrough = math.MaxUint32
+			}
+		} else if item.attempt <= abortedThrough {
+			continue
+		}
+		start--
+		items[start] = item
+	}
+	return items[start:]
+}
+
 func serveHostConnection(
 	ctx context.Context,
 	hs *hostSocket,
@@ -1061,10 +1126,20 @@ func serveHostConnection(
 	proactiveDue := false
 
 	// Single reader goroutine owns hs.conn.Read so per-attempt cancellation never
-	// tears down a healthy WebSocket connection.
+	// tears down a healthy WebSocket connection. Queue early frames first
+	// so both the idle helper and the running PTY read them in order.
+	early := filterAbortedEarlyItems(hs.earlyItems)
+	hs.earlyItems = nil
 	inbound := make(chan wsReadItem, 64)
 	go func() {
 		defer close(inbound)
+		for _, item := range early {
+			select {
+			case inbound <- item:
+			case <-connCtx.Done():
+				return
+			}
+		}
 		for {
 			msgType, raw, readErr := hs.conn.Read(connCtx)
 			if readErr != nil {
@@ -1099,18 +1174,10 @@ func serveHostConnection(
 					k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
 					return
 				}
-			case *pb.RelaySocketFrame_WireFrame:
-				wf := k.WireFrame
-				if wf.RequestId != requestID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-					continue
+			default:
+				if item, ok := appReadItem(frame, requestID); ok {
+					inbound <- item
 				}
-				inbound <- wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}}
-			case *pb.RelaySocketFrame_WireFrameBlobRef:
-				ref := k.WireFrameBlobRef
-				if ref.RequestId != requestID || ref.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-					continue
-				}
-				inbound <- wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}}
 			}
 		}
 	}()
