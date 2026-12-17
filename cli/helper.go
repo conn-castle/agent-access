@@ -34,7 +34,12 @@ import (
 const (
 	EnvWSKeepaliveInterval = "AGENT_ACCESS_WS_KEEPALIVE_INTERVAL"
 	EnvWSKeepaliveTimeout  = "AGENT_ACCESS_WS_KEEPALIVE_TIMEOUT"
+
+	hostWSEarlyMaxItems = reorderMaxWindow
+	hostWSEarlyMaxBytes = 256 * 1024
 )
+
+var errPreJoinBufferExceeded = errors.New("pre-join buffer exceeded")
 
 var (
 	completedConfirmTimeout              = 3 * time.Second
@@ -124,6 +129,9 @@ func safeHelperErrorCode(err error) string {
 	}
 	if errors.Is(err, errReorderGapTimeout) {
 		return "reorder_gap_timeout"
+	}
+	if errors.Is(err, errPreJoinBufferExceeded) {
+		return "pre_join_buffer_exceeded"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "context_canceled"
@@ -337,6 +345,16 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 	}
 
 	var earlyItems []wsReadItem
+	earlyBytes := 0
+	bufferEarly := func(item wsReadItem, rawLen int) error {
+		if len(earlyItems) >= hostWSEarlyMaxItems || rawLen > hostWSEarlyMaxBytes-earlyBytes {
+			_ = conn.CloseNow()
+			return fmt.Errorf("%w (%d items, %d bytes)", errPreJoinBufferExceeded, len(earlyItems)+1, earlyBytes+rawLen)
+		}
+		earlyItems = append(earlyItems, item)
+		earlyBytes += rawLen
+		return nil
+	}
 	for {
 		msgType, raw, err := conn.Read(joinCtx)
 		if err != nil {
@@ -366,14 +384,18 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 			}, nil
 		case *pb.RelaySocketFrame_SocketClosed:
 			if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
-				earlyItems = append(earlyItems, wsReadItem{closed: k.SocketClosed})
+				if err := bufferEarly(wsReadItem{closed: k.SocketClosed}, len(raw)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return nil, &socketClosedError{Reason: k.SocketClosed.Reason, Detail: k.SocketClosed.Detail}
 		default:
 			if item, ok := appReadItem(frame, requestID); ok {
-				earlyItems = append(earlyItems, item)
+				if err := bufferEarly(item, len(raw)); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

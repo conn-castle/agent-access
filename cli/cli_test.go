@@ -1203,6 +1203,118 @@ func readTestRelaySocketFrame(ctx context.Context, conn *websocket.Conn) (*pb.Re
 	return protocol.DecodeRelaySocketFrame(raw)
 }
 
+func TestDialAndJoinHostSessionEarlyBufferLimit(t *testing.T) {
+	const reqID = "req_0000000000000000000000000000002c"
+	nonce := bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize)
+	appFrame := func(seq uint64, payloadBytes int) *pb.RelaySocketFrame {
+		return &pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_WireFrame{
+				WireFrame: &pb.WireFrame{
+					RequestId: reqID,
+					Attempt:   1,
+					Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
+					HostNonce: nonce,
+					AppNonce:  nonce,
+					Envelope: &pb.EncryptedEnvelope{
+						Version:    1,
+						Seq:        seq,
+						Ciphertext: bytes.Repeat([]byte{0xaa}, payloadBytes),
+					},
+				},
+			},
+		}
+	}
+	abortFrame := func(attempt uint32) *pb.RelaySocketFrame {
+		return &pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_SocketClosed{
+				SocketClosed: &pb.SocketClosed{
+					Reason:  pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
+					Attempt: attempt,
+					Detail:  "aborted",
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		frames func() []*pb.RelaySocketFrame
+	}{
+		{
+			name: "item_limit_shared_across_app_and_abort_frames",
+			frames: func() []*pb.RelaySocketFrame {
+				frames := make([]*pb.RelaySocketFrame, 0, hostWSEarlyMaxItems+1)
+				for i := range hostWSEarlyMaxItems {
+					if i%2 == 0 {
+						frames = append(frames, appFrame(uint64(i+1), protocol.AESGCMTagSize+1))
+					} else {
+						frames = append(frames, abortFrame(uint32(i+1)))
+					}
+				}
+				frames = append(frames, abortFrame(hostWSEarlyMaxItems+1))
+				return frames
+			},
+		},
+		{
+			name: "byte_limit_with_large_app_frames",
+			frames: func() []*pb.RelaySocketFrame {
+				// ~20 KiB ciphertext encodes to ~27 KiB base64 text (< 32 KiB single-frame cap);
+				// 10 frames exceed hostWSEarlyMaxBytes (256 KiB) well under hostWSEarlyMaxItems.
+				frames := make([]*pb.RelaySocketFrame, 0, 12)
+				for i := range 12 {
+					frames = append(frames, appFrame(uint64(i+1), 20*1024))
+				}
+				return frames
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peerClosed := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				if _, err := readTestRelaySocketFrame(r.Context(), conn); err != nil {
+					return
+				}
+				for _, frame := range tc.frames() {
+					if err := writeSocketFrame(r.Context(), conn, frame); err != nil {
+						break
+					}
+				}
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					close(peerClosed)
+				}
+			}))
+			defer srv.Close()
+
+			client, err := NewClient(srv.URL, "host-tok")
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			hs, err := dialAndJoinHostSession(ctx, client, reqID, 1)
+			if hs != nil {
+				hs.closeNormal()
+			}
+			if !errors.Is(err, errPreJoinBufferExceeded) {
+				t.Fatalf("expected errPreJoinBufferExceeded, got hs=%v err=%v", hs, err)
+			}
+			if got := safeHelperErrorCode(err); got != "pre_join_buffer_exceeded" {
+				t.Fatalf("safeHelperErrorCode = %q, want pre_join_buffer_exceeded", got)
+			}
+			select {
+			case <-peerClosed:
+			case <-ctx.Done():
+				t.Fatal("expected dialAndJoinHostSession to close connection on overflow")
+			}
+		})
+	}
+}
+
 func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv(EnvConfigDir, cfgDir)
