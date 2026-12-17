@@ -1345,112 +1345,224 @@ func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 }
 
 func TestRunHelperPreservesFramesBeforeHostSessionJoined(t *testing.T) {
-	t.Setenv(EnvConfigDir, t.TempDir())
-
 	const (
-		reqID  = "req_0000000000000000000000000000002a"
 		hostID = "host-early-frame"
 		token  = "host-tok"
 	)
 	hostKey := bytes.Repeat([]byte{0x42}, e2ee.KeySize)
-	payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
-		Command:   []string{"/bin/sh", "-c", "exit 0"},
-		Reason:    "test early StartCommand before HostSessionJoined",
-		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
-		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
-		HostName:  "dev",
-	})
-	if err != nil {
-		t.Fatalf("SealRequestPayload: %v", err)
+	sealStartAndStdin := func(t *testing.T, reqID string, attempt uint32, hostNonce []byte, stdinLine string) (*pb.WireFrame, *pb.WireFrame) {
+		t.Helper()
+		appNonce := bytes.Repeat([]byte{byte(0x30 + attempt)}, protocol.SessionNonceSize)
+		c, err := e2ee.NewSessionCipher(hostKey, reqID, attempt, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+		if err != nil {
+			t.Fatalf("NewSessionCipher(%d): %v", attempt, err)
+		}
+		startWF, err := c.Seal(&pb.SessionFrame{
+			Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
+		}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+		if err != nil {
+			t.Fatalf("Seal StartCommand(%d): %v", attempt, err)
+		}
+		var stdinWF *pb.WireFrame
+		if stdinLine != "" {
+			stdinWF, err = c.Seal(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte(stdinLine)}},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+			if err != nil {
+				t.Fatalf("Seal StdinInput(%d): %v", attempt, err)
+			}
+		}
+		return startWF, stdinWF
 	}
 
-	var mu sync.Mutex
-	state := pb.RequestState_REQUEST_STATE_PENDING
-	gotCompleted := make(chan struct{}, 1)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/requests/"+reqID {
-			mu.Lock()
-			st := state
-			mu.Unlock()
-			rec := validTestRecord(reqID, st)
-			rec.HostId = hostID
-			rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
-			rec.Payload = payload
-			raw, _ := proto.Marshal(rec)
-			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
-			_, _ = w.Write(raw)
-			return
+	runEarlyJoinCase := func(
+		t *testing.T,
+		reqID string,
+		command []string,
+		onHostWS func(ctx context.Context, conn *websocket.Conn, hostNonce []byte, markCompleted func()),
+	) {
+		t.Helper()
+		payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+			Command:   command,
+			Reason:    "test early frames before HostSessionJoined",
+			Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+			Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+			HostName:  "dev",
+		})
+		if err != nil {
+			t.Fatalf("SealRequestPayload: %v", err)
 		}
-		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
-			conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
-			joinFrame, err := readTestRelaySocketFrame(r.Context(), conn)
-			if err != nil || joinFrame.GetHostSessionJoin() == nil {
-				return
-			}
-			hostNonce := joinFrame.GetHostSessionJoin().HostNonce
-			appNonce := bytes.Repeat([]byte{0x33}, protocol.SessionNonceSize)
-			c, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
-			startWF, _ := c.Seal(&pb.SessionFrame{
-				Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
-			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
 
-			// Deliver StartCommand(1) BEFORE HostSessionJoined (possible when another
-			// Lambda/goroutine forwards the app's StartCommand right after BindHostSession).
-			if err := writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
-				Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF},
-			}); err != nil {
+		var mu sync.Mutex
+		state := pb.RequestState_REQUEST_STATE_PENDING
+		gotCompleted := make(chan struct{}, 1)
+		markCompleted := func() {
+			mu.Lock()
+			state = pb.RequestState_REQUEST_STATE_COMPLETED
+			mu.Unlock()
+			select {
+			case gotCompleted <- struct{}{}:
+			default:
+			}
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/requests/"+reqID {
+				mu.Lock()
+				st := state
+				mu.Unlock()
+				rec := validTestRecord(reqID, st)
+				rec.HostId = hostID
+				rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+				rec.Payload = payload
+				raw, _ := proto.Marshal(rec)
+				w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+				_, _ = w.Write(raw)
 				return
 			}
-			if err := writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
-				Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}},
-			}); err != nil {
+			if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+				joinFrame, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil || joinFrame.GetHostSessionJoin() == nil {
+					return
+				}
+				onHostWS(r.Context(), conn, joinFrame.GetHostSessionJoin().HostNonce, markCompleted)
 				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cfg := &HostConfig{
+			RelayURL:      srv.URL,
+			HostID:        hostID,
+			HostName:      "dev",
+			HostKeyBase64: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
+			HostToken:     token,
+			UserID:        "user-test",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if err := RunHelper(ctx, cfg, reqID); err != nil {
+			t.Fatalf("RunHelper: %v", err)
+		}
+		select {
+		case <-gotCompleted:
+		default:
+			t.Fatal("expected helper to reach completed state")
+		}
+	}
+
+	t.Run("early_start_and_stdin", func(t *testing.T) {
+		t.Setenv(EnvConfigDir, t.TempDir())
+		const reqID = "req_0000000000000000000000000000002a"
+		runEarlyJoinCase(t, reqID, []string{"/bin/sh", "-c", `IFS= read -r line; [ "$line" = "early-ok" ]`}, func(ctx context.Context, conn *websocket.Conn, hostNonce []byte, markCompleted func()) {
+			startWF, stdinWF := sealStartAndStdin(t, reqID, 1, hostNonce, "early-ok\n")
+			// Deliver StartCommand(1) and StdinInput(1) BEFORE HostSessionJoined;
+			// the command cannot exit until runPTYAttempt receives the second early frame.
+			for _, frame := range []*pb.RelaySocketFrame{
+				{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF}},
+				{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: stdinWF}},
+				{Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}}},
+			} {
+				if err := writeSocketFrame(ctx, conn, frame); err != nil {
+					return
+				}
 			}
 			for {
-				f, err := readTestRelaySocketFrame(r.Context(), conn)
+				f, err := readTestRelaySocketFrame(ctx, conn)
 				if err != nil {
 					return
 				}
 				if wf := f.GetWireFrame(); wf != nil && wf.Attempt == 1 && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
-					mu.Lock()
-					state = pb.RequestState_REQUEST_STATE_COMPLETED
-					mu.Unlock()
-					select {
-					case gotCompleted <- struct{}{}:
-					default:
-					}
+					markCompleted()
 					return
 				}
 			}
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
+		})
+	})
 
-	cfg := &HostConfig{
-		RelayURL:      srv.URL,
-		HostID:        hostID,
-		HostName:      "dev",
-		HostKeyBase64: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
-		HostToken:     token,
-		UserID:        "user-test",
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := RunHelper(ctx, cfg, reqID); err != nil {
-		t.Fatalf("RunHelper: %v", err)
-	}
-	select {
-	case <-gotCompleted:
-	default:
-		t.Fatal("expected helper to execute early StartCommand received before HostSessionJoined")
-	}
+	t.Run("early_start_and_attempt_aborted", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		t.Setenv(EnvConfigDir, cfgDir)
+		markerPath := filepath.Join(t.TempDir(), "ran.txt")
+		helperLogPath := filepath.Join(cfgDir, "helper.log")
+		const reqID = "req_0000000000000000000000000000002b"
+		cmd := []string{"/bin/sh", "-c", fmt.Sprintf(`printf 'ran\n' >> %q; IFS= read -r line; [ "$line" = "att2-ok" ]`, markerPath)}
+		runEarlyJoinCase(t, reqID, cmd, func(ctx context.Context, conn *websocket.Conn, hostNonce []byte, markCompleted func()) {
+			startWF1, _ := sealStartAndStdin(t, reqID, 1, hostNonce, "")
+			// Deliver StartCommand(1) AND ATTEMPT_ABORTED(1) BEFORE HostSessionJoined.
+			// Attempt 1 must be retired without launching or stranding the abort.
+			for _, frame := range []*pb.RelaySocketFrame{
+				{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF1}},
+				{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{
+					Reason:  pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
+					Attempt: 1,
+					Detail:  "app disconnected",
+				}}},
+				{Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}}},
+			} {
+				if err := writeSocketFrame(ctx, conn, frame); err != nil {
+					return
+				}
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			sawIdleAbort := false
+			for time.Now().Before(deadline) {
+				if data, readErr := os.ReadFile(helperLogPath); readErr == nil && strings.Contains(string(data), "event=attempt_aborted_idle") {
+					sawIdleAbort = true
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !sawIdleAbort {
+				t.Errorf("expected helper to retire early aborted attempt 1 while idle; helper.log missing attempt_aborted_idle")
+				return
+			}
+			if _, statErr := os.Stat(markerPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("expected aborted early attempt 1 never to launch command, stat err=%v", statErr)
+				return
+			}
+
+			startWF2, stdinWF2 := sealStartAndStdin(t, reqID, 2, hostNonce, "att2-ok\n")
+			for _, frame := range []*pb.RelaySocketFrame{
+				{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF2}},
+				{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: stdinWF2}},
+			} {
+				if err := writeSocketFrame(ctx, conn, frame); err != nil {
+					return
+				}
+			}
+			for {
+				f, err := readTestRelaySocketFrame(ctx, conn)
+				if err != nil {
+					return
+				}
+				wf := f.GetWireFrame()
+				if wf == nil {
+					continue
+				}
+				if wf.Attempt == 1 {
+					t.Errorf("unexpected host frame for aborted early attempt 1: %+v", wf)
+				}
+				if wf.Attempt == 2 && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+					markCompleted()
+					return
+				}
+			}
+		})
+
+		data, err := os.ReadFile(markerPath)
+		if err != nil || strings.Count(string(data), "ran") != 1 {
+			t.Fatalf("expected command to run exactly once (attempt 2 only), got data=%q err=%v", string(data), err)
+		}
+	})
 }
 
 func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
