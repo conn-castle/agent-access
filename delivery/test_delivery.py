@@ -279,10 +279,14 @@ class Apple(unittest.TestCase):
         ios = {"attributes": {"version": "9", "expirationDate": "2030-01-01T00:00:00Z"}}
         with patch.object(apple, "guard"), patch.object(apple, "submit") as submit, \
              patch.object(apple, "api", side_effect=[[], [ios], [], [ios], mac, []]), \
-             patch.object(apple, "receipts", side_effect=[["delivery/IOS/9-0.2.0-candidate"], [], []]), \
-             patch.object(apple, "qualify", return_value="qualified"), patch("builtins.print") as output, \
+             patch.object(apple, "receipts", side_effect=[["delivery/IOS/9-0.2.0-candidate"], [], [], []]), \
+             patch.object(apple, "upload") as upload, patch.object(apple, "mark") as mark, \
+             patch.object(apple, "qualify", return_value="qualified") as qualify, patch("builtins.print") as output, \
              patch.object(apple, "prepare_review", return_value=("IOS", "0.2.0", "review")) as prepare:
             apple.deliver_platforms("app", "group", dict(first=False, IOS=False, MAC_OS=True), True, True)
+            upload.assert_called_once_with("app", "MAC_OS", "0.2.0", 8, "8-0.2.0-candidate")
+            qualify.assert_any_call("app", "group", "MAC_OS", "0.2.0", 8, distribute=True)
+            mark.assert_called_once_with("MAC_OS/8-0.2.0-candidate")
             prepare.assert_called_once_with("app", "IOS", [], "0.2.0", "qualified")
             submit.assert_called_once_with("IOS", "0.2.0", "review")
             self.assertIn("::warning::MAC_OS", output.call_args.args[0])
@@ -369,14 +373,113 @@ class Apple(unittest.TestCase):
             self.assertTrue(all(len(c.args) == 1 for c in api.call_args_list))
             self.assertEqual(api.call_count, 6)
 
-    def test_existing_review_no_mutations(self):
+    def test_active_review_allows_testflight_without_mutating_review(self):
+        cases = [
+            ("0.1.0", "IN_REVIEW", [], False, "0.2.0", 8, None),
+            ("0.1.0", "IN_REVIEW", [], True, "0.2.0", 8, None),
+            ("0.2.0", "IN_REVIEW", [], True, "0.2.1", 9, None),
+            ("0.1.0", "READY_FOR_DISTRIBUTION", [{"attributes": {"state": "IN_REVIEW"}}], True, "0.2.0", 8, None),
+            ("0.1.0", "REJECTED", [], False, None, None, "rejected"),
+            ("0.1.0", "READY_FOR_DISTRIBUTION", [{"attributes": {"state": "READY_FOR_REVIEW"}}], False, None, None, "unfinished"),
+            ("0.1.0", "READY_FOR_DISTRIBUTION", [{"attributes": {"state": "UNRESOLVED_ISSUES"}}], False, None, None, "unfinished"),
+        ]
+        for current, state, reviews, promote, version, number, error in cases:
+            versions = [{"id": "version", "attributes": {"versionString": current, "appVersionState": state}}]
+            builds = [{"attributes": {"version": str((number or 8) - 1)}}]
+            responses = [versions, builds] + ([reviews] if state == "READY_FOR_DISTRIBUTION" else []) + ([[]] if not error else [])
+            with self.subTest(current=current, state=state, reviews=reviews, promote=promote), \
+                 patch.object(apple, "api", side_effect=responses) as api, \
+                 patch.object(apple, "receipts", return_value=[]), \
+                 patch.object(apple, "upload") as upload, patch.object(apple, "mark") as mark, \
+                 patch.object(apple, "qualify", return_value="tf-build") as qualify, \
+                 patch("builtins.print") as output:
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        apple.deliver("app", "group", "MAC_OS", True, promote)
+                    upload.assert_not_called()
+                    mark.assert_not_called()
+                else:
+                    self.assertIsNone(apple.deliver("app", "group", "MAC_OS", True, promote))
+                    self.assertIsNone(apple.public_reader("app", "MAC_OS"))
+                    self.assertTrue(all(len(c.args) == 1 for c in api.call_args_list))
+                    upload.assert_called_once_with("app", "MAC_OS", version, number, f"{number}-{version}-candidate")
+                    qualify.assert_called_once_with("app", "group", "MAC_OS", version, number, distribute=True)
+                    mark.assert_called_once_with(f"MAC_OS/{number}-{version}-candidate")
+                    warnings = [c.args[0] for c in output.call_args_list if str(c.args[0]).startswith("::warning::")]
+                    self.assertEqual(len(warnings), int(promote))
+
+    def test_tested_beta_held_during_review_and_promoted_when_clear(self):
+        tag = "delivery/MAC_OS/8-0.2.0-candidate"
+        for state, current, days, promote, expected_upload, expected_promote, expected_warn in [
+            ("IN_REVIEW", "0.1.0", 40, False, False, False, 0),
+            ("IN_REVIEW", "0.1.0", 40, True, False, False, 1),
+            ("IN_REVIEW", "0.1.0", 15, True, True, False, 1),
+            ("IN_REVIEW", "0.2.0", 40, True, False, False, 0),
+            ("READY_FOR_DISTRIBUTION", "0.1.0", 40, True, False, True, 0),
+        ]:
+            expiry = datetime.now(timezone.utc) + timedelta(days=days)
+            versions = [{"id": "v", "attributes": {"versionString": current, "appVersionState": state}}]
+            build = {"attributes": {"version": "8", "expirationDate": expiry.isoformat()}}
+            responses = [versions, [build]] + ([[]] if state == "READY_FOR_DISTRIBUTION" else []) + [[build]]
+            with self.subTest(state=state, current=current, days=days, promote=promote), \
+                 patch.object(apple, "api", side_effect=responses), \
+                 patch.object(apple, "receipts", side_effect=[[tag], []]), \
+                 patch.object(apple, "upload") as upload, patch.object(apple, "mark") as mark, \
+                 patch.object(apple, "qualify", return_value="mac-8"), patch("builtins.print") as output:
+                candidate = apple.deliver("app", "group", "MAC_OS", False, promote)
+                self.assertEqual(upload.called, expected_upload)
+                self.assertEqual(bool(candidate), expected_promote)
+                if expected_upload:
+                    upload.assert_called_once_with("app", "MAC_OS", "0.2.0", 9, "9-0.2.0-candidate")
+                    mark.assert_called_once_with("MAC_OS/9-0.2.0-candidate")
+                if expected_promote:
+                    self.assertEqual((candidate[0], candidate[2], candidate[3]), ("MAC_OS", "0.2.0", "mac-8"))
+                warnings = [c.args[0] for c in output.call_args_list if str(c.args[0]).startswith("::warning::")]
+                self.assertEqual(len(warnings), expected_warn)
+
+        # First promotion blocks both drafts while Mac 0.1.0 (7) is IN_REVIEW, then promotes both once clear.
+        ios = {"attributes": {"version": "10", "expirationDate": "2030-01-01T00:00:00Z"}}
+        mac_build = {"attributes": {"version": "8", "expirationDate": "2030-01-01T00:00:00Z"}}
+        inputs = dict(tested_ios_build_id="ios-10", tested_mac_os_build_id="mac-8")
+        for state, promoted in [("IN_REVIEW", False), ("READY_FOR_DISTRIBUTION", True)]:
+            mac_versions = [{"id": "m", "attributes": {"versionString": "0.1.0", "appVersionState": state}}]
+            extra = [[], [mac_build]] if promoted else [[mac_build], mac_versions, {"id": "mac-7", "attributes": {"version": "7"}}]
+            with self.subTest(first_promotion_state=state), patch.multiple(
+                apple, guard=Mock(), dispatch_inputs=Mock(return_value=inputs),
+                api=Mock(side_effect=[[], [ios], [], [ios], mac_versions, [mac_build], *extra]),
+                receipts=Mock(side_effect=[["delivery/IOS/10-0.2.0-candidate"], [], [tag], []]),
+                qualify=Mock(side_effect=["ios-10", "mac-8"]),
+                prepare_review=Mock(side_effect=[("IOS", "0.2.0", "r1"), ("MAC_OS", "0.2.0", "r2")]), submit=Mock(),
+            ):
+                with nullcontext() if promoted else self.assertRaisesRegex(RuntimeError, "build ID"):
+                    apple.deliver_platforms("app", "group", dict(first=True, IOS=False, MAC_OS=False), True, True)
+                self.assertEqual([c.args[-1] for c in apple.prepare_review.call_args_list], ["ios-10", "mac-8"] if promoted else [])
+                self.assertEqual(apple.submit.call_count, 2 if promoted else 0)
+
+    def test_upload_recovery_during_active_review(self):
+        reservation = "delivery/upload/MAC_OS/8-0.2.0-candidate"
         reviewing = [{"id": "version", "attributes": {"versionString": "0.1.0", "appVersionState": "IN_REVIEW"}}]
-        with patch.object(apple, "api", side_effect=[reviewing, [], []]) as api, \
-             patch.object(apple, "receipts", return_value=[]), patch.object(apple, "upload") as upload:
-            apple.deliver("app", "group", "MAC_OS", True, True)
-            self.assertIsNone(apple.public_reader("app", "MAC_OS"))
-            self.assertTrue(all(len(c.args) == 1 for c in api.call_args_list))
+        with patch.object(apple, "api", side_effect=[reviewing, [{"attributes": {"version": "8"}}]]), \
+             patch.object(apple, "verified_source", return_value="src"), \
+             patch.object(apple, "receipts", side_effect=[[], [reservation]]), \
+             patch.object(apple, "qualify", return_value="mac-8") as qualify, \
+             patch.object(apple, "upload") as upload, patch.object(apple, "mark") as mark:
+            self.assertIsNone(apple.deliver("app", "group", "MAC_OS", True, True))
+            qualify.assert_called_once_with("app", "group", "MAC_OS", "0.2.0", "8", distribute=True, recovering=True)
             upload.assert_not_called()
+            mark.assert_called_once_with("MAC_OS/8-0.2.0-candidate", reservation)
+
+        with patch.dict(os.environ, RETRY_UPLOAD="MAC_OS/8-0.2.0-candidate"), \
+             patch.object(apple, "api", side_effect=[reviewing, [{"attributes": {"version": "8"}}]]), \
+             patch.object(apple, "verified_source", return_value="src"), \
+             patch.object(apple, "receipts", side_effect=[[], [reservation]]), \
+             patch.object(apple, "qualify", side_effect=[apple.UnusableBuild("failed"), "mac-9"]), \
+             patch.object(apple, "upload") as upload, patch.object(apple, "mark") as mark, \
+             patch("builtins.print") as output:
+            self.assertIsNone(apple.deliver("app", "group", "MAC_OS", False, True))
+            upload.assert_called_once_with("app", "MAC_OS", "0.2.0", 9, "9-0.2.0-candidate")
+            mark.assert_called_once_with("MAC_OS/9-0.2.0-candidate")
+            self.assertIn("::warning::MAC_OS", output.call_args.args[0])
 
     def test_resume_upload_during_newer_merge(self):
         reservation = "delivery/upload/IOS/10-0.2.0-candidate"

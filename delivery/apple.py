@@ -259,10 +259,7 @@ def deliver(app, group, platform, changed, promote):
     if any(v["appVersionState"] in ("REJECTED", "INVALID_BINARY", "METADATA_REJECTED", "DEVELOPER_REJECTED")
            for v in versions):
         raise RuntimeError(f"Resolve rejected {platform} submission in ASC before continuing")
-    if busy(app, platform, versions):
-        print(f"::warning::{platform} promotion held. Review already underway." if promote
-              else f"{platform} review already underway")
-        return
+    reviewing = busy(app, platform, versions)
     uploads = receipts(f"upload/{platform}")
     if uploads and (not tags or uploads[0].split("/")[-1] != tags[0].split("/")[-1]):
         source = verified_source(uploads[0])
@@ -301,8 +298,11 @@ def deliver(app, group, platform, changed, promote):
         refresh = expiry <= datetime.now(timezone.utc) + timedelta(days=15)
         if not changed:
             if promote and kind == "candidate" and previous == version:
-                bid = qualify(app, group, platform, previous, number)
-                return platform, versions, previous, bid
+                if reviewing:
+                    print(f"::warning::{platform} promotion held. Review already underway.")
+                else:
+                    bid = qualify(app, group, platform, previous, number)
+                    return platform, versions, previous, bid
             if not refresh:
                 return
     number = highest + 1
@@ -315,6 +315,9 @@ def deliver(app, group, platform, changed, promote):
     bid = qualify(app, group, platform, version, number, distribute=True)
     mark(f"{platform}/{name}")
     if promote and changed:
+        if reviewing:
+            print(f"::warning::{platform} promotion held. Review already underway.")
+            return
         return platform, versions, version, bid
 
 
