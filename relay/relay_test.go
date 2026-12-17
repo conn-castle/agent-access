@@ -1058,6 +1058,83 @@ func TestTwoPhaseWSJoinConnectStatusCodesAndHostOffline(t *testing.T) {
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
 		t.Fatalf("expected lock released back to PENDING, got code=%d state=%v", code, rec.State)
 	}
+
+	// Race 1: Ready succeeds while host is still connecting; HostSessionJoin arrives before
+	// app WS $connect -> app WS MUST upgrade (no 409) and join with the newly bound host nonce.
+	var ready2 pb.ReadyResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, &ready2); code != http.StatusOK || ready2.Request.Attempt != 2 {
+		t.Fatalf("ready attempt 2 status=%d rec=%+v", code, ready2.Request)
+	}
+	hostNonceA := randomSessionNonce(t)
+	hostConnA := connectHostWS(t, ts.URL, reqID, hostToken, hostNonceA)
+	defer hostConnA.CloseNow()
+
+	appConn2, gotNonceA := connectAppWS(t, ts.URL, reqID, 2, macToken)
+	_ = appConn2.CloseNow()
+	if !bytes.Equal(gotNonceA, hostNonceA) {
+		t.Fatalf("attempt 2 host nonce mismatch: got %x want %x", gotNonceA, hostNonceA)
+	}
+	if f, err := readSocketFrame(t, hostConnA, 3*time.Second); err != nil || f.GetSocketClosed() == nil ||
+		f.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || f.GetSocketClosed().Attempt != 2 {
+		t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on hostConnA after appConn2 closed, got %+v err=%v", f, err)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected PENDING after appConn2 closed, got code=%d state=%v", code, rec.State)
+	}
+
+	// Race 2: Host reconnects between Ready and app WS $connect -> old host gets REPLACED,
+	// app WS still upgrades (no 409) and receives the replacement host nonce.
+	var ready3 pb.ReadyResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, &ready3); code != http.StatusOK || ready3.Request.Attempt != 3 {
+		t.Fatalf("ready attempt 3 status=%d rec=%+v", code, ready3.Request)
+	}
+	hostNonceB := randomSessionNonce(t)
+	hostConnB := connectHostWS(t, ts.URL, reqID, hostToken, hostNonceB)
+	defer hostConnB.CloseNow()
+	if f, err := readSocketFrame(t, hostConnA, 3*time.Second); err != nil || f.GetSocketClosed() == nil || f.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
+		t.Fatalf("expected REPLACED on hostConnA, got %+v err=%v", f, err)
+	}
+	appConn3, gotNonceB := connectAppWS(t, ts.URL, reqID, 3, macToken)
+	_ = appConn3.CloseNow()
+	if !bytes.Equal(gotNonceB, hostNonceB) {
+		t.Fatalf("attempt 3 host nonce mismatch: got %x want %x", gotNonceB, hostNonceB)
+	}
+	if f, err := readSocketFrame(t, hostConnB, 3*time.Second); err != nil || f.GetSocketClosed() == nil ||
+		f.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || f.GetSocketClosed().Attempt != 3 {
+		t.Fatalf("expected ATTEMPT_ABORTED(attempt=3) on hostConnB after appConn3 closed, got %+v err=%v", f, err)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected PENDING after appConn3 closed, got code=%d state=%v", code, rec.State)
+	}
+
+	// Race 3: Host disconnects between Ready and app WS $connect -> app WS still upgrades
+	// (no 409), receives ATTEMPT_ABORTED("host offline"), and releases lock to PENDING.
+	var ready4 pb.ReadyResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, &ready4); code != http.StatusOK || ready4.Request.Attempt != 4 {
+		t.Fatalf("ready attempt 4 status=%d rec=%+v", code, ready4.Request)
+	}
+	_ = hostConnB.CloseNow()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		meta, metaErr := srv.store.GetRequestMeta(context.Background(), reqID)
+		if metaErr == nil && meta.HostConnID == "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	appConn4, _, err := dialServerlessWS(t, ts.URL, "role=app&request_id="+reqID+"&attempt=4", macToken, nil)
+	if err != nil {
+		t.Fatalf("dial app WS after host disconnect before join: %v", err)
+	}
+	defer appConn4.CloseNow()
+	sendSocketFrame(t, appConn4, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}}})
+	if f, err := readSocketFrame(t, appConn4, 3*time.Second); err != nil || f.GetSocketClosed() == nil ||
+		f.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || f.GetSocketClosed().Attempt != 4 {
+		t.Fatalf("expected ATTEMPT_ABORTED(attempt=4) when host disconnected before join, got %+v err=%v", f, err)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected lock released back to PENDING on attempt 4, got code=%d state=%v", code, rec.State)
+	}
 }
 
 func TestCommitBeforeForwardAndLateFrameDrain(t *testing.T) {

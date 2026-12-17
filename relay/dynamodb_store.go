@@ -3441,6 +3441,29 @@ func (s *DynamoDBStore) updateSession(ctx context.Context, requestID, updateExpr
 	return unmarshalRequestMetaOutput(out.Attributes)
 }
 
+// guardObservedInProgressAttempt pins a host-session CAS to the observed attempt
+// and app_attempt so a concurrent BindAppSession cannot race past it. It returns
+// true (and populates the release update values) only when an app session is
+// already bound to the active attempt and therefore holds a stale host nonce.
+func guardObservedInProgressAttempt(cur *ddbRequestItem, cond *string, vals map[string]types.AttributeValue) bool {
+	*cond += " AND attempt = :obsAttempt"
+	vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
+	if cur.AppAttempt == 0 {
+		*cond += " AND (attribute_not_exists(app_attempt) OR app_attempt = :zero)"
+		vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	} else {
+		*cond += " AND app_attempt = :obsAppAttempt"
+		vals[":obsAppAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.AppAttempt), 10)}
+	}
+	if cur.Attempt == 0 || cur.AppAttempt != cur.Attempt {
+		return false
+	}
+	vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
+	return true
+}
+
 func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
 	nowSec := now.Unix()
 	for retry := 0; retry < 5; retry++ {
@@ -3477,13 +3500,12 @@ func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, 
 		}
 
 		updateExpr := "SET host_conn_id = :connID, host_nonce = :nonce"
+		releaseActive := false
 		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			cond += " AND attempt = :obsAttempt"
-			vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
-			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
-			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
-			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
-			updateExpr += ", " + releaseAttemptUpdate
+			releaseActive = guardObservedInProgressAttempt(cur, &cond, vals)
+			if releaseActive {
+				updateExpr += ", " + releaseAttemptUpdate
+			}
 		}
 
 		meta, err := s.updateSession(ctx, requestID, updateExpr, cond, vals)
@@ -3494,7 +3516,7 @@ func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, 
 			return nil, err
 		}
 		res := &BindHostResult{Meta: meta, OldHostConnID: cur.HostConnID}
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		if releaseActive {
 			res.ReleasedAttempt = meta.Record.Attempt
 		}
 		return res, nil
@@ -3523,13 +3545,12 @@ func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadCo
 		}
 		cond := "attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :obsState AND host_conn_id = :obsHostConn"
 		updateExpr := "REMOVE host_conn_id, host_nonce"
+		releaseActive := false
 		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			cond += " AND attempt = :obsAttempt"
-			vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
-			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
-			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
-			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
-			updateExpr = "SET " + releaseAttemptUpdate + ", host_conn_id, host_nonce"
+			releaseActive = guardObservedInProgressAttempt(cur, &cond, vals)
+			if releaseActive {
+				updateExpr = "SET " + releaseAttemptUpdate + ", host_conn_id, host_nonce"
+			}
 		}
 
 		meta, err := s.updateSession(ctx, requestID, updateExpr, cond, vals)
@@ -3540,7 +3561,7 @@ func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadCo
 			return nil, err
 		}
 		res := &UnbindResult{Meta: meta, Unbound: true}
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		if releaseActive {
 			res.ReleasedAttempt = meta.Record.Attempt
 		}
 		return res, nil

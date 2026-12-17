@@ -1344,6 +1344,115 @@ func TestRunHelperRejectsAttemptReplayAcrossReconnects(t *testing.T) {
 	}
 }
 
+func TestRunHelperPreservesFramesBeforeHostSessionJoined(t *testing.T) {
+	t.Setenv(EnvConfigDir, t.TempDir())
+
+	const (
+		reqID  = "req_0000000000000000000000000000002a"
+		hostID = "host-early-frame"
+		token  = "host-tok"
+	)
+	hostKey := bytes.Repeat([]byte{0x42}, e2ee.KeySize)
+	payload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   []string{"/bin/sh", "-c", "exit 0"},
+		Reason:    "test early StartCommand before HostSessionJoined",
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  "dev",
+	})
+	if err != nil {
+		t.Fatalf("SealRequestPayload: %v", err)
+	}
+
+	var mu sync.Mutex
+	state := pb.RequestState_REQUEST_STATE_PENDING
+	gotCompleted := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/requests/"+reqID {
+			mu.Lock()
+			st := state
+			mu.Unlock()
+			rec := validTestRecord(reqID, st)
+			rec.HostId = hostID
+			rec.ExpiresAt = time.Now().Add(5 * time.Minute).Unix()
+			rec.Payload = payload
+			raw, _ := proto.Marshal(rec)
+			w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
+			_, _ = w.Write(raw)
+			return
+		}
+		if r.URL.Path == "/" && r.URL.Query().Get("role") == "host" {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+			joinFrame, err := readTestRelaySocketFrame(r.Context(), conn)
+			if err != nil || joinFrame.GetHostSessionJoin() == nil {
+				return
+			}
+			hostNonce := joinFrame.GetHostSessionJoin().HostNonce
+			appNonce := bytes.Repeat([]byte{0x33}, protocol.SessionNonceSize)
+			c, _ := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+			startWF, _ := c.Seal(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+
+			// Deliver StartCommand(1) BEFORE HostSessionJoined (possible when another
+			// Lambda/goroutine forwards the app's StartCommand right after BindHostSession).
+			if err := writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+				Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: startWF},
+			}); err != nil {
+				return
+			}
+			if err := writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+				Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}},
+			}); err != nil {
+				return
+			}
+			for {
+				f, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil {
+					return
+				}
+				if wf := f.GetWireFrame(); wf != nil && wf.Attempt == 1 && wf.TerminalOutcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+					mu.Lock()
+					state = pb.RequestState_REQUEST_STATE_COMPLETED
+					mu.Unlock()
+					select {
+					case gotCompleted <- struct{}{}:
+					default:
+					}
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := &HostConfig{
+		RelayURL:      srv.URL,
+		HostID:        hostID,
+		HostName:      "dev",
+		HostKeyBase64: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
+		HostToken:     token,
+		UserID:        "user-test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RunHelper(ctx, cfg, reqID); err != nil {
+		t.Fatalf("RunHelper: %v", err)
+	}
+	select {
+	case <-gotCompleted:
+	default:
+		t.Fatal("expected helper to execute early StartCommand received before HostSessionJoined")
+	}
+}
+
 func TestRunHelperDoesNotExitWhenCompletedDeliveryFails(t *testing.T) {
 	origTimeout := completedConfirmTimeout
 	completedConfirmTimeout = 200 * time.Millisecond

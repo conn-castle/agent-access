@@ -1255,6 +1255,12 @@ func (s *MemoryStore) ExpireRequest(_ context.Context, requestID string, now tim
 	return cloneRecord(r), nil
 }
 
+func (m *RequestMeta) hasBoundActiveAttempt() bool {
+	return m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS &&
+		m.Record.Attempt > 0 &&
+		m.AppAttempt == m.Record.Attempt
+}
+
 func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1276,7 +1282,11 @@ func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, conn
 	}
 	m.HostConnID = connID
 	m.HostNonce = bytes.Clone(hostNonce)
-	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+	// Release IN_PROGRESS only when an app session is already bound to this attempt
+	// (and therefore holds a nonce from the previous host connection). An unbound
+	// ready lock has not received a host nonce yet and must remain open for the
+	// app's in-flight WebSocket connect/join.
+	if m.hasBoundActiveAttempt() {
 		res.ReleasedAttempt = m.Record.Attempt
 		m.releaseAttempt()
 	}
@@ -1297,7 +1307,7 @@ func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID
 	res := &UnbindResult{Unbound: true}
 	m.HostConnID = ""
 	m.HostNonce = nil
-	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+	if m.hasBoundActiveAttempt() {
 		res.ReleasedAttempt = m.Record.Attempt
 		m.releaseAttempt()
 	}

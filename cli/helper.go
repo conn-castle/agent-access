@@ -287,6 +287,7 @@ type hostSocket struct {
 	gen        uint64
 	writeMu    sync.Mutex
 	pongCh     chan struct{}
+	earlyItems []wsReadItem
 	superseded atomic.Bool
 }
 
@@ -333,6 +334,7 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 		return nil, fmt.Errorf("send HostSessionJoin: %w", err)
 	}
 
+	var earlyItems []wsReadItem
 	for {
 		msgType, raw, err := conn.Read(joinCtx)
 		if err != nil {
@@ -354,14 +356,29 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 		switch k := frame.Kind.(type) {
 		case *pb.RelaySocketFrame_HostSessionJoined:
 			return &hostSocket{
-				conn:      conn,
-				hostNonce: hostNonce,
-				gen:       gen,
-				pongCh:    make(chan struct{}, 1),
+				conn:       conn,
+				hostNonce:  hostNonce,
+				gen:        gen,
+				pongCh:     make(chan struct{}, 1),
+				earlyItems: earlyItems,
 			}, nil
 		case *pb.RelaySocketFrame_SocketClosed:
+			if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
+				earlyItems = append(earlyItems, wsReadItem{closed: k.SocketClosed})
+				continue
+			}
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return nil, &socketClosedError{Reason: k.SocketClosed.Reason, Detail: k.SocketClosed.Detail}
+		case *pb.RelaySocketFrame_WireFrame:
+			wf := k.WireFrame
+			if wf.RequestId == requestID && wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+				earlyItems = append(earlyItems, wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}})
+			}
+		case *pb.RelaySocketFrame_WireFrameBlobRef:
+			ref := k.WireFrameBlobRef
+			if ref.RequestId == requestID && ref.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+				earlyItems = append(earlyItems, wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}})
+			}
 		}
 	}
 }
@@ -1135,7 +1152,8 @@ func serveHostConnection(
 	}
 
 	preCipherBufs := make(map[uint32]*SessionReorderBuffer)
-	var pendingItems []wsReadItem
+	pendingItems := hs.earlyItems
+	hs.earlyItems = nil
 	gapSweep := time.NewTicker(250 * time.Millisecond)
 	defer gapSweep.Stop()
 

@@ -1479,6 +1479,7 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 type hookTransactDDB struct {
 	*memDynamoDB
 	beforeTransact func()
+	beforeUpdate   func()
 }
 
 func (h *hookTransactDDB) TransactWriteItems(ctx context.Context, params *dynamodb.TransactWriteItemsInput, optFns ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
@@ -1488,6 +1489,15 @@ func (h *hookTransactDDB) TransactWriteItems(ctx context.Context, params *dynamo
 		fn()
 	}
 	return h.memDynamoDB.TransactWriteItems(ctx, params, optFns...)
+}
+
+func (h *hookTransactDDB) UpdateItem(ctx context.Context, params *dynamodb.UpdateItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	if h.beforeUpdate != nil {
+		fn := h.beforeUpdate
+		h.beforeUpdate = nil
+		fn()
+	}
+	return h.memDynamoDB.UpdateItem(ctx, params, optFns...)
 }
 
 func TestDynamoDBStoreRound2Hardening(t *testing.T) {
@@ -1665,6 +1675,67 @@ func TestDynamoDBStoreRound2Hardening(t *testing.T) {
 		entA, _ := baseStore.GetEntitlementStatus(ctx, "user-owner-a", now)
 		if entA.Active || entA.EntitledUntil != 0 {
 			t.Fatalf("expected A inactive after transfer, got %+v", entA)
+		}
+	})
+
+	t.Run("host_bind_and_unbind_retry_when_app_binds_concurrently", func(t *testing.T) {
+		for _, op := range []string{"bind", "unbind"} {
+			t.Run(op, func(t *testing.T) {
+				rawDDB := newMemDynamoDB("agent-access-test")
+				hookDDB := &hookTransactDDB{memDynamoDB: rawDDB}
+				store, err := NewDynamoDBStore(hookDDB, "agent-access-test")
+				if err != nil {
+					t.Fatalf("NewDynamoDBStore: %v", err)
+				}
+				baseStore, err := NewDynamoDBStore(rawDDB, "agent-access-test")
+				if err != nil {
+					t.Fatalf("NewDynamoDBStore base: %v", err)
+				}
+				reqID := testReqID(250)
+				if err := baseStore.EnsureAccount(ctx, "user-cas", now.Add(time.Hour), now); err != nil {
+					t.Fatalf("EnsureAccount: %v", err)
+				}
+				if err := baseStore.CreateRequest(ctx, &pb.AuthRequestRecord{
+					Id:         reqID,
+					UserId:     "user-cas",
+					HostId:     "host-cas",
+					State:      pb.RequestState_REQUEST_STATE_PENDING,
+					CreatedAt:  now.Unix(),
+					TriggerAt:  now.Unix(),
+					EscalateAt: now.Add(5 * time.Minute).Unix(),
+					ExpiresAt:  now.Add(time.Hour).Unix(),
+				}); err != nil {
+					t.Fatalf("CreateRequest: %v", err)
+				}
+				nonce1 := bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize)
+				nonce2 := bytes.Repeat([]byte{0x22}, protocol.SessionNonceSize)
+				if _, err := baseStore.BindHostSession(ctx, reqID, "host-cas", "host-1", nonce1, now); err != nil {
+					t.Fatalf("BindHostSession initial: %v", err)
+				}
+				if _, err := baseStore.TryAcquireReadyLock(ctx, "user-cas", reqID, "dev-cas", now.Add(30*time.Second), now); err != nil {
+					t.Fatalf("TryAcquireReadyLock: %v", err)
+				}
+
+				// Simulate BindAppSession landing after the host CAS reads app_attempt=0
+				// and before its UpdateItem executes: CAS must fail, retry, and release attempt 1.
+				hookDDB.beforeUpdate = func() {
+					if _, err := baseStore.BindAppSession(ctx, reqID, "user-cas", "dev-cas", "app-1", 1, now.Add(45*time.Second), now); err != nil {
+						t.Errorf("concurrent BindAppSession failed: %v", err)
+					}
+				}
+
+				if op == "bind" {
+					res, err := store.BindHostSession(ctx, reqID, "host-cas", "host-2", nonce2, now)
+					if err != nil || res.ReleasedAttempt != 1 || res.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING || res.Meta.HostConnID != "host-2" {
+						t.Fatalf("BindHostSession concurrent BindAppSession: res=%+v err=%v", res, err)
+					}
+				} else {
+					res, err := store.UnbindHostSession(ctx, reqID, "host-1", now)
+					if err != nil || !res.Unbound || res.ReleasedAttempt != 1 || res.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING || res.Meta.HostConnID != "" {
+						t.Fatalf("UnbindHostSession concurrent BindAppSession: res=%+v err=%v", res, err)
+					}
+				}
+			})
 		}
 	})
 }

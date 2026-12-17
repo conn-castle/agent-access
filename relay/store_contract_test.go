@@ -520,15 +520,38 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected ErrHostOffline when host not bound, got %v", err)
 		}
 
-		// Host joins while IN_PROGRESS -> atomically releases ready lock!
-		bindRes, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
-		if err != nil || bindRes.ReleasedAttempt != 1 || bindRes.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
-			t.Fatalf("BindHostSession during IN_PROGRESS: res=%+v err=%v", bindRes, err)
+		// Host joins while IN_PROGRESS before any app binds -> binds without releasing ready lock.
+		nonce0 := make([]byte, 32)
+		nonce0[0] = 0x05
+		bindUnbound, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c0", nonce0, now)
+		if err != nil || bindUnbound.ReleasedAttempt != 0 || bindUnbound.Meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || bindUnbound.Meta.HostConnID != "host-c0" {
+			t.Fatalf("BindHostSession during unbound IN_PROGRESS: res=%+v err=%v", bindUnbound, err)
 		}
 		// Duplicate HostSessionJoin from same conn -> idempotent no-op.
-		dupBind, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
+		dupBind, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c0", nonce0, now)
 		if err != nil || dupBind.OldHostConnID != "" || dupBind.ReleasedAttempt != 0 {
 			t.Fatalf("idempotent BindHostSession: res=%+v err=%v", dupBind, err)
+		}
+		// Replacing or unbinding host while IN_PROGRESS is still unbound must keep the ready lock open.
+		replaceUnbound, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c0b", nonce1, now)
+		if err != nil || replaceUnbound.OldHostConnID != "host-c0" || replaceUnbound.ReleasedAttempt != 0 || replaceUnbound.Meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+			t.Fatalf("BindHostSession replace during unbound IN_PROGRESS: res=%+v err=%v", replaceUnbound, err)
+		}
+		unbindUnbound, err := store.UnbindHostSession(ctx, reqID, "host-c0b", now)
+		if err != nil || !unbindUnbound.Unbound || unbindUnbound.ReleasedAttempt != 0 || unbindUnbound.Meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || unbindUnbound.Meta.HostConnID != "" {
+			t.Fatalf("UnbindHostSession during unbound IN_PROGRESS: res=%+v err=%v", unbindUnbound, err)
+		}
+		// Rebind host, bind app to attempt 1, then replace host -> atomically releases bound attempt 1.
+		if _, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c0", nonce0, now); err != nil {
+			t.Fatalf("rebind host-c0: %v", err)
+		}
+		appBind1, err := store.BindAppSession(ctx, reqID, "user-sl", "dev-1", "app-1", 1, now.Add(45*time.Second), now)
+		if err != nil || appBind1.HostConnID != "host-c0" || appBind1.HostNonce[0] != 0x05 {
+			t.Fatalf("BindAppSession 1: res=%+v err=%v", appBind1, err)
+		}
+		bindRes, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
+		if err != nil || bindRes.OldHostConnID != "host-c0" || bindRes.ReleasedAttempt != 1 || bindRes.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
+			t.Fatalf("BindHostSession during bound IN_PROGRESS: res=%+v err=%v", bindRes, err)
 		}
 
 		// Acquire attempt 2, bind app, renew lease, verify ReleaseExpiredAttemptLease respects lease.
