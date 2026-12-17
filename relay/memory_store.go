@@ -1255,10 +1255,13 @@ func (s *MemoryStore) ExpireRequest(_ context.Context, requestID string, now tim
 	return cloneRecord(r), nil
 }
 
-func (m *RequestMeta) hasBoundActiveAttempt() bool {
-	return m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS &&
-		m.Record.Attempt > 0 &&
-		m.AppAttempt == m.Record.Attempt
+// A Ready lock survives host changes until an app binds and receives the host nonce.
+func (m *RequestMeta) releaseBoundAttempt() uint32 {
+	if m.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || m.AppAttempt == 0 || m.AppAttempt != m.Record.Attempt {
+		return 0
+	}
+	m.releaseAttempt()
+	return m.AppAttempt
 }
 
 func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
@@ -1282,14 +1285,7 @@ func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, conn
 	}
 	m.HostConnID = connID
 	m.HostNonce = bytes.Clone(hostNonce)
-	// Release IN_PROGRESS only when an app session is already bound to this attempt
-	// (and therefore holds a nonce from the previous host connection). An unbound
-	// ready lock has not received a host nonce yet and must remain open for the
-	// app's in-flight WebSocket connect/join.
-	if m.hasBoundActiveAttempt() {
-		res.ReleasedAttempt = m.Record.Attempt
-		m.releaseAttempt()
-	}
+	res.ReleasedAttempt = m.releaseBoundAttempt()
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
 }
@@ -1307,10 +1303,7 @@ func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID
 	res := &UnbindResult{Unbound: true}
 	m.HostConnID = ""
 	m.HostNonce = nil
-	if m.hasBoundActiveAttempt() {
-		res.ReleasedAttempt = m.Record.Attempt
-		m.releaseAttempt()
-	}
+	res.ReleasedAttempt = m.releaseBoundAttempt()
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
 }

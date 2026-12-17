@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -369,15 +371,9 @@ func dialAndJoinHostSession(ctx context.Context, client *Client, requestID strin
 			}
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return nil, &socketClosedError{Reason: k.SocketClosed.Reason, Detail: k.SocketClosed.Detail}
-		case *pb.RelaySocketFrame_WireFrame:
-			wf := k.WireFrame
-			if wf.RequestId == requestID && wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-				earlyItems = append(earlyItems, wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}})
-			}
-		case *pb.RelaySocketFrame_WireFrameBlobRef:
-			ref := k.WireFrameBlobRef
-			if ref.RequestId == requestID && ref.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-				earlyItems = append(earlyItems, wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}})
+		default:
+			if item, ok := appReadItem(frame, requestID); ok {
+				earlyItems = append(earlyItems, item)
 			}
 		}
 	}
@@ -1046,40 +1042,34 @@ func isBottomRightProbe(params string) bool {
 		strings.Trim(parts[0], "9") == "" && strings.Trim(parts[1], "9") == ""
 }
 
-// filterAbortedEarlyItems drops early attempt frames that are superseded by a
-// later ATTEMPT_ABORTED in the same pre-join batch so an already-aborted
-// attempt never launches its command, while retaining the abort frame so
-// serveHostConnection still retires the attempt monotonically.
+func appReadItem(frame *pb.RelaySocketFrame, requestID string) (wsReadItem, bool) {
+	if wf := frame.GetWireFrame(); wf != nil && wf.RequestId == requestID && wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+		return wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}}, true
+	}
+	if ref := frame.GetWireFrameBlobRef(); ref != nil && ref.RequestId == requestID && ref.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+		return wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}}, true
+	}
+	return wsReadItem{}, false
+}
+
+// Compact backwards so a later abort prevents an early StartCommand from
+// launching. Keep the abort itself to retire the attempt against replays.
 func filterAbortedEarlyItems(items []wsReadItem) []wsReadItem {
-	if len(items) == 0 {
-		return nil
-	}
-	keep := make([]bool, len(items))
-	var maxAborted uint32
-	sawUnscopedAbort := false
-	for i := len(items) - 1; i >= 0; i-- {
-		item := items[i]
-		if item.closed != nil && item.closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
-			keep[i] = true
-			if item.closed.Attempt > 0 {
-				maxAborted = max(maxAborted, item.closed.Attempt)
-			} else {
-				sawUnscopedAbort = true
+	start := len(items)
+	var abortedThrough uint32
+	for _, item := range slices.Backward(items) {
+		if item.closed != nil {
+			abortedThrough = max(abortedThrough, item.closed.Attempt)
+			if item.closed.Attempt == 0 {
+				abortedThrough = math.MaxUint32
 			}
+		} else if item.attempt <= abortedThrough {
 			continue
 		}
-		if sawUnscopedAbort || (item.attempt > 0 && item.attempt <= maxAborted) {
-			continue
-		}
-		keep[i] = true
+		start--
+		items[start] = item
 	}
-	out := make([]wsReadItem, 0, len(items))
-	for i, item := range items {
-		if keep[i] {
-			out = append(out, item)
-		}
-	}
-	return out
+	return items[start:]
 }
 
 func serveHostConnection(
@@ -1114,15 +1104,14 @@ func serveHostConnection(
 	proactiveDue := false
 
 	// Single reader goroutine owns hs.conn.Read so per-attempt cancellation never
-	// tears down a healthy WebSocket connection. Replay pre-join early items
-	// through the same ordered inbound stream before live reads so runPTYAttempt
-	// sees follow-up frames (e.g., early StdinInput or ATTEMPT_ABORTED).
-	earlyItems := filterAbortedEarlyItems(hs.earlyItems)
+	// tears down a healthy WebSocket connection. Queue early frames first
+	// so both the idle helper and the running PTY read them in order.
+	early := filterAbortedEarlyItems(hs.earlyItems)
 	hs.earlyItems = nil
 	inbound := make(chan wsReadItem, 64)
 	go func() {
 		defer close(inbound)
-		for _, item := range earlyItems {
+		for _, item := range early {
 			select {
 			case inbound <- item:
 			case <-connCtx.Done():
@@ -1163,18 +1152,10 @@ func serveHostConnection(
 					k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
 					return
 				}
-			case *pb.RelaySocketFrame_WireFrame:
-				wf := k.WireFrame
-				if wf.RequestId != requestID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-					continue
+			default:
+				if item, ok := appReadItem(frame, requestID); ok {
+					inbound <- item
 				}
-				inbound <- wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}}
-			case *pb.RelaySocketFrame_WireFrameBlobRef:
-				ref := k.WireFrameBlobRef
-				if ref.RequestId != requestID || ref.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-					continue
-				}
-				inbound <- wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}}
 			}
 		}
 	}()
