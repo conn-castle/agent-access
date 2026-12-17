@@ -87,9 +87,6 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		t.Fatalf("NewAPNsNotifier: %v", err)
 	}
 
-	// Ensure NotifyMac is a safe no-op.
-	notifier.NotifyMac("user-1", "req-secret-1", []string{"mac-1"})
-
 	devs := []*StoredDevice{
 		{
 			ID:        "dev-ios-1",
@@ -107,17 +104,20 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		},
 	}
 
-	// 1. First push + second push within 45m must reuse cached JWT.
-	notifier.NotifyMobilePush("user-1", "req-secret-host-cmd", devs)
-	clk.Advance(44 * time.Minute)
-	notifier.NotifyMobilePush("user-1", "req-other", devs)
+	// 1. First push + second push within 40m must reuse cached JWT.
+	res1 := notifier.NotifyMobilePush(context.Background(), "user-1", "req-secret-host-cmd", devs)
+	if res1.Sent != 1 || res1.TransientErr != 0 || res1.PermanentErr != 0 {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	clk.Advance(39 * time.Minute)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-other", devs)
 
-	// 2. Advance past 45m -> must rotate JWT.
+	// 2. Advance past 40m -> must rotate JWT.
 	clk.Advance(1 * time.Minute)
-	notifier.NotifyMobilePush("user-1", "req-rotated", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-rotated", devs)
 
 	// 3. ClearNotifications sends silent background collapse for req-secret-host-cmd.
-	notifier.ClearNotifications("user-1", "req-secret-host-cmd")
+	notifier.ClearNotifications(context.Background(), "user-1", "req-secret-host-cmd", devs)
 
 	mu.Lock()
 	got := append([]recordedAPNsRequest(nil), reqs...)
@@ -267,22 +267,31 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 	}
 
 	const rawReqID = "req-raw-sensitive-id"
-	notifier.NotifyMac("user-1", rawReqID, []string{"mac-1"})
-	notifier.NotifyMobilePush("user-1", rawReqID, []*StoredDevice{
+	res := notifier.NotifyMobilePush(context.Background(), "user-1", rawReqID, []*StoredDevice{
 		{ID: "dev-gone", APNSToken: "gone-token-secret", APNsGeneration: 42},
 		{ID: "dev-gone-no-ts", APNSToken: "gone-token-notimestamp", APNsGeneration: 7},
 		{ID: "dev-bad", APNSToken: "bad-token-secret"},
 		{ID: "dev-other", APNSToken: "other-400"},
 		{ID: "dev-ok", APNSToken: "ok-token"},
 	})
+	if res.Sent != 1 || res.PermanentErr != 3 || res.TransientErr != 1 {
+		t.Fatalf("unexpected MobilePushResult: %+v", res)
+	}
 
 	mu.Lock()
 	got := append([]unregEvent(nil), unregistered...)
 	mu.Unlock()
 
-	if len(got) != 2 ||
-		got[0] != (unregEvent{userID: "user-1", deviceID: "dev-gone", sentToken: "gone-token-secret", apnsGen: 42, timestampMs: 1700000000000}) ||
-		got[1] != (unregEvent{userID: "user-1", deviceID: "dev-gone-no-ts", sentToken: "gone-token-notimestamp", apnsGen: 7, timestampMs: 0}) {
+	if len(got) != 2 {
+		t.Fatalf("expected 2 unregistered events, got %+v", got)
+	}
+	seenGone := make(map[unregEvent]bool)
+	for _, ev := range got {
+		seenGone[ev] = true
+	}
+	want1 := unregEvent{userID: "user-1", deviceID: "dev-gone", sentToken: "gone-token-secret", apnsGen: 42, timestampMs: 1700000000000}
+	want2 := unregEvent{userID: "user-1", deviceID: "dev-gone-no-ts", sentToken: "gone-token-notimestamp", apnsGen: 7, timestampMs: 0}
+	if !seenGone[want1] || !seenGone[want2] {
 		t.Fatalf("unexpected unregistered events: %+v", got)
 	}
 
@@ -336,10 +345,9 @@ func TestAPNsNotifier_SanitizesTransportErrorLogs(t *testing.T) {
 
 	const rawReqID = "req-secret-transport-id"
 	const secretToken = "deadbeefcafebabe0123456789"
-	notifier.NotifyMobilePush("user-1", rawReqID, []*StoredDevice{
-		{ID: "dev-1", APNSToken: secretToken},
-	})
-	notifier.ClearNotifications("user-1", rawReqID)
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: secretToken}}
+	notifier.NotifyMobilePush(context.Background(), "user-1", rawReqID, devs)
+	notifier.ClearNotifications(context.Background(), "user-1", rawReqID, devs)
 
 	logs := logBuf.String()
 	if !strings.Contains(logs, `"event":"apns_error"`) {
@@ -391,19 +399,19 @@ func TestAPNsNotifier_403_InvalidProviderToken_RotationGuard(t *testing.T) {
 	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-1"}}
 
 	// 1. At t=0, 403 InvalidProviderToken must NOT invalidate JWT (too fresh).
-	notifier.NotifyMobilePush("user-1", "req-1", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-1", devs)
 	clk.Advance(10 * time.Minute)
-	notifier.NotifyMobilePush("user-1", "req-2", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-2", devs)
 
 	// 2. At t=21m (> 20m), 403 InvalidProviderToken invalidates cached JWT so next push rotates.
 	clk.Advance(11 * time.Minute)
-	notifier.NotifyMobilePush("user-1", "req-3", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-3", devs)
 
 	mu.Lock()
 	statusCode = http.StatusOK
 	mu.Unlock()
 
-	notifier.NotifyMobilePush("user-1", "req-4", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-4", devs)
 
 	mu.Lock()
 	got := append([]string(nil), authHeaders...)
@@ -490,7 +498,7 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 	}
 
 	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-retry"}}
-	notifier.NotifyMobilePush("user-1", "req-expired-jwt", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-expired-jwt", devs)
 
 	mu.Lock()
 	gotHeaders := append([]string(nil), authHeaders...)
@@ -504,7 +512,7 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 
 	// 2. Backward NTP clock jump forces fresh JWT instead of reusing future-dated iat.
 	clk.Advance(-5 * time.Minute)
-	notifier.NotifyMobilePush("user-1", "req-clock-back", devs)
+	notifier.NotifyMobilePush(context.Background(), "user-1", "req-clock-back", devs)
 	mu.Lock()
 	gotAfterClockBack := append([]string(nil), authHeaders...)
 	mu.Unlock()
@@ -515,12 +523,17 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 		t.Fatal("expected backward clock jump to mint fresh JWT")
 	}
 
-	// 3. Transient transport error (e.g. stale HTTP/2 EOF) retries once and succeeds.
-	var rtAttempts int
+	// 3. Transient transport error (e.g. stale HTTP/2 EOF) retries once and reuses cached JWT (no forced refresh).
+	var rtMu sync.Mutex
+	var rtAuths []string
+	rtStore := NewMemoryStore()
 	rtClient := &http.Client{
-		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			rtAttempts++
-			if rtAttempts == 1 {
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rtMu.Lock()
+			rtAuths = append(rtAuths, r.Header.Get("authorization"))
+			attempt := len(rtAuths)
+			rtMu.Unlock()
+			if attempt == 1 {
 				return nil, io.ErrUnexpectedEOF
 			}
 			return &http.Response{
@@ -537,12 +550,319 @@ func TestAPNsNotifier_RetriesExpiredProviderTokenTransientTransportErrorAndClock
 		PrivateKeyPEM: esPEM,
 		HTTPClient:    rtClient,
 		Clock:         clk,
+		JWTStore:      rtStore,
 	})
 	if err != nil {
 		t.Fatalf("NewAPNsNotifier rt: %v", err)
 	}
-	rtNotifier.NotifyMobilePush("user-1", "req-eof-retry", devs)
-	if rtAttempts != 2 {
-		t.Fatalf("expected 2 transport attempts (1 transient EOF + 1 successful retry), got %d", rtAttempts)
+	rtNotifier.NotifyMobilePush(context.Background(), "user-1", "req-eof-retry", devs)
+	if len(rtAuths) != 2 {
+		t.Fatalf("expected 2 transport attempts (1 transient EOF + 1 successful retry), got %d", len(rtAuths))
+	}
+	if rtAuths[0] != rtAuths[1] {
+		t.Fatalf("expected transport retry to reuse cached JWT, got %q then %q", rtAuths[0], rtAuths[1])
+	}
+}
+
+func TestAPNsNotifier_SharedJWTStoreAdoptionAndAgeCheck(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	_, esPEM := generateTestES256PEM(t)
+	store := NewMemoryStore()
+
+	var mu sync.Mutex
+	var authHeaders []string
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	makeNotifier := func() *APNsNotifier {
+		n, err := NewAPNsNotifier(APNsConfig{
+			Topic:            "com.conncastle.agentaccess",
+			TeamID:           "TEAM123456",
+			KeyID:            "APNSKEY123",
+			PrivateKeyPEM:    esPEM,
+			EndpointOverride: ts.URL,
+			TLSClientConfig:  testTLSConfigForServer(t, ts),
+			Clock:            clk,
+			JWTStore:         store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-shared"}}
+	// Cold instance A mints JWT and persists it into shared store.
+	nA := makeNotifier()
+	nA.NotifyMobilePush(context.Background(), "user-1", "req-1", devs)
+
+	// Cold instance B starts 10m later and adopts A's JWT from shared store (no second mint).
+	clk.Advance(10 * time.Minute)
+	nB := makeNotifier()
+	nB.NotifyMobilePush(context.Background(), "user-1", "req-2", devs)
+
+	// Advance past 40m explicit age limit -> cold instance C rejects stale shared JWT and rotates!
+	clk.Advance(30 * time.Minute)
+	nC := makeNotifier()
+	nC.NotifyMobilePush(context.Background(), "user-1", "req-3", devs)
+
+	mu.Lock()
+	got := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 pushes, got %d", len(got))
+	}
+	if got[0] != got[1] {
+		t.Fatal("expected cold instance B to adopt shared JWT from instance A")
+	}
+	if got[1] == got[2] {
+		t.Fatal("expected instance C to rotate JWT once shared token reached 40m age")
+	}
+}
+
+func TestAPNsNotifier_InvalidProviderTokenRotatesSharedCacheAfterMinAge(t *testing.T) {
+	clk := &testClock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	_, esPEM := generateTestES256PEM(t)
+	store := NewMemoryStore()
+
+	var mu sync.Mutex
+	var authHeaders []string
+	rejectFirstToken := ""
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("authorization")
+		mu.Lock()
+		authHeaders = append(authHeaders, auth)
+		reject := rejectFirstToken
+		mu.Unlock()
+		if reject != "" && auth == reject {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	makeNotifier := func() *APNsNotifier {
+		n, err := NewAPNsNotifier(APNsConfig{
+			Topic:            "com.conncastle.agentaccess",
+			TeamID:           "TEAM123456",
+			KeyID:            "APNSKEY123",
+			PrivateKeyPEM:    esPEM,
+			EndpointOverride: ts.URL,
+			TLSClientConfig:  testTLSConfigForServer(t, ts),
+			Clock:            clk,
+			JWTStore:         store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	devs := []*StoredDevice{{ID: "dev-1", APNSToken: "token-invalid-shared"}}
+	n := makeNotifier()
+	// 1. Initial push mints and stores T1 in shared cache.
+	res1 := n.NotifyMobilePush(context.Background(), "user-1", "req-1", devs)
+	if res1.Sent != 1 {
+		t.Fatalf("expected initial send to succeed, got %+v", res1)
+	}
+	mu.Lock()
+	rejectFirstToken = authHeaders[0]
+	mu.Unlock()
+
+	// 2. Before 20m minAPNsTokenTTL, InvalidProviderToken does NOT rotate T1 (protects against TooManyProviderTokenUpdates).
+	clk.Advance(10 * time.Minute)
+	res2 := n.NotifyMobilePush(context.Background(), "user-1", "req-2", devs)
+	if res2.TransientErr != 1 {
+		t.Fatalf("expected InvalidProviderToken transient error, got %+v", res2)
+	}
+	res3 := n.NotifyMobilePush(context.Background(), "user-1", "req-3", devs)
+	if res3.TransientErr != 1 {
+		t.Fatalf("expected T1 still reused under 20m min age, got %+v", res3)
+	}
+
+	// 3. Past 20m minAPNsTokenTTL (still < 40m tokenTTL), InvalidProviderToken invalidates T1;
+	// next push MUST NOT re-adopt rejected T1 from shared store and must conditionally replace it with T2!
+	clk.Advance(11 * time.Minute) // total age 21m
+	res4 := n.NotifyMobilePush(context.Background(), "user-1", "req-4", devs)
+	if res4.TransientErr != 1 {
+		t.Fatalf("expected InvalidProviderToken at 21m, got %+v", res4)
+	}
+	res5 := n.NotifyMobilePush(context.Background(), "user-1", "req-5", devs)
+	if res5.Sent != 1 || res5.TransientErr != 0 {
+		t.Fatalf("expected next push after 21m InvalidProviderToken to rotate shared JWT and succeed, got %+v", res5)
+	}
+
+	// Cold instance B now adopts rotated T2 from shared store (never T1).
+	nB := makeNotifier()
+	res6 := nB.NotifyMobilePush(context.Background(), "user-1", "req-6", devs)
+	if res6.Sent != 1 {
+		t.Fatalf("expected cold instance to adopt rotated shared T2, got %+v", res6)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("expected 6 APNs attempts, got %d", len(got))
+	}
+	if got[0] != got[1] || got[1] != got[2] || got[2] != got[3] {
+		t.Fatalf("expected T1 reused through age 21m rejection, got %v", got[:4])
+	}
+	if got[4] == got[0] {
+		t.Fatal("expected rotated T2 after InvalidProviderToken past 20m, not re-adopted T1 from shared store")
+	}
+	if got[5] != got[4] {
+		t.Fatal("expected cold instance to adopt rotated T2 from shared store")
+	}
+}
+
+type faultAPNsJWTStore struct {
+	getFn func(ctx context.Context) (*APNsJWTRecord, error)
+	putFn func(ctx context.Context, prev time.Time, rec *APNsJWTRecord) (bool, error)
+}
+
+func (f *faultAPNsJWTStore) GetAPNsJWT(ctx context.Context) (*APNsJWTRecord, error) {
+	return f.getFn(ctx)
+}
+
+func (f *faultAPNsJWTStore) PutAPNsJWT(ctx context.Context, prev time.Time, rec *APNsJWTRecord) (bool, error) {
+	return f.putFn(ctx, prev, rec)
+}
+
+func TestAPNsNotifier_SharedJWTFailClosedOnStoreErrorsAndContention(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	_, esPEM := generateTestES256PEM(t)
+
+	cases := []struct {
+		name      string
+		jwtStore  func(now time.Time) APNsJWTStore
+		wantSent  int
+		wantTrans int
+		wantAuth  string
+	}{
+		{
+			name: "get_store_error_fails_transiently_without_sending",
+			jwtStore: func(time.Time) APNsJWTStore {
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) { return nil, errors.New("ddb throttled") },
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) {
+						t.Fatal("put must not be called on GetAPNsJWT error")
+						return false, nil
+					},
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+		{
+			name: "put_store_error_fails_transiently_without_caching_loser",
+			jwtStore: func(time.Time) APNsJWTStore {
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) { return nil, ErrNotFound },
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) {
+						return false, errors.New("ddb write failed")
+					},
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+		{
+			name: "lost_contention_adopts_fresh_winner",
+			jwtStore: func(now time.Time) APNsJWTStore {
+				calls := 0
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) {
+						calls++
+						if calls == 1 {
+							return nil, ErrNotFound
+						}
+						return &APNsJWTRecord{JWT: "winner.jwt.token", IssuedAt: now}, nil
+					},
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) { return false, nil },
+				}
+			},
+			wantSent:  1,
+			wantTrans: 0,
+			wantAuth:  "bearer winner.jwt.token",
+		},
+		{
+			name: "lost_contention_with_failed_or_stale_reread_fails_transiently",
+			jwtStore: func(now time.Time) APNsJWTStore {
+				calls := 0
+				return &faultAPNsJWTStore{
+					getFn: func(context.Context) (*APNsJWTRecord, error) {
+						calls++
+						if calls == 1 {
+							return nil, ErrNotFound
+						}
+						return &APNsJWTRecord{JWT: "stale.winner", IssuedAt: now.Add(-50 * time.Minute)}, nil
+					},
+					putFn: func(context.Context, time.Time, *APNsJWTRecord) (bool, error) { return false, nil },
+				}
+			},
+			wantSent:  0,
+			wantTrans: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var auths []string
+			ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auths = append(auths, r.Header.Get("authorization"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			ts.EnableHTTP2 = true
+			ts.StartTLS()
+			defer ts.Close()
+
+			n, err := NewAPNsNotifier(APNsConfig{
+				Topic:            "com.conncastle.agentaccess",
+				TeamID:           "TEAM123456",
+				KeyID:            "APNSKEY123",
+				PrivateKeyPEM:    esPEM,
+				EndpointOverride: ts.URL,
+				TLSClientConfig:  testTLSConfigForServer(t, ts),
+				Clock:            &testClock{now: now},
+				JWTStore:         tc.jwtStore(now),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := n.NotifyMobilePush(context.Background(), "user-1", "req-jwt-test", []*StoredDevice{
+				{ID: "dev-1", APNSToken: "tok-1"},
+			})
+			if res.Sent != tc.wantSent || res.TransientErr != tc.wantTrans {
+				t.Fatalf("got MobilePushResult=%+v, want Sent=%d TransientErr=%d", res, tc.wantSent, tc.wantTrans)
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			if tc.wantSent == 0 && len(gotAuths) != 0 {
+				t.Fatalf("expected 0 APNs HTTP sends on JWT failure, got %v", gotAuths)
+			}
+			if tc.wantAuth != "" && (len(gotAuths) != 1 || gotAuths[0] != tc.wantAuth) {
+				t.Fatalf("expected auth %q, got %v", tc.wantAuth, gotAuths)
+			}
+			// Verify locally signed loser was NOT cached on failure.
+			if tc.wantSent == 0 && n.cachedJWT != "" {
+				t.Fatalf("expected empty cachedJWT after shared store failure, got %q", n.cachedJWT)
+			}
+		})
 	}
 }

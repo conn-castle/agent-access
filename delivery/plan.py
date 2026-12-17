@@ -118,6 +118,19 @@ def plan():
     result = {"first": first}
     deployed = receipts("relay")
     previous = verified_source(deployed[0]) if deployed else ""
+    bootstrap = ""
+    if not deployed:
+        raw_bootstrap = os.environ.get("BOOTSTRAP_RELAY_REVISION", "").strip()
+        if raw_bootstrap:
+            if not re.fullmatch(r"[0-9a-f]{40}", raw_bootstrap):
+                raise SystemExit("Invalid BOOTSTRAP_RELAY_REVISION. Expected a 40-character commit SHA.")
+            try:
+                if run("git", "rev-parse", f"{raw_bootstrap}^{{commit}}") != raw_bootstrap:
+                    raise SystemExit("BOOTSTRAP_RELAY_REVISION must be a full commit SHA.")
+                subprocess.run(["git", "merge-base", "--is-ancestor", raw_bootstrap, "HEAD"], check=True)
+            except subprocess.CalledProcessError as exc:
+                raise SystemExit("BOOTSTRAP_RELAY_REVISION must be an ancestor commit on main.") from exc
+            bootstrap = raw_bootstrap
     result["relay"] = not previous or changed("relay", previous)
     # Only a new relay deployment may recover from the preceding verified release.
     result["rollback_relay"] = verified_source(deployed[1]) if result["relay"] and len(deployed) > 1 else ""
@@ -147,7 +160,8 @@ def plan():
         if highest != tag or run("git", "rev-parse", highest + "^{commit}") != sha:
             raise SystemExit(f"Unfinished release {highest}. Reconcile tag, assets and tap before continuing.")
     result.update(tag=tag, latest=latest, floor=FLOOR, minimum="" if latest == BASE else FLOOR,
-                  previous_relay=previous, relay_sha=sha if result["relay"] else previous)
+                  previous_relay=previous, bootstrap_relay=bootstrap,
+                  relay_sha=sha if result["relay"] else previous)
     return result
 
 

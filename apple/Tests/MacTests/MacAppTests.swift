@@ -35,17 +35,16 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
         Agentaccess_V1_ListDevicesResponse()
     }
     func revokeDeviceOrHost(id: String) async throws {}
-    func updateMacPresence(deviceID: String, status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {}
     func getPairingSession(lookupID: String) async throws -> Agentaccess_V1_PairingSessionView {
         Agentaccess_V1_PairingSessionView()
     }
     func approvePairing(lookupID: String, request: Agentaccess_V1_PairingApproveRequest) async throws -> Agentaccess_V1_PairingApproveResponse {
         Agentaccess_V1_PairingApproveResponse()
     }
-    func listRequests(waitSeconds: Int?) async throws -> Agentaccess_V1_ListRequestsResponse {
+    func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
         listResponse
     }
-    func getRequest(id: String, waitSeconds: Int?) async throws -> Agentaccess_V1_AuthRequestRecord {
+    func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
         Agentaccess_V1_AuthRequestRecord()
     }
     func readyRequest(id: String, deviceID: String) async throws -> Agentaccess_V1_ReadyResponse {
@@ -163,37 +162,6 @@ private final class MockLaunchAtLoginController: LaunchAtLoginControlling, @unch
             if let errorToThrow { throw errorToThrow }
             _status = .notRegistered
         }
-    }
-}
-
-private final class PresenceRecorder: @unchecked Sendable {
-    struct Call: Equatable, Sendable {
-        let status: Agentaccess_V1_MacPresenceStatus
-        let shownRequestIDs: [String]
-    }
-
-    private let lock = NSLock()
-    private var _calls: [Call] = []
-    private var _observedCancellation = false
-
-    func record(status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) {
-        lock.withLock {
-            _calls.append(Call(status: status, shownRequestIDs: shownRequestIDs))
-        }
-    }
-
-    func markCancelled() {
-        lock.withLock {
-            _observedCancellation = true
-        }
-    }
-
-    var observedCancellation: Bool {
-        lock.withLock { _observedCancellation }
-    }
-
-    var calls: [Call] {
-        lock.withLock { _calls }
     }
 }
 
@@ -557,152 +525,358 @@ func floatingPanelKeepsDraggedPositionUntilDisplayedRequestChanges(startExpanded
     #expect(panel.frame == NSRect(x: 464, y: 524, width: 320, height: 60))
 }
 
+private final class MockMacPresenceSocket: MacPresenceSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var presenceCalls: [(status: Agentaccess_V1_MacPresenceStatus, shown: [String])] = []
+    private var pingCount = 0
+    private var closed = false
+    private var inboundQueue: [Result<MacSocketInboundEvent, Error>] = []
+    private var continuations: [CheckedContinuation<MacSocketInboundEvent, Error>] = []
+    var presenceDelay: Duration = .zero
+
+    var recordedPresence: [(status: Agentaccess_V1_MacPresenceStatus, shown: [String])] {
+        lock.withLock { presenceCalls }
+    }
+    var recordedPings: Int { lock.withLock { pingCount } }
+    var isClosed: Bool { lock.withLock { closed } }
+
+    func pushEvent(_ event: MacSocketInboundEvent) {
+        let cont: CheckedContinuation<MacSocketInboundEvent, Error>? = lock.withLock {
+            if !continuations.isEmpty {
+                return continuations.removeFirst()
+            }
+            inboundQueue.append(.success(event))
+            return nil
+        }
+        cont?.resume(returning: event)
+    }
+
+    func sendPresence(status: Agentaccess_V1_MacPresenceStatus, shownRequestIDs: [String]) async throws {
+        if presenceDelay > .zero {
+            try await Task.sleep(for: presenceDelay)
+        }
+        lock.withLock {
+            presenceCalls.append((status, shownRequestIDs))
+        }
+    }
+
+    func ping(timeout: Duration) async throws -> Int {
+        lock.withLock { pingCount += 1 }
+        return 1
+    }
+
+    func receive() async throws -> MacSocketInboundEvent {
+        let immediate: Result<MacSocketInboundEvent, Error>? = lock.withLock {
+            if !inboundQueue.isEmpty {
+                return inboundQueue.removeFirst()
+            }
+            if closed {
+                return .failure(CancellationError())
+            }
+            return nil
+        }
+        if let immediate {
+            return try immediate.get()
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            let next: Result<MacSocketInboundEvent, Error>? = lock.withLock {
+                if !inboundQueue.isEmpty {
+                    return inboundQueue.removeFirst()
+                }
+                if closed {
+                    return .failure(CancellationError())
+                }
+                continuations.append(cont)
+                return nil
+            }
+            if let next {
+                cont.resume(with: next)
+            }
+        }
+    }
+
+    func close(reason: String?) {
+        let pending: [CheckedContinuation<MacSocketInboundEvent, Error>] = lock.withLock {
+            closed = true
+            let current = continuations
+            continuations.removeAll()
+            return current
+        }
+        for cont in pending {
+            cont.resume(throwing: CancellationError())
+        }
+    }
+}
+
 @MainActor
-@Test func macPresenceMonitorTransitionsLeaseRenewalAndShownAck() async throws {
+@Test func macPresenceMonitorParkedWSTransitionsPokesPingAndTermination() async throws {
     let workspaceCenter = NotificationCenter()
     let distributedCenter = NotificationCenter()
     let appCenter = NotificationCenter()
-    let recorder = PresenceRecorder()
 
-    var pendingIDs: [String] = []
+    let socket = MockMacPresenceSocket()
+    var reconcileCount = 0
 
     let monitor = MacPresenceMonitor(
         isSignedIn: { true },
-        pendingRequestIDs: { pendingIDs },
-        sendPresence: { status, shownIDs in
-            recorder.record(status: status, shownRequestIDs: shownIDs)
-        },
+        connectSocket: { socket },
+        onReconcileRequests: { reconcileCount += 1 },
         workspaceCenter: workspaceCenter,
         distributedCenter: distributedCenter,
         appCenter: appCenter,
-        leaseRenewalInterval: .milliseconds(40),
+        keepaliveInterval: .milliseconds(50),
+        pingTimeout: .seconds(1),
+        proactiveReconnectInterval: .seconds(600),
+        proactiveReconnectJitter: .zero,
         ackCoalesceDelay: .zero
     )
 
     monitor.startMonitoring()
     defer { monitor.stopMonitoring() }
 
-    try await Task.sleep(for: .milliseconds(30))
+    for _ in 0..<30 where !monitor.isSocketConnected || reconcileCount == 0 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(monitor.isSocketConnected)
     #expect(monitor.currentStatus == .onlineUnlocked)
-    #expect(recorder.calls.first == PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: []))
+    #expect(socket.recordedPresence.first?.status == .onlineUnlocked)
+    #expect(reconcileCount >= 1)
 
-    // Display unlocked pending requests -> acks shownRequestIDs.
-    pendingIDs = ["req-1", "req-2"]
-    monitor.markRequestsDisplayed(["req-1", "req-2"])
+    // RequestsChanged empty poke triggers immediate reconcile.
+    let beforePoke = reconcileCount
+    socket.pushEvent(.requestsChanged)
+    for _ in 0..<30 where reconcileCount <= beforePoke {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(reconcileCount > beforePoke)
+
+    // Display unlocked pending requests -> acks shownRequestIDs over parked WS.
+    let expectedShown = ["req_00000000000000000000000000000001", "req_00000000000000000000000000000002"]
+    monitor.markRequestsDisplayed(expectedShown)
     await monitor.flushPendingAcknowledgments()
-    #expect(monitor.acknowledgedRequestIDs == ["req-1", "req-2"])
-    #expect(recorder.calls.contains(PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: ["req-1", "req-2"])))
+    #expect(monitor.acknowledgedRequestIDs == Set(expectedShown))
+    let recordedExpectedAck = socket.recordedPresence.contains { entry in
+        entry.status == .onlineUnlocked && entry.shown == expectedShown
+    }
+    #expect(recordedExpectedAck)
 
-    // Lease renewal fires periodically while pending requests exist.
-    let countBeforeLease = recorder.calls.count
-    try await Task.sleep(for: .milliseconds(110))
-    #expect(recorder.calls.count > countBeforeLease)
+    // Keepalive ping + reconcile tick fires periodically.
+    for _ in 0..<30 where socket.recordedPings == 0 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(socket.recordedPings >= 1)
 
     // onlineUnlocked -> locked
     distributedCenter.post(name: MacPresenceMonitor.screenIsLockedNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
+    for _ in 0..<30 where socket.recordedPresence.last?.status != .locked {
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(monitor.currentStatus == .locked)
-    #expect(recorder.calls.last == PresenceRecorder.Call(status: .locked, shownRequestIDs: []))
 
     // locked -> sleeping
     workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
+    for _ in 0..<30 where socket.recordedPresence.last?.status != .sleeping {
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(monitor.currentStatus == .sleeping)
-    #expect(recorder.calls.last == PresenceRecorder.Call(status: .sleeping, shownRequestIDs: []))
 
     // sleeping -> wake while still locked remains locked
     workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
+    try await Task.sleep(for: .milliseconds(25))
     #expect(monitor.currentStatus == .locked)
 
     // locked -> onlineUnlocked
     distributedCenter.post(name: MacPresenceMonitor.screenIsUnlockedNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
+    for _ in 0..<30 where socket.recordedPresence.last?.status != .onlineUnlocked {
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(monitor.currentStatus == .onlineUnlocked)
 
-    // -> offline on app termination
+    // App termination disconnects parked WS cleanly (no legacy .offline presence call).
     appCenter.post(name: NSApplication.willTerminateNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(monitor.currentStatus == .offline)
-    #expect(recorder.calls.last == PresenceRecorder.Call(status: .offline, shownRequestIDs: []))
+    for _ in 0..<30 where !socket.isClosed {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(socket.isClosed)
+    #expect(!monitor.isSocketConnected)
 }
 
 @MainActor
-@Test func macPresenceMonitorScheduledAckCompletesWithoutSelfCancellation() async throws {
-    let recorder = PresenceRecorder()
+@Test func macPresenceMonitorScheduledAckCoalescesAndProactiveReconnectCyclesSocket() async throws {
+    let socket1 = MockMacPresenceSocket()
+    let socket2 = MockMacPresenceSocket()
+    socket1.presenceDelay = .milliseconds(10)
+    var connectCount = 0
 
     let monitor = MacPresenceMonitor(
         isSignedIn: { true },
-        pendingRequestIDs: { ["req-1", "req-2"] },
-        sendPresence: { status, shownIDs in
-            do {
-                try Task.checkCancellation()
-                try await Task.sleep(for: .milliseconds(10))
-                try Task.checkCancellation()
-                recorder.record(status: status, shownRequestIDs: shownIDs)
-            } catch is CancellationError {
-                recorder.markCancelled()
-                throw CancellationError()
-            }
+        connectSocket: {
+            connectCount += 1
+            return connectCount == 1 ? socket1 : socket2
         },
+        onReconcileRequests: {},
         workspaceCenter: NotificationCenter(),
         distributedCenter: NotificationCenter(),
         appCenter: NotificationCenter(),
-        leaseRenewalInterval: .seconds(60),
-        ackCoalesceDelay: .milliseconds(25)
+        keepaliveInterval: .seconds(60),
+        pingTimeout: .seconds(5),
+        proactiveReconnectInterval: .milliseconds(120),
+        proactiveReconnectJitter: .zero,
+        ackCoalesceDelay: .milliseconds(20)
     )
 
-    monitor.markRequestsDisplayed(["req-1"])
-    monitor.markRequestsDisplayed(["req-2"])
+    monitor.startMonitoring()
+    defer { monitor.stopMonitoring() }
 
-    // Wait for coalesced scheduledAckTask to fire naturally without manual flush.
-    for _ in 0..<25 {
-        if monitor.acknowledgedRequestIDs == ["req-1", "req-2"] {
-            break
-        }
-        try await Task.sleep(for: .milliseconds(15))
+    for _ in 0..<30 where !monitor.isSocketConnected {
+        try await Task.sleep(for: .milliseconds(10))
     }
 
-    #expect(!recorder.observedCancellation)
-    #expect(monitor.acknowledgedRequestIDs == ["req-1", "req-2"])
-    #expect(recorder.calls.contains(PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: ["req-1", "req-2"])))
+    let r1 = "req_00000000000000000000000000000011"
+    let r2 = "req_00000000000000000000000000000012"
+    monitor.markRequestsDisplayed([r1])
+    monitor.markRequestsDisplayed([r2])
+
+    for _ in 0..<40 where monitor.acknowledgedRequestIDs != [r1, r2] {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(monitor.acknowledgedRequestIDs == [r1, r2])
+
+    // Proactive reconnect timer cycles socket1 -> socket2 cleanly.
+    for _ in 0..<50 where connectCount < 2 {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(connectCount >= 2)
+    #expect(socket1.isClosed)
 }
 
 @MainActor
-@Test func macPresenceMonitorReportOfflineForTerminationIsBounded() async throws {
-    let fastRecorder = PresenceRecorder()
-    let fastMonitor = MacPresenceMonitor(
+@Test func macPresenceMonitorRescopesAcknowledgmentsAcrossPendingInProgressAndRetryAttempts() async throws {
+    let socket = MockMacPresenceSocket()
+    let monitor = MacPresenceMonitor(
         isSignedIn: { true },
-        pendingRequestIDs: { [] },
-        sendPresence: { status, shownIDs in
-            fastRecorder.record(status: status, shownRequestIDs: shownIDs)
-        },
+        connectSocket: { socket },
+        onReconcileRequests: {},
         workspaceCenter: NotificationCenter(),
         distributedCenter: NotificationCenter(),
-        appCenter: NotificationCenter()
+        appCenter: NotificationCenter(),
+        keepaliveInterval: .seconds(60),
+        pingTimeout: .seconds(5),
+        proactiveReconnectInterval: .seconds(600),
+        proactiveReconnectJitter: .zero,
+        ackCoalesceDelay: .zero
     )
 
-    await fastMonitor.reportOfflineForTermination(timeout: .seconds(2))
-    #expect(fastMonitor.currentStatus == .offline)
-    #expect(fastRecorder.calls.last == PresenceRecorder.Call(status: .offline, shownRequestIDs: []))
+    monitor.startMonitoring()
+    defer { monitor.stopMonitoring() }
 
-    // Hanging network call must return promptly after bounded timeout.
-    let hangingMonitor = MacPresenceMonitor(
-        isSignedIn: { true },
-        pendingRequestIDs: { [] },
-        sendPresence: { _, _ in
-            try await Task.sleep(for: .seconds(10))
-        },
-        workspaceCenter: NotificationCenter(),
-        distributedCenter: NotificationCenter(),
-        appCenter: NotificationCenter()
+    for _ in 0..<30 where !monitor.isSocketConnected {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    let reqID = "req_00000000000000000000000000000077"
+    let base = makeSampleRequest(id: reqID, state: .pending)
+    let pendingAttempt0 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 0,
+        payload: base.payload
+    )
+    let inProgressAttempt1 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .inProgress,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        activeDeviceID: "dev-1",
+        attempt: 1,
+        payload: base.payload
+    )
+    let pendingAttempt1 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 1,
+        payload: base.payload
+    )
+    let pendingAttempt2 = DecryptedRequest(
+        id: reqID,
+        userID: base.userID,
+        hostID: base.hostID,
+        state: .pending,
+        createdAt: base.createdAt,
+        triggerAt: base.triggerAt,
+        escalateAt: base.escalateAt,
+        expiresAt: base.expiresAt,
+        attempt: 2,
+        payload: base.payload
     )
 
-    let start = ContinuousClock.now
-    await hangingMonitor.reportOfflineForTermination(timeout: .milliseconds(60))
-    let elapsed = start.duration(to: .now)
-    #expect(hangingMonitor.currentStatus == .offline)
-    #expect(elapsed < .seconds(1))
+    let shownAckCount: () -> Int = {
+        socket.recordedPresence.filter { $0.shown == [reqID] }.count
+    }
+
+    // Cycle 0: pending(0) is shown and acknowledged once.
+    monitor.syncPendingRequests([pendingAttempt0])
+    monitor.markRequestsDisplayed([pendingAttempt0])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 0)])
+    #expect(shownAckCount() == 1)
+
+    // Transition to inProgress(1): clears prior pending ack and refuses to ack while IN_PROGRESS.
+    monitor.syncPendingRequests([inProgressAttempt1])
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    #expect(monitor.displayedPendingCycles.isEmpty)
+    monitor.markRequestsDisplayed([inProgressAttempt1])
+    monitor.markRequestsDisplayed([reqID])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    #expect(shownAckCount() == 1)
+
+    // Failed command / lease expiry releases back to pending(1): must send a fresh shown-ack for the same ID!
+    monitor.syncPendingRequests([pendingAttempt1])
+    monitor.markRequestsDisplayed([pendingAttempt1])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 1)])
+    #expect(shownAckCount() == 2)
+
+    // Even if the Mac misses the intermediate inProgress poll and jumps pending(1) -> pending(2),
+    // the new attempt invalidates the prior ack and sends a fresh shown-ack.
+    monitor.syncPendingRequests([pendingAttempt2])
+    #expect(monitor.acknowledgedPendingCycles.isEmpty)
+    monitor.markRequestsDisplayed([reqID])
+    await monitor.flushPendingAcknowledgments()
+    #expect(monitor.acknowledgedPendingCycles == [MacPresenceMonitor.PendingDeliveryCycle(requestID: reqID, attempt: 2)])
+    #expect(shownAckCount() == 3)
+
+    // FloatingPanelController also emits unlocked display callbacks only for .pending requests (not .inProgress).
+    let coordinator = makeTestCoordinator()
+    var panelBatches: [[String]] = []
+    let panelController = FloatingPanelController(
+        coordinator: coordinator,
+        visibleFrameProvider: { NSRect(x: 0, y: 0, width: 800, height: 600) },
+        onDisplayedUnlockedRequests: { ids in
+            panelBatches.append(ids)
+        }
+    )
+    panelController.update(requests: [pendingAttempt0], activeSession: nil)
+    panelController.update(requests: [inProgressAttempt1], activeSession: nil)
+    panelController.update(requests: [pendingAttempt1], activeSession: nil)
+    #expect(panelBatches == [[reqID], [reqID]])
 }
 
 private final class LoopbackTestRecorder: @unchecked Sendable {
@@ -1018,21 +1192,27 @@ struct MacLoopbackHandlerTests {
 }
 
 @MainActor
-@Test func macPresenceMonitorRenewsIdleUnlockedLeaseAndStopsWhenLocked() async throws {
+@Test func macPresenceMonitorWaitsForSignInThenConnectsAndDisconnectsOnSignOut() async throws {
     let distributedCenter = NotificationCenter()
-    let recorder = PresenceRecorder()
+    let socket = MockMacPresenceSocket()
     var signedIn = false
+    var connectCalls = 0
+    var reconcileCount = 0
 
     let monitor = MacPresenceMonitor(
         isSignedIn: { signedIn },
-        pendingRequestIDs: { [] }, // Zero pending requests!
-        sendPresence: { status, shownIDs in
-            recorder.record(status: status, shownRequestIDs: shownIDs)
+        connectSocket: {
+            connectCalls += 1
+            return socket
         },
+        onReconcileRequests: { reconcileCount += 1 },
         workspaceCenter: NotificationCenter(),
         distributedCenter: distributedCenter,
         appCenter: NotificationCenter(),
-        leaseRenewalInterval: .milliseconds(35),
+        keepaliveInterval: .seconds(60),
+        pingTimeout: .seconds(5),
+        proactiveReconnectInterval: .seconds(600),
+        proactiveReconnectJitter: .zero,
         ackCoalesceDelay: .zero
     )
 
@@ -1040,27 +1220,29 @@ struct MacLoopbackHandlerTests {
     monitor.startMonitoring()
     defer { monitor.stopMonitoring() }
     try await Task.sleep(for: .milliseconds(50))
-    #expect(recorder.calls.isEmpty)
+    #expect(connectCalls == 0)
+    #expect(!monitor.isSocketConnected)
 
-    // Sign-in completes -> reportCurrentStatusIfSignedIn sends initial unlocked lease immediately.
+    // Sign-in completes -> reportCurrentStatusIfSignedIn connects parked WS and reconciles.
     signedIn = true
     await monitor.reportCurrentStatusIfSignedIn()
-    #expect(recorder.calls.count == 1)
-    #expect(recorder.calls[0] == PresenceRecorder.Call(status: .onlineUnlocked, shownRequestIDs: []))
+    for _ in 0..<30 where !monitor.isSocketConnected || reconcileCount == 0 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(connectCalls == 1)
+    #expect(monitor.isSocketConnected)
+    #expect(socket.recordedPresence.first?.status == .onlineUnlocked)
 
-    // Periodic lease renewal MUST keep firing even with 0 pending requests while unlocked.
-    try await Task.sleep(for: .milliseconds(100))
-    let countWhileUnlocked = recorder.calls.count
-    #expect(countWhileUnlocked >= 3)
-    #expect(recorder.calls.allSatisfy { $0.status == .onlineUnlocked })
-
-    // Locking the screen reports .locked once and stops periodic lease renewal.
+    // Locking the screen reports .locked over the parked WS.
     distributedCenter.post(name: MacPresenceMonitor.screenIsLockedNotification, object: nil)
-    try await Task.sleep(for: .milliseconds(30))
+    for _ in 0..<30 where socket.recordedPresence.last?.status != .locked {
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(monitor.currentStatus == .locked)
-    let countAfterLock = recorder.calls.count
-    #expect(recorder.calls.last == PresenceRecorder.Call(status: .locked, shownRequestIDs: []))
 
-    try await Task.sleep(for: .milliseconds(100))
-    #expect(recorder.calls.count == countAfterLock)
+    // Signing out closes the parked WS cleanly.
+    signedIn = false
+    await monitor.reportCurrentStatusIfSignedIn()
+    #expect(socket.isClosed)
+    #expect(!monitor.isSocketConnected)
 }

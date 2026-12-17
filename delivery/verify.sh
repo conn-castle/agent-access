@@ -24,7 +24,7 @@ printf 'anchor apple generic and identifier "%s" and entitlement ["com.apple.dev
 spctl --assess --type execute "$MAC_APP"
 "$link" version | cmp - <(printf '%s\n' "${tag#v}")
 [[ $(plutil -extract CFBundleIdentifier raw "$MAC_APP/Contents/Info.plist") == "$mac_id" ]]
-relay=https://relay.agent-access.dev
+relay=https://api.agent-access.dev
 curl -fsS "$relay/healthz" | grep -qx ok
 curl -fsS "$relay/v1/cli/version" | jq -e --arg v "${tag#v}" --arg sha "$(deployed relay)" \
   'def parts: split(".") | map(tonumber);

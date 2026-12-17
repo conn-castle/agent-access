@@ -289,9 +289,9 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			transition func(id string) error
 		}{
 			{
-				id: "req-c-complete",
+				id: "req_00000000000000000000000000000001",
 				transition: func(id string) error {
-					locked, err := store.TryAcquireReadyLock(ctx, "user-req-c", id, "dev-c-1", now)
+					locked, err := store.TryAcquireReadyLock(ctx, "user-req-c", id, "dev-c-1", now.Add(30*time.Second), now)
 					if err != nil {
 						return err
 					}
@@ -300,7 +300,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				},
 			},
 			{
-				id: "req-c-deny",
+				id: "req_00000000000000000000000000000002",
 				transition: func(id string) error {
 					reason := dummyEnvelope(t, make([]byte, e2ee.KeySize), id, "host-c-1")
 					denied, err := store.DenyRequest(ctx, "user-req-c", id, reason, now)
@@ -318,14 +318,14 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				},
 			},
 			{
-				id: "req-c-cancel",
+				id: "req_00000000000000000000000000000003",
 				transition: func(id string) error {
 					_, err := store.CancelRequest(ctx, "user-req-c", "host-c-1", id, now)
 					return err
 				},
 			},
 			{
-				id: "req-c-expire",
+				id: "req_00000000000000000000000000000004",
 				transition: func(id string) error {
 					_, err := store.ExpireRequest(ctx, id, now.Add(2*time.Hour))
 					return err
@@ -401,6 +401,207 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		uid2, _, _, _, err := store.SignInWithApple(ctx, "sub-stale-repair", "Mac", pb.DevicePlatform_DEVICE_PLATFORM_MACOS, tok2, hash2, now)
 		if err != nil || uid2 != uid {
 			t.Fatalf("expected second sign-in to reuse repaired uid=%q, got uid2=%q err=%v", uid, uid2, err)
+		}
+	})
+
+	t.Run("serverless_folded_session_delivery_ws_and_apns_jwt", func(t *testing.T) {
+		store := newStore(t)
+		ctx := context.Background()
+		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+		if err := store.EnsureAccount(ctx, "user-sl", now.Add(time.Hour), now); err != nil {
+			t.Fatalf("EnsureAccount: %v", err)
+		}
+		const reqID = "req_11112222333344445555666677778888"
+		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "user-sl",
+			HostId:     "host-sl",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+			Payload:    dummyEnvelope(t, make([]byte, e2ee.KeySize), reqID, "host-sl"),
+		}); err != nil {
+			t.Fatalf("CreateRequest: %v", err)
+		}
+
+		// WS_CONN CRUD
+		wsConn := &WSConnRecord{
+			ConnID:    "conn-host-1",
+			Role:      WSRoleHost,
+			UserID:    "user-sl",
+			HostID:    "host-sl",
+			RequestID: reqID,
+			ExpiresAt: now.Add(3 * time.Hour),
+		}
+		if err := store.PutWSConn(ctx, wsConn); err != nil {
+			t.Fatalf("PutWSConn: %v", err)
+		}
+		gotConn, err := store.GetWSConn(ctx, "conn-host-1")
+		if err != nil || gotConn.Role != WSRoleHost || gotConn.RequestID != reqID {
+			t.Fatalf("GetWSConn: got=%+v err=%v", gotConn, err)
+		}
+		if err := store.DeleteWSConn(ctx, "conn-host-1"); err != nil {
+			t.Fatalf("DeleteWSConn: %v", err)
+		}
+		if _, err := store.GetWSConn(ctx, "conn-host-1"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after DeleteWSConn, got %v", err)
+		}
+
+		// WS_MAC CRUD + TTL filtering + DeleteWSMacsByDevice
+		if err := store.PutWSMac(ctx, &WSMacRecord{
+			UserID:    "user-sl",
+			DeviceID:  "mac-1",
+			ConnID:    "conn-mac-1",
+			Status:    pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+			ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("PutWSMac 1: %v", err)
+		}
+		if err := store.PutWSMac(ctx, &WSMacRecord{
+			UserID:    "user-sl",
+			DeviceID:  "mac-2",
+			ConnID:    "conn-mac-expired",
+			Status:    pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+			ExpiresAt: now.Add(-time.Second),
+		}); err != nil {
+			t.Fatalf("PutWSMac expired: %v", err)
+		}
+		macs, err := store.ListWSMacs(ctx, "user-sl", now)
+		if err != nil || len(macs) != 1 || macs[0].ConnID != "conn-mac-1" {
+			t.Fatalf("ListWSMacs TTL filter: macs=%+v err=%v", macs, err)
+		}
+		deletedMacs, err := store.DeleteWSMacsByDevice(ctx, "user-sl", "mac-1")
+		if err != nil || len(deletedMacs) != 1 || deletedMacs[0].ConnID != "conn-mac-1" {
+			t.Fatalf("DeleteWSMacsByDevice: deleted=%+v err=%v", deletedMacs, err)
+		}
+		if macsAfter, _ := store.ListWSMacs(ctx, "user-sl", now); len(macsAfter) != 0 {
+			t.Fatalf("expected 0 live macs after DeleteWSMacsByDevice, got %+v", macsAfter)
+		}
+
+		// Shared APNS_JWT conditional put
+		if _, err := store.GetAPNsJWT(ctx); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for empty APNsJWT, got %v", err)
+		}
+		t1 := now
+		ok1, err := store.PutAPNsJWT(ctx, time.Time{}, &APNsJWTRecord{JWT: "jwt-1", IssuedAt: t1})
+		if err != nil || !ok1 {
+			t.Fatalf("first PutAPNsJWT: ok=%v err=%v", ok1, err)
+		}
+		// Concurrent contender with empty prevIssuedAt loses.
+		okLose, err := store.PutAPNsJWT(ctx, time.Time{}, &APNsJWTRecord{JWT: "jwt-lose", IssuedAt: t1.Add(time.Second)})
+		if err != nil || okLose {
+			t.Fatalf("expected contender PutAPNsJWT to lose, ok=%v err=%v", okLose, err)
+		}
+		// Refresh matching prevIssuedAt=t1 succeeds.
+		t2 := t1.Add(40 * time.Minute)
+		ok2, err := store.PutAPNsJWT(ctx, t1, &APNsJWTRecord{JWT: "jwt-2", IssuedAt: t2})
+		if err != nil || !ok2 {
+			t.Fatalf("refresh PutAPNsJWT: ok=%v err=%v", ok2, err)
+		}
+		gotJWT, err := store.GetAPNsJWT(ctx)
+		if err != nil || gotJWT.JWT != "jwt-2" || !gotJWT.IssuedAt.Equal(t2) {
+			t.Fatalf("GetAPNsJWT: got=%+v err=%v", gotJWT, err)
+		}
+
+		// Folded session bindings, lease renewal, and expiry
+		nonce1 := make([]byte, 32)
+		nonce2 := make([]byte, 32)
+		nonce1[0], nonce2[0] = 0x11, 0x22
+
+		// BindAppSession before host joins -> ErrHostOffline.
+		locked1, err := store.TryAcquireReadyLock(ctx, "user-sl", reqID, "dev-1", now.Add(30*time.Second), now)
+		if err != nil || locked1.Attempt != 1 {
+			t.Fatalf("TryAcquireReadyLock 1: rec=%+v err=%v", locked1, err)
+		}
+		if _, err := store.BindAppSession(ctx, reqID, "user-sl", "dev-1", "app-1", 1, now.Add(45*time.Second), now); !errors.Is(err, ErrHostOffline) {
+			t.Fatalf("expected ErrHostOffline when host not bound, got %v", err)
+		}
+
+		// Host joins while IN_PROGRESS -> atomically releases ready lock!
+		bindRes, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
+		if err != nil || bindRes.ReleasedAttempt != 1 || bindRes.Meta.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
+			t.Fatalf("BindHostSession during IN_PROGRESS: res=%+v err=%v", bindRes, err)
+		}
+		// Duplicate HostSessionJoin from same conn -> idempotent no-op.
+		dupBind, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c1", nonce1, now)
+		if err != nil || dupBind.OldHostConnID != "" || dupBind.ReleasedAttempt != 0 {
+			t.Fatalf("idempotent BindHostSession: res=%+v err=%v", dupBind, err)
+		}
+
+		// Acquire attempt 2, bind app, renew lease, verify ReleaseExpiredAttemptLease respects lease.
+		locked2, err := store.TryAcquireReadyLock(ctx, "user-sl", reqID, "dev-1", now.Add(30*time.Second), now)
+		if err != nil || locked2.Attempt != 2 {
+			t.Fatalf("TryAcquireReadyLock 2: rec=%+v err=%v", locked2, err)
+		}
+		appBind, err := store.BindAppSession(ctx, reqID, "user-sl", "dev-1", "app-2", 2, now.Add(45*time.Second), now)
+		if err != nil || appBind.HostConnID != "host-c1" || len(appBind.HostNonce) != 32 || appBind.HostNonce[0] != 0x11 {
+			t.Fatalf("BindAppSession 2: res=%+v err=%v", appBind, err)
+		}
+		// Renew lease out to now+90s; check ReleaseExpiredAttemptLease at now+50s is a no-op!
+		_, renewed, err := store.RenewAppLease(ctx, reqID, "app-2", 2, now.Add(90*time.Second), now.Add(45*time.Second))
+		if err != nil || !renewed {
+			t.Fatalf("RenewAppLease: renewed=%v err=%v", renewed, err)
+		}
+		_, expiredEarly, err := store.ReleaseExpiredAttemptLease(ctx, reqID, 2, now.Add(50*time.Second))
+		if err != nil || expiredEarly {
+			t.Fatalf("ReleaseExpiredAttemptLease early: expired=%v err=%v", expiredEarly, err)
+		}
+		// At now+90s lease expires; bindings (host_conn_id, app_conn_id, app_attempt) preserved!
+		metaAfterExp, expiredOnTime, err := store.ReleaseExpiredAttemptLease(ctx, reqID, 2, now.Add(90*time.Second))
+		if err != nil || !expiredOnTime || metaAfterExp.Record.State != pb.RequestState_REQUEST_STATE_PENDING ||
+			metaAfterExp.HostConnID != "host-c1" || metaAfterExp.AppConnID != "app-2" || metaAfterExp.AppAttempt != 2 {
+			t.Fatalf("ReleaseExpiredAttemptLease on time: expired=%v meta=%+v err=%v", expiredOnTime, metaAfterExp, err)
+		}
+
+		// Delivery mutations + Snooze returns wasMobileEscalated=true.
+		if ok, err := store.MarkRequestMacNotified(ctx, reqID, now.Unix()); err != nil || !ok {
+			t.Fatalf("MarkRequestMacNotified: ok=%v err=%v", ok, err)
+		}
+		if ok, err := store.MarkRequestMacAcked(ctx, "user-sl", reqID); err != nil || !ok {
+			t.Fatalf("MarkRequestMacAcked: ok=%v err=%v", ok, err)
+		}
+		if ok, err := store.SetRequestMacGrace(ctx, "user-sl", reqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || !ok {
+			t.Fatalf("SetRequestMacGrace: ok=%v err=%v", ok, err)
+		}
+		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID); err != nil || !ok {
+			t.Fatalf("MarkRequestMobileEscalated: ok=%v err=%v", ok, err)
+		}
+		snoozed, wasEsc, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
+		if err != nil || !wasEsc || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
+			t.Fatalf("SnoozeRequest: rec=%+v wasEsc=%v err=%v", snoozed, wasEsc, err)
+		}
+
+		// Complete attempt 3 preserves host_conn_id/app_conn_id/app_attempt; stale UnbindAppSession(app-2, 2) cannot touch attempt 3;
+		// UnbindHostSession on terminal does NOT clear host_conn_id!
+		locked3, err := store.TryAcquireReadyLock(ctx, "user-sl", reqID, "dev-1", now.Add(30*time.Second), now)
+		if err != nil || locked3.Attempt != 3 {
+			t.Fatalf("TryAcquireReadyLock 3: rec=%+v err=%v", locked3, err)
+		}
+		if _, err := store.BindAppSession(ctx, reqID, "user-sl", "dev-1", "app-3", 3, now.Add(45*time.Second), now); err != nil {
+			t.Fatalf("BindAppSession 3: %v", err)
+		}
+		staleUnbind, err := store.UnbindAppSession(ctx, reqID, "app-2", 2, now)
+		if err != nil || staleUnbind.Unbound || staleUnbind.ReleasedAttempt != 0 {
+			t.Fatalf("stale UnbindAppSession must not touch attempt 3: res=%+v err=%v", staleUnbind, err)
+		}
+		if _, err := store.CompleteRequest(ctx, reqID, 3, now); err != nil {
+			t.Fatalf("CompleteRequest 3: %v", err)
+		}
+		metaDone, err := store.GetRequestMeta(ctx, reqID)
+		if err != nil || metaDone.HostConnID != "host-c1" || metaDone.AppConnID != "app-3" || metaDone.AppAttempt != 3 {
+			t.Fatalf("CompleteRequest must preserve bindings: meta=%+v err=%v", metaDone, err)
+		}
+		unbindHostTerm, err := store.UnbindHostSession(ctx, reqID, "host-c1", now)
+		if err != nil || unbindHostTerm.Unbound || unbindHostTerm.Meta.HostConnID != "host-c1" {
+			t.Fatalf("UnbindHostSession on terminal must preserve host_conn_id: res=%+v err=%v", unbindHostTerm, err)
+		}
+		// Binding host on terminal returns WasTerminal=true.
+		bindTerm, err := store.BindHostSession(ctx, reqID, "host-sl", "host-c2", nonce2, now)
+		if err != nil || !bindTerm.WasTerminal {
+			t.Fatalf("BindHostSession on terminal must return WasTerminal: res=%+v err=%v", bindTerm, err)
 		}
 	})
 }
@@ -504,8 +705,9 @@ func TestDynamoDBStoreStrongConsistencyUnderSimulatedGSILag(t *testing.T) {
 	ddb.setGSILag(true)
 
 	// 1. CreateRequest & ListActiveRequests MUST reflect created and completed requests with zero GSI lag!
+	const reqLagID = "req_aaaaaaaa00000000aaaaaaaa00000001"
 	if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
-		Id:         "req-lag-1",
+		Id:         reqLagID,
 		UserId:     userID,
 		HostId:     "host-lag-1",
 		State:      pb.RequestState_REQUEST_STATE_PENDING,
@@ -517,17 +719,17 @@ func TestDynamoDBStoreStrongConsistencyUnderSimulatedGSILag(t *testing.T) {
 		t.Fatalf("CreateRequest under GSI lag: %v", err)
 	}
 	active, err := store.ListActiveRequests(ctx, userID, now)
-	if err != nil || len(active) != 1 || active[0].Id != "req-lag-1" {
-		t.Fatalf("expected ListActiveRequests to see req-lag-1 despite stale GSIs, got active=%+v err=%v", active, err)
+	if err != nil || len(active) != 1 || active[0].Id != reqLagID {
+		t.Fatalf("expected ListActiveRequests to see %s despite stale GSIs, got active=%+v err=%v", reqLagID, active, err)
 	}
 
-	// Freeze GSIs AFTER req-lag-1 was indexed in GSI2, then complete req-lag-1 -> ListActiveRequests MUST NOT return it!
+	// Freeze GSIs AFTER reqLagID was indexed, then complete reqLagID -> ListActiveRequests MUST NOT return it!
 	ddb.setGSILag(true)
-	locked, err := store.TryAcquireReadyLock(ctx, userID, "req-lag-1", dev.Id, now)
+	locked, err := store.TryAcquireReadyLock(ctx, userID, reqLagID, dev.Id, now.Add(30*time.Second), now)
 	if err != nil {
 		t.Fatalf("TryAcquireReadyLock: %v", err)
 	}
-	if _, err := store.CompleteRequest(ctx, "req-lag-1", locked.Attempt, now); err != nil {
+	if _, err := store.CompleteRequest(ctx, reqLagID, locked.Attempt, now); err != nil {
 		t.Fatalf("CompleteRequest: %v", err)
 	}
 	activeAfter, err := store.ListActiveRequests(ctx, userID, now)

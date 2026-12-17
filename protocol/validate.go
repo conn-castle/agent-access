@@ -330,7 +330,7 @@ func ValidateWireFrame(f *pb.WireFrame) error {
 	if f == nil {
 		return errors.New("wire frame is required")
 	}
-	if err := requireNonEmpty("request_id", f.RequestId); err != nil {
+	if err := ValidateRequestID("request_id", f.RequestId); err != nil {
 		return err
 	}
 	if f.Attempt == 0 {
@@ -360,6 +360,137 @@ func ValidateWireFrame(f *pb.WireFrame) error {
 		return fmt.Errorf("app_nonce must be %d bytes, got %d", KeySize, len(f.AppNonce))
 	}
 	return nil
+}
+
+// ValidateWireFrameBlobRef validates an S3 side-channel frame reference.
+func ValidateWireFrameBlobRef(r *pb.WireFrameBlobRef) error {
+	if r == nil {
+		return errors.New("wire frame blob ref is required")
+	}
+	if err := ValidateRequestID("request_id", r.RequestId); err != nil {
+		return err
+	}
+	if r.Attempt == 0 {
+		return errors.New("attempt must be >= 1")
+	}
+	switch r.Direction {
+	case pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST:
+	default:
+		return fmt.Errorf("invalid frame direction %v", r.Direction)
+	}
+	if r.Seq == 0 {
+		return errors.New("seq must be >= 1")
+	}
+	return nil
+}
+
+// ValidateSocketClosed validates an in-band WebSocket close notification.
+func ValidateSocketClosed(c *pb.SocketClosed) error {
+	if c == nil {
+		return errors.New("socket closed is required")
+	}
+	switch c.Reason {
+	case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+		return nil
+	case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
+		pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+		if c.Attempt != 0 {
+			return fmt.Errorf("socket closed attempt must be 0 for reason %v", c.Reason)
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid socket close reason %v", c.Reason)
+	}
+}
+
+// ValidateHostSessionJoin validates the host's first WebSocket registration frame.
+func ValidateHostSessionJoin(j *pb.HostSessionJoin) error {
+	if j == nil {
+		return errors.New("host session join is required")
+	}
+	if len(j.HostNonce) != SessionNonceSize {
+		return fmt.Errorf("host_nonce must be %d bytes, got %d", SessionNonceSize, len(j.HostNonce))
+	}
+	return nil
+}
+
+// ValidateAppSessionJoined validates the relay's response to AppSessionJoin.
+func ValidateAppSessionJoined(j *pb.AppSessionJoined) error {
+	if j == nil {
+		return errors.New("app session joined is required")
+	}
+	if len(j.HostNonce) != SessionNonceSize {
+		return fmt.Errorf("host_nonce must be %d bytes, got %d", SessionNonceSize, len(j.HostNonce))
+	}
+	return nil
+}
+
+// ValidateMacPresenceUpdate validates a Mac presence update sent over the parked mac WS.
+func ValidateMacPresenceUpdate(u *pb.MacPresenceUpdate) error {
+	if u == nil {
+		return errors.New("mac presence update is required")
+	}
+	switch u.Status {
+	case pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING:
+	default:
+		return fmt.Errorf("invalid mac presence status %v", u.Status)
+	}
+	for _, id := range u.ShownRequestIds {
+		if err := ValidateRequestID("shown_request_ids", id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateRelaySocketFrame validates a top-level WebSocket envelope frame.
+func ValidateRelaySocketFrame(f *pb.RelaySocketFrame) error {
+	if f == nil {
+		return errors.New("relay socket frame is required")
+	}
+	switch k := f.Kind.(type) {
+	case *pb.RelaySocketFrame_SocketPing:
+		if k.SocketPing == nil {
+			return errors.New("socket_ping is required")
+		}
+		return nil
+	case *pb.RelaySocketFrame_SocketPong:
+		if k.SocketPong == nil {
+			return errors.New("socket_pong is required")
+		}
+		return nil
+	case *pb.RelaySocketFrame_SocketClosed:
+		return ValidateSocketClosed(k.SocketClosed)
+	case *pb.RelaySocketFrame_WireFrame:
+		return ValidateWireFrame(k.WireFrame)
+	case *pb.RelaySocketFrame_WireFrameBlobRef:
+		return ValidateWireFrameBlobRef(k.WireFrameBlobRef)
+	case *pb.RelaySocketFrame_HostSessionJoin:
+		return ValidateHostSessionJoin(k.HostSessionJoin)
+	case *pb.RelaySocketFrame_HostSessionJoined:
+		if k.HostSessionJoined == nil {
+			return errors.New("host_session_joined is required")
+		}
+		return nil
+	case *pb.RelaySocketFrame_AppSessionJoin:
+		if k.AppSessionJoin == nil {
+			return errors.New("app_session_join is required")
+		}
+		return nil
+	case *pb.RelaySocketFrame_AppSessionJoined:
+		return ValidateAppSessionJoined(k.AppSessionJoined)
+	case *pb.RelaySocketFrame_MacPresenceUpdate:
+		return ValidateMacPresenceUpdate(k.MacPresenceUpdate)
+	case *pb.RelaySocketFrame_RequestsChanged:
+		if k.RequestsChanged == nil {
+			return errors.New("requests_changed is required")
+		}
+		return nil
+	default:
+		return errors.New("relay socket frame kind is required")
+	}
 }
 
 // ValidateSessionFrame validates a decrypted SessionFrame against its expected direction.
@@ -498,7 +629,7 @@ func ValidateCreateRequest(r *pb.CreateRequestRequest) error {
 	if r == nil {
 		return errors.New("create request is required")
 	}
-	if err := requireNonEmpty("id", r.Id); err != nil {
+	if err := ValidateRequestID("id", r.Id); err != nil {
 		return err
 	}
 	return ValidateRequestEnvelope(r.Payload)
@@ -600,33 +731,12 @@ func ValidateRegisterDeviceRequest(r *pb.RegisterDeviceRequest) error {
 	return nil
 }
 
-// ValidateUpdatePresenceRequest validates POST /v1/devices/{id}/presence.
-func ValidateUpdatePresenceRequest(r *pb.UpdatePresenceRequest) error {
-	if r == nil {
-		return errors.New("update presence request is required")
-	}
-	switch r.Status {
-	case pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
-		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING,
-		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_OFFLINE:
-	default:
-		return fmt.Errorf("invalid mac presence status %v", r.Status)
-	}
-	for _, id := range r.ShownRequestIds {
-		if err := requireNonEmpty("shown_request_ids", id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // ValidateAuthRequestRecord validates a stored or transmitted AuthRequestRecord.
 func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 	if r == nil {
 		return errors.New("auth request record is required")
 	}
-	if err := requireNonEmpty("id", r.Id); err != nil {
+	if err := ValidateRequestID("id", r.Id); err != nil {
 		return err
 	}
 	if err := requireNonEmpty("user_id", r.UserId); err != nil {

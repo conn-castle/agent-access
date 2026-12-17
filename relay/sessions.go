@@ -1,1122 +1,774 @@
 package relay
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
-	"sync"
-	"sync/atomic"
+	"strings"
 	"time"
 
-	"github.com/coder/websocket"
+	"github.com/conn-castle/agent-access/internal/e2ee"
 	"github.com/conn-castle/agent-access/protocol"
 	pb "github.com/conn-castle/agent-access/protocol/gen/go/agentaccessv1"
 )
 
-const (
-	// Custom WebSocket close codes so the host helper distinguishes recoverable
-	// attempt aborts from terminal request endings without relay frame forging.
-	CloseCodeAttemptAborted  = protocol.CloseCodeAttemptAborted
-	CloseCodeRequestTerminal = protocol.CloseCodeRequestTerminal
-	CloseCodeReplaced        = protocol.CloseCodeReplaced
+const wsConnTTL = 3 * time.Hour
 
-	maxWireFrameBytes       = 4 * 1024 * 1024 // 4 MiB safety cap per frame.
-	wsForwardWriteTimeout   = 10 * time.Second
-	defaultWSPingTimeout    = 10 * time.Second
-	defaultWSMaxMissedPings = 3
-)
-
-type activeSession struct {
-	mu                  sync.Mutex
-	host                *websocket.Conn
-	hostNonce           []byte
-	app                 *websocket.Conn
-	attempt             uint32
-	attachedAttempt     uint32
-	appReservingAttempt uint32
-	userID              string
-	hostID              string
-	deviceID            string
-}
-
-type wsReservation struct {
-	userID      string
-	kind        PrincipalKind
-	targetID    string
-	invalidated bool
-}
-
-type sessionHub struct {
-	mu           sync.Mutex
-	closed       bool
-	sessions     map[string]*activeSession
-	reservations map[*wsReservation]struct{}
-	waiters      map[string]map[chan struct{}]struct{}
-	onAbort      func(requestID string, attempt uint32)
-}
-
-func newSessionHub(onAbort func(requestID string, attempt uint32)) *sessionHub {
-	return &sessionHub{
-		sessions:     make(map[string]*activeSession),
-		reservations: make(map[*wsReservation]struct{}),
-		waiters:      make(map[string]map[chan struct{}]struct{}),
-		onAbort:      onAbort,
-	}
-}
-
-func (h *sessionHub) reserveHost(userID, hostID string) *wsReservation {
-	res := &wsReservation{
-		userID:   userID,
-		kind:     PrincipalHost,
-		targetID: hostID,
-	}
-	h.mu.Lock()
-	if h.closed {
-		res.invalidated = true
-	} else {
-		h.reservations[res] = struct{}{}
-	}
-	h.mu.Unlock()
-	return res
-}
-
-func (h *sessionHub) releaseReservation(res *wsReservation) {
-	if res == nil {
-		return
-	}
-	h.mu.Lock()
-	delete(h.reservations, res)
-	h.mu.Unlock()
-}
-
-func (h *sessionHub) attachHost(requestID, userID, hostID string, hostNonce []byte, conn *websocket.Conn, res *wsReservation) (*activeSession, *websocket.Conn, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if res != nil {
-		delete(h.reservations, res)
-	}
-	if res == nil || res.invalidated {
-		return nil, nil, false
-	}
-	sess, ok := h.sessions[requestID]
-	if !ok {
-		sess = &activeSession{}
-		h.sessions[requestID] = sess
-	}
-	sess.mu.Lock()
-	prevHost := sess.host
-	sess.host = conn
-	sess.hostNonce = bytes.Clone(hostNonce)
-	sess.userID = userID
-	sess.hostID = hostID
-	sess.mu.Unlock()
-	return sess, prevHost, true
-}
-
-func (h *sessionHub) hasOnlineHost(requestID string) bool {
-	h.mu.Lock()
-	sess, ok := h.sessions[requestID]
-	h.mu.Unlock()
-	if !ok {
-		return false
-	}
-	sess.mu.Lock()
-	online := sess.host != nil
-	sess.mu.Unlock()
-	return online
-}
-
-func (h *sessionHub) TryReleaseStaleAttempt(reqID string, attempt uint32, releaseFn func() error) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sess, ok := h.sessions[reqID]
-	if !ok {
-		if releaseFn != nil {
-			return releaseFn() == nil
-		}
-		return true
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if !(sess.app == nil && sess.appReservingAttempt != attempt && sess.attachedAttempt < attempt) {
-		return false
-	}
-	prevAttached := sess.attachedAttempt
-	sess.attachedAttempt = attempt
-	if releaseFn != nil {
-		if err := releaseFn(); err != nil {
-			sess.attachedAttempt = prevAttached
-			return false
-		}
-	}
-	return true
-}
-
-func (h *sessionHub) reserveAppAttempt(requestID, userID, deviceID string, attempt uint32) (sess *activeSession, res *wsReservation, hostNonce []byte, hostOnline bool, ok bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return nil, nil, nil, false, false
-	}
-	sess, exists := h.sessions[requestID]
-	if !exists {
-		return nil, nil, nil, false, false
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.host == nil || len(sess.hostNonce) != protocol.SessionNonceSize {
-		return nil, nil, nil, false, false
-	}
-	if sess.app != nil || attempt <= sess.attachedAttempt || attempt <= sess.appReservingAttempt {
-		return nil, nil, nil, true, false
-	}
-	res = &wsReservation{
-		userID:   userID,
-		kind:     PrincipalDevice,
-		targetID: deviceID,
-	}
-	h.reservations[res] = struct{}{}
-	sess.appReservingAttempt = attempt
-	sess.userID = userID
-	sess.deviceID = deviceID
-	return sess, res, bytes.Clone(sess.hostNonce), true, true
-}
-
-func (h *sessionHub) rollbackAppAttempt(requestID string, sess *activeSession, attempt uint32, res *wsReservation) {
-	h.mu.Lock()
-	if res != nil {
-		delete(h.reservations, res)
-	}
-	sess.mu.Lock()
-	if sess.app == nil && sess.appReservingAttempt == attempt {
-		sess.appReservingAttempt = 0
-		sess.deviceID = ""
-	}
-	empty := sess.host == nil && sess.app == nil
-	sess.mu.Unlock()
-	if empty && h.sessions[requestID] == sess {
-		delete(h.sessions, requestID)
-	}
-	h.mu.Unlock()
-}
-
-func (h *sessionHub) completeAppAttach(requestID string, sess *activeSession, conn *websocket.Conn, attempt uint32, res *wsReservation) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if res != nil {
-		delete(h.reservations, res)
-	}
-	cur, exists := h.sessions[requestID]
-	if !exists || cur != sess {
-		return false
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if res == nil || res.invalidated || sess.host == nil || sess.app != nil || sess.appReservingAttempt != attempt || sess.attachedAttempt >= attempt {
-		if sess.appReservingAttempt == attempt {
-			sess.appReservingAttempt = 0
-			sess.deviceID = ""
-		}
-		return false
-	}
-	sess.app = conn
-	sess.appReservingAttempt = 0
-	sess.attachedAttempt = attempt
-	sess.attempt = attempt
-	return true
-}
-
-func (h *sessionHub) cleanupIfEmpty(requestID string, sess *activeSession) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	cur, ok := h.sessions[requestID]
-	if !ok || cur != sess {
-		return
-	}
-	sess.mu.Lock()
-	empty := sess.host == nil && sess.app == nil
-	sess.mu.Unlock()
-	if empty {
-		delete(h.sessions, requestID)
-	}
-}
-
-func (h *sessionHub) subscribeWait(requestID string) (chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	h.mu.Lock()
-	if h.waiters[requestID] == nil {
-		h.waiters[requestID] = make(map[chan struct{}]struct{})
-	}
-	h.waiters[requestID][ch] = struct{}{}
-	h.mu.Unlock()
-
-	cancel := func() {
-		h.mu.Lock()
-		if set := h.waiters[requestID]; set != nil {
-			delete(set, ch)
-			if len(set) == 0 {
-				delete(h.waiters, requestID)
-			}
-		}
-		h.mu.Unlock()
-	}
-	return ch, cancel
-}
-
-func (h *sessionHub) notifyWaiters(requestID string) {
-	h.mu.Lock()
-	set := h.waiters[requestID]
-	for ch := range set {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	h.mu.Unlock()
-}
-
-func (h *sessionHub) closeTerminal(requestID string, code websocket.StatusCode, reason string) {
-	h.mu.Lock()
-	sess, ok := h.sessions[requestID]
-	if ok {
-		delete(h.sessions, requestID)
-	}
-	h.mu.Unlock()
-	if !ok {
-		return
-	}
-	sess.mu.Lock()
-	host := sess.host
-	app := sess.app
-	sess.host = nil
-	sess.hostNonce = nil
-	sess.app = nil
-	sess.appReservingAttempt = 0
-	sess.hostID = ""
-	sess.deviceID = ""
-	sess.userID = ""
-	sess.mu.Unlock()
-	if host != nil {
-		_ = host.Close(code, reason)
-	}
-	if app != nil {
-		_ = app.Close(code, reason)
-	}
-}
-
-type closedSessionItem struct {
-	reqID   string
-	host    *websocket.Conn
-	app     *websocket.Conn
-	attempt uint32
-}
-
-// CloseByHost synchronously closes all live WebSocket sessions for a revoked
-// host, invalidates any in-flight host handshakes, and removes them from the hub.
-func (h *sessionHub) CloseByHost(userID, hostID string) {
-	var toClose []closedSessionItem
-	h.mu.Lock()
-	for res := range h.reservations {
-		if res.userID == userID && res.kind == PrincipalHost && res.targetID == hostID {
-			res.invalidated = true
-		}
-	}
-	for reqID, sess := range h.sessions {
-		sess.mu.Lock()
-		if sess.userID == userID && sess.hostID == hostID {
-			toClose = append(toClose, closedSessionItem{
-				reqID:   reqID,
-				host:    sess.host,
-				app:     sess.app,
-				attempt: sess.attempt,
-			})
-			sess.host = nil
-			sess.hostNonce = nil
-			sess.app = nil
-			sess.appReservingAttempt = 0
-			sess.hostID = ""
-			sess.deviceID = ""
-			sess.userID = ""
-			delete(h.sessions, reqID)
-		}
-		sess.mu.Unlock()
-	}
-	h.mu.Unlock()
-
-	for _, item := range toClose {
-		if item.host != nil {
-			_ = item.host.Close(CloseCodeRequestTerminal, "host revoked")
-		}
-		if item.app != nil {
-			_ = item.app.Close(CloseCodeAttemptAborted, "host revoked")
-			if h.onAbort != nil {
-				h.onAbort(item.reqID, item.attempt)
-			}
-		}
-		h.notifyWaiters(item.reqID)
-	}
-}
-
-// CloseByDevice synchronously closes all live WebSocket sessions for a revoked
-// device, invalidates any in-flight device handshakes, aborts any paired host
-// attempt, releases locks, and cleans the hub.
-func (h *sessionHub) CloseByDevice(userID, deviceID string) {
-	var toClose []closedSessionItem
-	h.mu.Lock()
-	for res := range h.reservations {
-		if res.userID == userID && res.kind == PrincipalDevice && res.targetID == deviceID {
-			res.invalidated = true
-		}
-	}
-	for reqID, sess := range h.sessions {
-		sess.mu.Lock()
-		if sess.userID == userID && sess.deviceID == deviceID {
-			item := closedSessionItem{
-				reqID:   reqID,
-				app:     sess.app,
-				attempt: sess.attempt,
-			}
-			sess.app = nil
-			sess.appReservingAttempt = 0
-			sess.deviceID = ""
-			if item.app != nil {
-				item.host = sess.host
-				sess.host = nil
-				sess.hostNonce = nil
-				sess.hostID = ""
-				sess.userID = ""
-				delete(h.sessions, reqID)
-			} else if sess.host == nil {
-				delete(h.sessions, reqID)
-			}
-			toClose = append(toClose, item)
-		}
-		sess.mu.Unlock()
-	}
-	h.mu.Unlock()
-
-	for _, item := range toClose {
-		if item.app != nil {
-			_ = item.app.Close(CloseCodeAttemptAborted, "device revoked")
-			if item.host != nil {
-				_ = item.host.Close(CloseCodeAttemptAborted, "device revoked")
-			}
-			if h.onAbort != nil {
-				h.onAbort(item.reqID, item.attempt)
-			}
-			h.notifyWaiters(item.reqID)
-		}
-	}
-}
-
-// CloseByUser synchronously closes all live WebSocket sessions belonging to a
-// deleted account, invalidates in-flight handshakes, and cleans them from the hub.
-func (h *sessionHub) CloseByUser(userID string) {
-	var toClose []closedSessionItem
-	h.mu.Lock()
-	for res := range h.reservations {
-		if res.userID == userID {
-			res.invalidated = true
-		}
-	}
-	for reqID, sess := range h.sessions {
-		sess.mu.Lock()
-		if sess.userID == userID {
-			toClose = append(toClose, closedSessionItem{
-				reqID: reqID,
-				host:  sess.host,
-				app:   sess.app,
-			})
-			sess.host = nil
-			sess.hostNonce = nil
-			sess.app = nil
-			sess.appReservingAttempt = 0
-			sess.userID = ""
-			sess.hostID = ""
-			sess.deviceID = ""
-			delete(h.sessions, reqID)
-		}
-		sess.mu.Unlock()
-	}
-	h.mu.Unlock()
-
-	for _, item := range toClose {
-		if item.host != nil {
-			_ = item.host.Close(CloseCodeRequestTerminal, "account deleted")
-		}
-		if item.app != nil {
-			_ = item.app.Close(CloseCodeRequestTerminal, "account deleted")
-		}
-		h.notifyWaiters(item.reqID)
-	}
-}
-
-// CloseAll closes all active WebSocket sessions during graceful server
-// shutdown, invalidates in-flight handshakes, and releases active ready locks
-// so clients can cleanly reconnect to another relay instance.
-func (h *sessionHub) CloseAll(code websocket.StatusCode, reason string) {
-	var toClose []closedSessionItem
-	h.mu.Lock()
-	h.closed = true
-	for res := range h.reservations {
-		res.invalidated = true
-	}
-	for reqID, sess := range h.sessions {
-		sess.mu.Lock()
-		toClose = append(toClose, closedSessionItem{
-			reqID:   reqID,
-			host:    sess.host,
-			app:     sess.app,
-			attempt: sess.attempt,
-		})
-		sess.host = nil
-		sess.hostNonce = nil
-		sess.app = nil
-		sess.appReservingAttempt = 0
-		sess.userID = ""
-		sess.hostID = ""
-		sess.deviceID = ""
-		sess.mu.Unlock()
-		delete(h.sessions, reqID)
-	}
-	h.mu.Unlock()
-
-	for _, item := range toClose {
-		if item.host != nil {
-			_ = item.host.Close(code, reason)
-		}
-		if item.app != nil {
-			_ = item.app.Close(code, reason)
-			if item.attempt > 0 && h.onAbort != nil {
-				h.onAbort(item.reqID, item.attempt)
-			}
-		}
-		h.notifyWaiters(item.reqID)
-	}
-}
-
-func (s *Server) handleHostSessionWS(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+// HandleWSConnect authenticates and validates a WebSocket $connect upgrade
+// without posting any frames (API Gateway rejects PostToConnection during $connect).
+// Returns the exact HTTP status code (200 on success, 400/401/403/404/409/410 on error).
+func (s *Server) HandleWSConnect(ctx context.Context, req WSConnectRequest) int {
 	if s.isShuttingDown() {
-		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "server shutting down")
-		return
+		return http.StatusServiceUnavailable
 	}
-	if principal.Kind != PrincipalHost {
-		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host token required")
-		return
+	if strings.TrimSpace(req.OriginHeader) != "" {
+		return http.StatusForbidden
 	}
-	rawNonce := r.Header.Get(protocol.HostNonceHeader)
-	hostNonce, err := base64.RawURLEncoding.DecodeString(rawNonce)
-	if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "valid X-Host-Nonce header required")
-		return
+	auth := req.AuthHeader
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return http.StatusUnauthorized
 	}
-	reqID := r.PathValue("id")
-	rec, err := s.store.GetRequest(r.Context(), reqID, s.clock.Now())
+	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if token == "" {
+		return http.StatusUnauthorized
+	}
+	principal, err := s.store.LookupToken(ctx, e2ee.HashToken(token))
 	if err != nil {
-		s.writeStoreError(w, err)
-		return
+		return http.StatusUnauthorized
 	}
-	if rec.UserId != principal.UserID || rec.HostId != principal.HostID {
-		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "request not found")
-		return
+
+	now := s.clock.Now()
+	role := WSRole(strings.TrimSpace(req.Query.Get("role")))
+	switch role {
+	case WSRoleMac:
+		if principal.Kind != PrincipalDevice || principal.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS {
+			return http.StatusForbidden
+		}
+		if err := s.store.PutWSConn(ctx, &WSConnRecord{
+			ConnID:    req.ConnID,
+			Role:      WSRoleMac,
+			UserID:    principal.UserID,
+			DeviceID:  principal.DeviceID,
+			ExpiresAt: now.Add(wsConnTTL),
+		}); err != nil {
+			s.logger.Error("failed persisting mac ws_conn", slog.String("error", err.Error()))
+			return http.StatusInternalServerError
+		}
+		return http.StatusOK
+
+	case WSRoleHost:
+		if principal.Kind != PrincipalHost {
+			return http.StatusForbidden
+		}
+		reqID := strings.TrimSpace(req.Query.Get("request_id"))
+		if !protocol.IsValidRequestID(reqID) {
+			return http.StatusBadRequest
+		}
+		meta, err := s.store.GetRequestMeta(ctx, reqID)
+		if errors.Is(err, ErrNotFound) {
+			return http.StatusNotFound
+		}
+		if err != nil {
+			return http.StatusInternalServerError
+		}
+		if meta.Record.UserId != principal.UserID || meta.Record.HostId != principal.HostID {
+			return http.StatusForbidden
+		}
+		if protocol.IsTerminalState(meta.Record.State) || now.Unix() >= meta.Record.ExpiresAt {
+			return http.StatusGone
+		}
+		if err := s.store.PutWSConn(ctx, &WSConnRecord{
+			ConnID:    req.ConnID,
+			Role:      WSRoleHost,
+			UserID:    principal.UserID,
+			HostID:    principal.HostID,
+			RequestID: reqID,
+			ExpiresAt: now.Add(wsConnTTL),
+		}); err != nil {
+			s.logger.Error("failed persisting host ws_conn", slog.String("error", err.Error()))
+			return http.StatusInternalServerError
+		}
+		return http.StatusOK
+
+	case WSRoleApp:
+		if principal.Kind != PrincipalDevice {
+			return http.StatusForbidden
+		}
+		reqID := strings.TrimSpace(req.Query.Get("request_id"))
+		if !protocol.IsValidRequestID(reqID) {
+			return http.StatusBadRequest
+		}
+		attempt64, parseErr := strconv.ParseUint(strings.TrimSpace(req.Query.Get("attempt")), 10, 32)
+		if parseErr != nil || attempt64 == 0 {
+			return http.StatusBadRequest
+		}
+		attempt := uint32(attempt64)
+
+		meta, err := s.store.GetRequestMeta(ctx, reqID)
+		if errors.Is(err, ErrNotFound) {
+			return http.StatusNotFound
+		}
+		if err != nil {
+			return http.StatusInternalServerError
+		}
+		if meta.Record.UserId != principal.UserID {
+			return http.StatusForbidden
+		}
+		if protocol.IsTerminalState(meta.Record.State) || now.Unix() >= meta.Record.ExpiresAt {
+			return http.StatusGone
+		}
+		if meta.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || meta.Record.Attempt != attempt {
+			return http.StatusConflict
+		}
+		if meta.Record.GetActiveDeviceId() != principal.DeviceID {
+			return http.StatusForbidden
+		}
+		if err := s.store.PutWSConn(ctx, &WSConnRecord{
+			ConnID:    req.ConnID,
+			Role:      WSRoleApp,
+			UserID:    principal.UserID,
+			DeviceID:  principal.DeviceID,
+			RequestID: reqID,
+			Attempt:   attempt,
+			ExpiresAt: now.Add(wsConnTTL),
+		}); err != nil {
+			s.logger.Error("failed persisting app ws_conn", slog.String("error", err.Error()))
+			return http.StatusInternalServerError
+		}
+		return http.StatusOK
+
+	default:
+		return http.StatusBadRequest
 	}
-	if protocol.IsTerminalState(rec.State) {
-		s.writeError(w, http.StatusConflict, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "request already terminal")
-		return
-	}
-	active, err := s.store.IsHostActive(r.Context(), principal.UserID, principal.HostID)
+}
+
+// HandleWSMessage handles an incoming Base64-encoded RelaySocketFrame on $default.
+func (s *Server) HandleWSMessage(ctx context.Context, connID string, rawText []byte) int {
+	frame, err := protocol.DecodeRelaySocketFrame(rawText)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.logger.Warn("invalid websocket frame", slog.String("error", err.Error()))
+		return http.StatusBadRequest
+	}
+	now := s.clock.Now()
+
+	// Fast path: E2EE session frames & S3 blob refs authorize SOLELY from REQUEST
+	// (never WS_CONN, which $disconnect deletes immediately) so late in-flight
+	// frames drain cleanly across terminal/release transitions.
+	switch k := frame.Kind.(type) {
+	case *pb.RelaySocketFrame_WireFrame:
+		return s.handleSessionForward(ctx, connID, rawText, k.WireFrame.RequestId, k.WireFrame.Attempt, k.WireFrame.Direction, k.WireFrame.TerminalOutcome, now)
+	case *pb.RelaySocketFrame_WireFrameBlobRef:
+		return s.handleSessionForward(ctx, connID, rawText, k.WireFrameBlobRef.RequestId, k.WireFrameBlobRef.Attempt, k.WireFrameBlobRef.Direction, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED, now)
+	}
+
+	// Control frames require authenticated WS_CONN tuple.
+	conn, err := s.store.GetWSConn(ctx, connID)
+	if errors.Is(err, ErrNotFound) {
+		_ = s.postSocketFrame(ctx, connID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "connection unregistered"))
+		return http.StatusOK
+	}
+	if err != nil {
+		s.logger.Error("failed reading ws_conn", slog.String("error", err.Error()))
+		return http.StatusInternalServerError
+	}
+
+	switch k := frame.Kind.(type) {
+	case *pb.RelaySocketFrame_MacPresenceUpdate:
+		s.handleWSMacPresence(ctx, conn, k.MacPresenceUpdate, now)
+	case *pb.RelaySocketFrame_HostSessionJoin:
+		s.handleWSHostJoin(ctx, conn, k.HostSessionJoin, now)
+	case *pb.RelaySocketFrame_AppSessionJoin:
+		s.handleWSAppJoin(ctx, conn, now)
+	case *pb.RelaySocketFrame_SocketPing:
+		s.handleWSPing(ctx, conn, now)
+	default:
+		return http.StatusBadRequest
+	}
+	return http.StatusOK
+}
+
+// HandleWSDisconnect cleans up WS_CONN and updates role-specific routing/presence state.
+func (s *Server) HandleWSDisconnect(ctx context.Context, connID string) {
+	conn, err := s.store.GetWSConn(ctx, connID)
+	_ = s.store.DeleteWSConn(ctx, connID)
+	if err != nil || conn == nil {
+		return
+	}
+	now := s.clock.Now()
+	switch conn.Role {
+	case WSRoleMac:
+		s.handleMacGone(ctx, conn.UserID, conn.DeviceID, connID, now, "")
+	case WSRoleHost:
+		s.handleHostGone(ctx, conn.RequestID, connID, now)
+	case WSRoleApp:
+		s.handleAppGone(ctx, conn.RequestID, connID, conn.Attempt, now)
+	}
+}
+
+func (s *Server) handleSessionForward(
+	ctx context.Context,
+	connID string,
+	rawText []byte,
+	reqID string,
+	attempt uint32,
+	dir pb.FrameDirection,
+	terminalOutcome pb.CommandOutcome,
+	now time.Time,
+) int {
+	meta, err := s.store.GetRequestMeta(ctx, reqID)
+	if errors.Is(err, ErrNotFound) {
+		return http.StatusOK
+	}
+	if err != nil {
+		s.logger.Error("failed reading request meta for forward", slog.String("request_id", reqID), slog.String("error", err.Error()))
+		return http.StatusInternalServerError
+	}
+	if meta == nil || meta.Record == nil {
+		return http.StatusOK
+	}
+
+	switch dir {
+	case pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP:
+		if connID != meta.HostConnID || attempt != meta.AppAttempt || meta.AppConnID == "" {
+			return http.StatusOK
+		}
+		// Commit-before-forward on CommandExited so request state is durable before
+		// the app receives CommandExited and closes its session (never closing either
+		// socket from the server so endpoints drain their reorder buffers cleanly).
+		// Forward ONLY after a successful commit or confirmation that the exact same
+		// outcome for this attempt was already committed (idempotent duplicate).
+		switch terminalOutcome {
+		case pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED:
+			_, err := s.store.CompleteRequest(ctx, reqID, attempt, now)
+			switch {
+			case err == nil:
+				s.logger.Info("request completed",
+					slog.String("request_id", reqID),
+					slog.Uint64("attempt", uint64(attempt)),
+				)
+				s.NotifyRequestTerminal(ctx, reqID, false)
+			case errors.Is(err, ErrExpired):
+				s.NotifyRequestTerminal(ctx, reqID, true)
+				return http.StatusOK
+			case errors.Is(err, ErrNotFound):
+				return http.StatusOK
+			case errors.Is(err, ErrInvalidState), errors.Is(err, ErrConflict):
+				cur, getErr := s.store.GetRequestMeta(ctx, reqID)
+				if errors.Is(getErr, ErrNotFound) {
+					return http.StatusOK
+				}
+				if getErr != nil {
+					s.logger.Error("failed confirming completed request state", slog.String("request_id", reqID), slog.String("error", getErr.Error()))
+					return http.StatusInternalServerError
+				}
+				if cur == nil || cur.Record == nil ||
+					cur.Record.State != pb.RequestState_REQUEST_STATE_COMPLETED ||
+					cur.Record.Attempt != attempt {
+					return http.StatusOK
+				}
+			default:
+				s.logger.Error("failed committing completed request", slog.String("request_id", reqID), slog.String("error", err.Error()))
+				return http.StatusInternalServerError
+			}
+
+		case pb.CommandOutcome_COMMAND_OUTCOME_FAILED:
+			_, released, err := s.store.ReleaseReadyLock(ctx, reqID, attempt, now)
+			switch {
+			case errors.Is(err, ErrExpired):
+				s.NotifyRequestTerminal(ctx, reqID, true)
+				return http.StatusOK
+			case errors.Is(err, ErrNotFound):
+				return http.StatusOK
+			case err != nil:
+				s.logger.Error("failed releasing lock on failed command", slog.String("request_id", reqID), slog.String("error", err.Error()))
+				return http.StatusInternalServerError
+			case released:
+				s.logger.Info("attempt failed; lock released",
+					slog.String("request_id", reqID),
+					slog.Uint64("attempt", uint64(attempt)),
+				)
+				s.pokeMacs(ctx, meta.Record.UserId, now, reqID)
+				s.evaluateRequestBestEffort(ctx, reqID, now)
+			default:
+				cur, getErr := s.store.GetRequestMeta(ctx, reqID)
+				if errors.Is(getErr, ErrNotFound) {
+					return http.StatusOK
+				}
+				if getErr != nil {
+					s.logger.Error("failed confirming failed attempt state", slog.String("request_id", reqID), slog.String("error", getErr.Error()))
+					return http.StatusInternalServerError
+				}
+				// Allow idempotent duplicate CommandExited(FAILED) only if this exact
+				// attempt has already released back to PENDING without a newer attempt.
+				if cur == nil || cur.Record == nil ||
+					cur.Record.State != pb.RequestState_REQUEST_STATE_PENDING ||
+					cur.Record.Attempt != attempt ||
+					cur.AppAttempt != attempt {
+					return http.StatusOK
+				}
+			}
+		}
+
+		if err := s.gateway.PostToConnection(ctx, meta.AppConnID, rawText); errors.Is(err, ErrConnectionGone) {
+			s.handleAppGone(ctx, reqID, meta.AppConnID, meta.AppAttempt, now)
+		}
+
+	case pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST:
+		if connID != meta.AppConnID || attempt != meta.AppAttempt || meta.HostConnID == "" {
+			return http.StatusOK
+		}
+		if err := s.gateway.PostToConnection(ctx, meta.HostConnID, rawText); errors.Is(err, ErrConnectionGone) {
+			s.handleHostGone(ctx, reqID, meta.HostConnID, now)
+		}
+	}
+	return http.StatusOK
+}
+
+func (s *Server) handleWSMacPresence(ctx context.Context, conn *WSConnRecord, update *pb.MacPresenceUpdate, now time.Time) {
+	if conn.Role != WSRoleMac {
+		return
+	}
+	active, err := s.store.IsDeviceActive(ctx, conn.UserID, conn.DeviceID)
+	if err != nil {
 		return
 	}
 	if !active {
-		s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host revoked")
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
 
-	res := s.hub.reserveHost(principal.UserID, principal.HostID)
-	conn, err := websocket.Accept(w, r, nil)
+	if err := s.store.PutWSMac(ctx, &WSMacRecord{
+		UserID:    conn.UserID,
+		DeviceID:  conn.DeviceID,
+		ConnID:    conn.ConnID,
+		Status:    update.Status,
+		ExpiresAt: now.Add(wsConnTTL),
+	}); err != nil {
+		s.logger.Error("failed writing ws_mac", slog.String("error", err.Error()))
+		return
+	}
+
+	for _, reqID := range update.ShownRequestIds {
+		_, _ = s.store.MarkRequestMacAcked(ctx, conn.UserID, reqID)
+	}
+
+	// Explicit LOCKED / SLEEPING: if 0 ONLINE_UNLOCKED Macs remain, immediately
+	// evaluate active unescalated PENDING requests -> immediate mobile escalation.
+	if update.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED ||
+		update.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING {
+		macs, err := s.store.ListWSMacs(ctx, conn.UserID, now)
+		if err != nil {
+			return
+		}
+		unlocked := 0
+		for _, m := range macs {
+			if m.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				unlocked++
+			}
+		}
+		if unlocked == 0 {
+			metas, err := s.store.ListActiveRequestMetas(ctx, conn.UserID)
+			if err != nil {
+				return
+			}
+			for _, m := range metas {
+				if m.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !m.MobileEscalated {
+					// Explicit LOCKED/SLEEPING must override any prior disconnect grace window.
+					if _, clearErr := s.store.ClearRequestMacGrace(ctx, conn.UserID, m.Record.Id); clearErr != nil {
+						s.logger.Warn("failed clearing mac disconnect grace on explicit lock/sleep",
+							slog.String("request_id", m.Record.Id),
+							slog.String("error", clearErr.Error()),
+						)
+						continue
+					}
+					s.evaluateRequestBestEffort(ctx, m.Record.Id, now)
+				}
+			}
+		}
+	}
+
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
+	})
+}
+
+func (s *Server) handleWSHostJoin(ctx context.Context, conn *WSConnRecord, join *pb.HostSessionJoin, now time.Time) {
+	if conn.Role != WSRoleHost {
+		return
+	}
+	active, err := s.store.IsHostActive(ctx, conn.UserID, conn.HostID)
 	if err != nil {
-		s.hub.releaseReservation(res)
 		return
 	}
-	conn.SetReadLimit(maxWireFrameBytes)
-
-	active, err = s.store.IsHostActive(r.Context(), principal.UserID, principal.HostID)
-	if err != nil || !active {
-		s.hub.releaseReservation(res)
-		_ = conn.Close(CloseCodeRequestTerminal, "host revoked")
+	if !active {
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "host revoked"))
+		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
 
-	sess, prevHost, ok := s.hub.attachHost(reqID, principal.UserID, principal.HostID, hostNonce, conn, res)
-	if !ok {
-		_ = conn.Close(CloseCodeRequestTerminal, "host revoked")
+	res, err := s.store.BindHostSession(ctx, conn.RequestID, conn.HostID, conn.ConnID, join.HostNonce, now)
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnauthorized) {
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request unavailable"))
 		return
 	}
-	if prevHost != nil {
-		_ = prevHost.Close(CloseCodeReplaced, "replaced by newer host connection")
+	if err != nil {
+		s.logger.Error("failed binding host session", slog.String("request_id", conn.RequestID), slog.String("error", err.Error()))
+		return
 	}
-
-	connectedAt := time.Now()
-	var framesIn atomic.Uint64
-	var framesOut atomic.Uint64
-	readEndKind := "normal"
-	readEndCode := -1
+	if res.WasTerminal {
+		detail := "terminal"
+		if res.Meta != nil && res.Meta.Record != nil {
+			detail = protocol.FormatRequestState(res.Meta.Record.State)
+		}
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
+		return
+	}
 
 	s.logger.Info("host session connected",
-		slog.String("request_id", reqID),
-		slog.String("host_id", principal.HostID),
+		slog.String("request_id", conn.RequestID),
+		slog.String("host_id", conn.HostID),
 	)
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}},
+	})
 
-	stopKeepalive := startWSKeepalive(
-		r.Context(),
-		conn,
-		s.cfg.WSKeepaliveInterval,
-		s.cfg.WSKeepaliveTimeout,
-		s.cfg.WSKeepaliveMaxMissed,
-		s.logger,
-		"host",
-		reqID,
-		0,
-	)
-
-	defer func() {
-		stopKeepalive()
-		var appToClose *websocket.Conn
-		var activeAttempt uint32
-		sess.mu.Lock()
-		if sess.host == conn {
-			sess.host = nil
-			sess.hostNonce = nil
-			sess.hostID = ""
-			if sess.app != nil {
-				appToClose = sess.app
-				activeAttempt = sess.attempt
-				sess.app = nil
-				sess.deviceID = ""
-			}
-		}
-		sess.mu.Unlock()
-
-		_ = conn.Close(websocket.StatusNormalClosure, "")
-		if appToClose != nil {
-			s.logger.Info("host disconnect aborting active app",
-				slog.String("request_id", reqID),
-				slog.String("host_id", principal.HostID),
-				slog.Uint64("attempt", uint64(activeAttempt)),
-			)
-			_ = appToClose.Close(CloseCodeAttemptAborted, "host disconnected")
-			if released, err := s.store.ReleaseReadyLock(context.Background(), reqID, activeAttempt, s.clock.Now()); err == nil && released != nil {
-				s.hub.notifyWaiters(reqID)
-				s.notifyUserWaiters(released.UserId)
-				s.scheduler.Step(context.Background())
-			}
-		}
-		s.hub.cleanupIfEmpty(reqID, sess)
-		s.logger.Info("host session disconnected",
-			slog.String("request_id", reqID),
-			slog.String("host_id", principal.HostID),
-			slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
-			slog.Uint64("frames_in", framesIn.Load()),
-			slog.Uint64("frames_out", framesOut.Load()),
-			slog.String("error_kind", readEndKind),
-			slog.Int("ws_close_code", readEndCode),
-			slog.Bool("aborted_app", appToClose != nil),
-		)
-	}()
-
-	for {
-		msgType, data, err := conn.Read(r.Context())
-		if err != nil {
-			readEndKind, readEndCode = classifyWSError(err)
-			if !errors.Is(err, context.Canceled) {
-				s.logger.Info("host session read ended",
-					slog.String("request_id", reqID),
-					slog.String("host_id", principal.HostID),
-					slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
-					slog.Uint64("frames_in", framesIn.Load()),
-					slog.Uint64("frames_out", framesOut.Load()),
-					slog.String("error_kind", readEndKind),
-					slog.Int("ws_close_code", readEndCode),
-				)
-			}
-			return
-		}
-		framesIn.Add(1)
-		if msgType != websocket.MessageBinary {
-			readEndKind = "unsupported_message_type"
-			_ = conn.Close(websocket.StatusUnsupportedData, "binary protobuf frames required")
-			return
-		}
-		var wf pb.WireFrame
-		if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
-			readEndKind = "invalid_wire_frame"
-			_ = conn.Close(websocket.StatusPolicyViolation, "invalid wire frame")
-			return
-		}
-		if wf.RequestId != reqID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP {
-			readEndKind = "routing_mismatch"
-			_ = conn.Close(websocket.StatusPolicyViolation, "wire frame routing mismatch")
-			return
-		}
-
-		// Forward encrypted envelope blindly to the active app connection.
-		sess.mu.Lock()
-		if sess.host != conn {
-			sess.mu.Unlock()
-			readEndKind = "replaced"
-			return
-		}
-		appConn := sess.app
-		curAttempt := sess.attempt
-		sess.mu.Unlock()
-
-		if appConn != nil && wf.Attempt == curAttempt {
-			writeCtx, writeCancel := context.WithTimeout(r.Context(), wsForwardWriteTimeout)
-			writeErr := appConn.Write(writeCtx, websocket.MessageBinary, data)
-			writeCancel()
-			if writeErr != nil {
-				wKind, wCode := classifyWSError(writeErr)
-				s.logger.Warn("failed forwarding host frame to app",
-					slog.String("request_id", reqID),
-					slog.Uint64("attempt", uint64(wf.Attempt)),
-					slog.String("error_kind", wKind),
-					slog.Int("ws_close_code", wCode),
-				)
-				_ = appConn.Close(CloseCodeAttemptAborted, "app write failed")
-			} else {
-				framesOut.Add(1)
-			}
-		}
-
-		// Handle plaintext terminal outcome reported by host on CommandExited.
-		switch wf.TerminalOutcome {
-		case pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED:
-			updated, err := s.store.CompleteRequest(r.Context(), reqID, wf.Attempt, s.clock.Now())
-			if err != nil {
-				if errors.Is(err, ErrExpired) {
-					s.cleanupExpiredRequest(principal.UserID, reqID)
-					return
-				}
-				continue
-			}
-			s.logger.Info("request completed",
-				slog.String("request_id", reqID),
-				slog.Uint64("attempt", uint64(wf.Attempt)),
-			)
-			sess.mu.Lock()
-			if sess.app != nil {
-				appConn = sess.app
-				sess.app = nil
-				sess.deviceID = ""
-			}
-			if sess.host == conn {
-				sess.host = nil
-				sess.hostNonce = nil
-				sess.hostID = ""
-			}
-			sess.mu.Unlock()
-			s.hub.closeTerminal(reqID, websocket.StatusNormalClosure, "completed")
-			s.scheduler.ClearDelivery(updated.UserId, reqID)
-			s.hub.notifyWaiters(reqID)
-			s.notifyUserWaiters(updated.UserId)
-			if appConn != nil {
-				_ = appConn.Close(websocket.StatusNormalClosure, "completed")
-			}
-			return
-		case pb.CommandOutcome_COMMAND_OUTCOME_FAILED:
-			updated, err := s.store.ReleaseReadyLock(r.Context(), reqID, wf.Attempt, s.clock.Now())
-			if err == nil {
-				s.logger.Info("attempt failed; request returned to pending",
-					slog.String("request_id", reqID),
-					slog.Uint64("attempt", uint64(wf.Attempt)),
-					slog.String("state", protocol.FormatRequestState(updated.State)),
-				)
-				var appToClose *websocket.Conn
-				sess.mu.Lock()
-				if sess.app == appConn && sess.attempt == wf.Attempt {
-					appToClose = sess.app
-					sess.app = nil
-					sess.deviceID = ""
-				}
-				sess.mu.Unlock()
-				if appToClose != nil {
-					_ = appToClose.Close(websocket.StatusNormalClosure, "attempt failed")
-				}
-				s.hub.notifyWaiters(reqID)
-				s.notifyUserWaiters(updated.UserId)
-				s.scheduler.Step(r.Context())
-			}
-		}
+	if res.OldHostConnID != "" && res.OldHostConnID != conn.ConnID {
+		_ = s.postSocketFrame(ctx, res.OldHostConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new host connection"))
+		_ = s.gateway.DeleteConnection(ctx, res.OldHostConnID)
+	}
+	if res.ReleasedAttempt > 0 {
+		s.notifyHostChange(ctx, res.Meta, res.ReleasedAttempt, "host reconnected", now)
 	}
 }
 
-func (s *Server) handleAppSessionWS(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
-	if s.isShuttingDown() {
-		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "server shutting down")
+func (s *Server) handleWSAppJoin(ctx context.Context, conn *WSConnRecord, now time.Time) {
+	if conn.Role != WSRoleApp {
 		return
 	}
-	if principal.Kind != PrincipalDevice {
-		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device token required")
-		return
-	}
-	reqID := r.PathValue("id")
-	attemptNum, err := strconv.ParseUint(r.URL.Query().Get("attempt"), 10, 32)
-	if err != nil || attemptNum == 0 {
-		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "valid attempt query parameter required")
-		return
-	}
-	attempt := uint32(attemptNum)
-
-	rec, err := s.store.GetRequest(r.Context(), reqID, s.clock.Now())
+	active, err := s.store.IsDeviceActive(ctx, conn.UserID, conn.DeviceID)
 	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	if rec.UserId != principal.UserID {
-		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "request not found")
-		return
-	}
-	if rec.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS ||
-		rec.ActiveDeviceId == nil || *rec.ActiveDeviceId != principal.DeviceID ||
-		rec.Attempt != attempt {
-		s.writeError(w, http.StatusConflict, pb.ErrorCode_ERROR_CODE_ALREADY_IN_PROGRESS, "device does not hold active ready lock for attempt")
-		return
-	}
-
-	active, err := s.store.IsDeviceActive(r.Context(), principal.UserID, principal.DeviceID)
-	if err != nil {
-		s.writeStoreError(w, err)
 		return
 	}
 	if !active {
-		s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device revoked")
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "device revoked"))
+		_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
 		return
 	}
 
-	sess, res, hostNonce, hostOnline, ok := s.hub.reserveAppAttempt(reqID, principal.UserID, principal.DeviceID, attempt)
-	if !hostOnline {
-		// Host offline is a recoverable failure: release lock back to pending.
-		_, _ = s.store.ReleaseReadyLock(r.Context(), reqID, attempt, s.clock.Now())
-		s.hub.notifyWaiters(reqID)
-		s.notifyUserWaiters(principal.UserID)
-		s.scheduler.Step(r.Context())
-		s.writeError(w, http.StatusServiceUnavailable, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "requesting host is offline")
-		return
-	}
-	if !ok {
-		s.writeError(w, http.StatusConflict, pb.ErrorCode_ERROR_CODE_ALREADY_IN_PROGRESS, "attempt already has an attached app session")
-		return
-	}
-
-	w.Header().Set(protocol.HostNonceHeader, base64.RawURLEncoding.EncodeToString(hostNonce))
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		s.hub.rollbackAppAttempt(reqID, sess, attempt, res)
-		return
-	}
-	conn.SetReadLimit(maxWireFrameBytes)
-
-	// Re-verify device activity and ready lock after WebSocket upgrade in case
-	// a concurrent revocation/timeout/release/expiry occurred during handshake.
-	active, err = s.store.IsDeviceActive(r.Context(), principal.UserID, principal.DeviceID)
-	curRec, reqErr := s.store.GetRequest(r.Context(), reqID, s.clock.Now())
-	if err != nil || !active || reqErr != nil ||
-		curRec.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS ||
-		curRec.ActiveDeviceId == nil || *curRec.ActiveDeviceId != principal.DeviceID ||
-		curRec.Attempt != attempt {
-		s.hub.rollbackAppAttempt(reqID, sess, attempt, res)
-		if err == nil && !active && reqErr == nil &&
-			curRec.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS &&
-			curRec.ActiveDeviceId != nil && *curRec.ActiveDeviceId == principal.DeviceID &&
-			curRec.Attempt == attempt {
-			_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
-			s.hub.notifyWaiters(reqID)
-			s.notifyUserWaiters(principal.UserID)
-			s.scheduler.Step(context.Background())
+	leaseUntil := now.Add(s.cfg.AttemptLeaseTTL)
+	res, err := s.store.BindAppSession(ctx, conn.RequestID, conn.UserID, conn.DeviceID, conn.ConnID, conn.Attempt, leaseUntil, now)
+	switch {
+	case errors.Is(err, ErrHostOffline):
+		_, released, relErr := s.store.ReleaseReadyLock(ctx, conn.RequestID, conn.Attempt, now)
+		if errors.Is(relErr, ErrExpired) {
+			s.NotifyRequestTerminal(ctx, conn.RequestID, true)
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "expired"))
+			return
 		}
-		_ = conn.Close(CloseCodeAttemptAborted, "device revoked or ready lock no longer active")
+		if released {
+			s.pokeMacs(ctx, conn.UserID, now, conn.RequestID)
+		}
+		s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "host offline"))
+		return
+	case errors.Is(err, ErrExpired), errors.Is(err, ErrInvalidState), errors.Is(err, ErrNotFound):
+		_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "request ended"))
+		return
+	case errors.Is(err, ErrConflict):
+		_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
+		return
+	case err != nil:
+		s.logger.Error("failed binding app session", slog.String("request_id", conn.RequestID), slog.String("error", err.Error()))
 		return
 	}
-
-	if !s.hub.completeAppAttach(reqID, sess, conn, attempt, res) {
-		_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
-		s.hub.notifyWaiters(reqID)
-		s.notifyUserWaiters(principal.UserID)
-		s.scheduler.Step(context.Background())
-		_ = conn.Close(CloseCodeAttemptAborted, "host disconnected or device revoked")
-		s.hub.cleanupIfEmpty(reqID, sess)
-		return
-	}
-
-	connectedAt := time.Now()
-	var framesIn atomic.Uint64
-	var framesOut atomic.Uint64
-	readEndKind := "normal"
-	readEndCode := -1
 
 	s.logger.Info("app session connected",
-		slog.String("request_id", reqID),
-		slog.String("device_id", principal.DeviceID),
-		slog.Uint64("attempt", uint64(attempt)),
+		slog.String("request_id", conn.RequestID),
+		slog.String("device_id", conn.DeviceID),
+		slog.Uint64("attempt", uint64(conn.Attempt)),
 	)
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_AppSessionJoined{
+			AppSessionJoined: &pb.AppSessionJoined{
+				HostNonce: res.HostNonce,
+			},
+		},
+	})
+	if res.OldAppConnID != "" && res.OldAppConnID != conn.ConnID {
+		_ = s.postSocketFrame(ctx, res.OldAppConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "superseded by new app connection"))
+		_ = s.gateway.DeleteConnection(ctx, res.OldAppConnID)
+	}
+	s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
+}
 
-	stopKeepalive := startWSKeepalive(
-		r.Context(),
-		conn,
-		s.cfg.WSKeepaliveInterval,
-		s.cfg.WSKeepaliveTimeout,
-		s.cfg.WSKeepaliveMaxMissed,
-		s.logger,
-		"app",
-		reqID,
-		attempt,
-	)
-
-	defer func() {
-		stopKeepalive()
-		var hostToAbort *websocket.Conn
-		sess.mu.Lock()
-		stillActive := sess.app == conn && sess.attempt == attempt
-		if stillActive {
-			sess.app = nil
-			sess.deviceID = ""
-			hostToAbort = sess.host
-		}
-		sess.mu.Unlock()
-
-		_ = conn.Close(websocket.StatusNormalClosure, "")
-		abortedHost := false
-		if stillActive {
-			// Check if request is still in_progress for this attempt (i.e. app
-			// disconnected before CommandExited completed/failed).
-			cur, err := s.store.GetRequest(context.Background(), reqID, s.clock.Now())
-			if err == nil && cur.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && cur.Attempt == attempt {
-				abortedHost = true
-				s.logger.Info("app disconnect aborting host attempt",
-					slog.String("request_id", reqID),
-					slog.String("device_id", principal.DeviceID),
-					slog.Uint64("attempt", uint64(attempt)),
-					slog.Bool("host_online", hostToAbort != nil),
-					slog.String("error_kind", readEndKind),
-					slog.Int("ws_close_code", readEndCode),
-				)
-				_, _ = s.store.ReleaseReadyLock(context.Background(), reqID, attempt, s.clock.Now())
-				if hostToAbort != nil {
-					_ = hostToAbort.Close(CloseCodeAttemptAborted, "app disconnected")
-				}
-				s.hub.notifyWaiters(reqID)
-				s.notifyUserWaiters(principal.UserID)
-				s.scheduler.Step(context.Background())
-			}
-		}
-		s.hub.cleanupIfEmpty(reqID, sess)
-		s.logger.Info("app session disconnected",
-			slog.String("request_id", reqID),
-			slog.String("device_id", principal.DeviceID),
-			slog.Uint64("attempt", uint64(attempt)),
-			slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
-			slog.Uint64("frames_in", framesIn.Load()),
-			slog.Uint64("frames_out", framesOut.Load()),
-			slog.String("error_kind", readEndKind),
-			slog.Int("ws_close_code", readEndCode),
-			slog.Bool("aborted_host", abortedHost),
-		)
-	}()
-
-	for {
-		msgType, data, err := conn.Read(r.Context())
+func (s *Server) handleWSPing(ctx context.Context, conn *WSConnRecord, now time.Time) {
+	switch conn.Role {
+	case WSRoleMac:
+		active, err := s.store.IsDeviceActive(ctx, conn.UserID, conn.DeviceID)
 		if err != nil {
-			readEndKind, readEndCode = classifyWSError(err)
-			if !errors.Is(err, context.Canceled) {
-				s.logger.Info("app session read ended",
-					slog.String("request_id", reqID),
-					slog.String("device_id", principal.DeviceID),
-					slog.Uint64("attempt", uint64(attempt)),
-					slog.Int64("duration_ms", time.Since(connectedAt).Milliseconds()),
-					slog.Uint64("frames_in", framesIn.Load()),
-					slog.Uint64("frames_out", framesOut.Load()),
-					slog.String("error_kind", readEndKind),
-					slog.Int("ws_close_code", readEndCode),
-				)
+			return
+		}
+		if !active {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "device revoked"))
+			_ = s.gateway.DeleteConnection(ctx, conn.ConnID)
+			return
+		}
+		macs, err := s.store.ListWSMacs(ctx, conn.UserID, now)
+		if err != nil {
+			return
+		}
+		var current *WSMacRecord
+		for _, m := range macs {
+			if m.DeviceID == conn.DeviceID && m.ConnID == conn.ConnID {
+				current = m
+				break
 			}
+		}
+		if current == nil {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "mac registration missing"))
 			return
 		}
-		framesIn.Add(1)
-		if msgType != websocket.MessageBinary {
-			readEndKind = "unsupported_message_type"
-			_ = conn.Close(websocket.StatusUnsupportedData, "binary protobuf frames required")
+		// Do NOT write WSMAC on ping: wsConnTTL (3h) already exceeds API Gateway's
+		// 2h connection cap and the Mac's 105m proactive reconnect, and rewriting the
+		// whole WSMAC item races with concurrent LOCKED/SLEEPING updates or $disconnect.
+
+	case WSRoleHost:
+		meta, err := s.store.GetRequestMeta(ctx, conn.RequestID)
+		if errors.Is(err, ErrNotFound) {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
 			return
 		}
-		var wf pb.WireFrame
-		if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
-			readEndKind = "invalid_wire_frame"
-			_ = conn.Close(websocket.StatusPolicyViolation, "invalid wire frame")
+		if err != nil {
 			return
 		}
-		if wf.RequestId != reqID || wf.Attempt != attempt || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
-			readEndKind = "routing_mismatch"
-			_ = conn.Close(websocket.StatusPolicyViolation, "wire frame routing mismatch")
+		if !protocol.IsTerminalState(meta.Record.State) && now.Unix() >= meta.Record.ExpiresAt {
+			s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
+			return
+		}
+		if protocol.IsTerminalState(meta.Record.State) {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, protocol.FormatRequestState(meta.Record.State)))
+			return
+		}
+		if meta.HostConnID != conn.ConnID {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, "host connection replaced"))
 			return
 		}
 
-		// Blindly forward encrypted envelope to host.
-		sess.mu.Lock()
-		if sess.app != conn || sess.attempt != wf.Attempt {
-			sess.mu.Unlock()
-			readEndKind = "attempt_inactive"
-			_ = conn.Close(CloseCodeAttemptAborted, "attempt no longer active")
+	case WSRoleApp:
+		leaseUntil := now.Add(s.cfg.AttemptLeaseTTL)
+		meta, renewed, err := s.store.RenewAppLease(ctx, conn.RequestID, conn.ConnID, conn.Attempt, leaseUntil, now)
+		if errors.Is(err, ErrNotFound) {
+			_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, "not found"))
 			return
 		}
-		hostConn := sess.host
-		sess.mu.Unlock()
-		if hostConn == nil {
-			readEndKind = "host_offline"
-			_ = conn.Close(CloseCodeAttemptAborted, "host disconnected")
+		if err != nil {
 			return
 		}
-		writeCtx, writeCancel := context.WithTimeout(r.Context(), wsForwardWriteTimeout)
-		writeErr := hostConn.Write(writeCtx, websocket.MessageBinary, data)
-		writeCancel()
-		if writeErr != nil {
-			readEndKind, readEndCode = classifyWSError(writeErr)
-			s.logger.Warn("failed forwarding app frame to host",
-				slog.String("request_id", reqID),
-				slog.Uint64("attempt", uint64(attempt)),
-				slog.String("error_kind", readEndKind),
-				slog.Int("ws_close_code", readEndCode),
-			)
-			_ = conn.Close(CloseCodeAttemptAborted, "host write failed")
+		if !renewed {
+			if meta != nil && meta.Record != nil && (protocol.IsTerminalState(meta.Record.State) || now.Unix() >= meta.Record.ExpiresAt) {
+				detail := protocol.FormatRequestState(meta.Record.State)
+				if !protocol.IsTerminalState(meta.Record.State) && now.Unix() >= meta.Record.ExpiresAt {
+					s.evaluateRequestBestEffort(ctx, conn.RequestID, now)
+					detail = "expired"
+				}
+				_ = s.postSocketFrame(ctx, conn.ConnID, socketClosedFrame(pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, detail))
+				return
+			}
+			_ = s.postSocketFrame(ctx, conn.ConnID, attemptAbortedFrame(conn.Attempt, "attempt no longer active"))
 			return
 		}
-		framesOut.Add(1)
+	default:
+		return
+	}
+	_ = s.postSocketFrame(ctx, conn.ConnID, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}},
+	})
+}
+
+func (s *Server) handleHostGone(ctx context.Context, requestID, deadConnID string, now time.Time) {
+	res, err := s.store.UnbindHostSession(ctx, requestID, deadConnID, now)
+	if err == nil && res.ReleasedAttempt > 0 {
+		s.notifyHostChange(ctx, res.Meta, res.ReleasedAttempt, "host disconnected", now)
 	}
 }
 
-func classifyWSError(err error) (string, int) {
-	if err == nil {
-		return "normal", -1
+// The retained app binding may belong to an earlier attempt that is still draining.
+func (s *Server) notifyHostChange(ctx context.Context, meta *RequestMeta, attempt uint32, detail string, now time.Time) {
+	if meta.AppAttempt == attempt {
+		_ = s.postSocketFrame(ctx, meta.AppConnID, attemptAbortedFrame(attempt, detail))
 	}
-	if status := websocket.CloseStatus(err); status != -1 {
-		return "close", int(status)
-	}
-	if errors.Is(err, context.Canceled) {
-		return "canceled", -1
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "timeout", -1
-	}
-	if errors.Is(err, io.EOF) {
-		return "eof", -1
-	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return "unexpected_eof", -1
-	}
-	if errors.Is(err, net.ErrClosed) {
-		return "closed_local", -1
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		if netErr.Timeout() {
-			return "net_timeout", -1
-		}
-		return "net_error", -1
-	}
-	return "error", -1
+	s.pokeMacs(ctx, meta.Record.UserId, now, meta.Record.Id)
+	s.evaluateRequestBestEffort(ctx, meta.Record.Id, now)
 }
 
-func startWSKeepalive(
-	parentCtx context.Context,
-	conn *websocket.Conn,
-	interval time.Duration,
-	pingTimeout time.Duration,
-	maxMissed int,
-	logger *slog.Logger,
-	role string,
-	requestID string,
-	attempt uint32,
-) func() {
-	if interval <= 0 {
-		interval = 30 * time.Second
+func (s *Server) handleAppGone(ctx context.Context, requestID, deadConnID string, deadAttempt uint32, now time.Time) {
+	res, err := s.store.UnbindAppSession(ctx, requestID, deadConnID, deadAttempt, now)
+	if err != nil || res.ReleasedAttempt == 0 {
+		return
 	}
-	if pingTimeout <= 0 {
-		pingTimeout = defaultWSPingTimeout
+	_ = s.postSocketFrame(ctx, res.Meta.HostConnID, attemptAbortedFrame(res.ReleasedAttempt, "app disconnected"))
+	s.pokeMacs(ctx, res.Meta.Record.UserId, now, requestID)
+	s.evaluateRequestBestEffort(ctx, requestID, now)
+}
+
+func socketClosedFrame(reason pb.SocketCloseReason, detail string) *pb.RelaySocketFrame {
+	return &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketClosed{
+			SocketClosed: &pb.SocketClosed{
+				Reason: reason,
+				Detail: detail,
+			},
+		},
 	}
-	if maxMissed <= 0 {
-		maxMissed = defaultWSMaxMissedPings
+}
+
+func attemptAbortedFrame(attempt uint32, detail string) *pb.RelaySocketFrame {
+	return &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_SocketClosed{
+			SocketClosed: &pb.SocketClosed{
+				Reason:  pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED,
+				Detail:  detail,
+				Attempt: attempt,
+			},
+		},
 	}
-	ctx, cancel := context.WithCancel(parentCtx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		missed := 0
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				pingStart := time.Now()
-				pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
-				err := conn.Ping(pingCtx)
-				pingCancel()
-				if err == nil {
-					missed = 0
-					if logger != nil {
-						logger.Info("ws keepalive ping ok",
-							slog.String("event", "ws_ping_ok"),
-							slog.String("role", role),
-							slog.String("request_id", requestID),
-							slog.Uint64("attempt", uint64(attempt)),
-							slog.Int64("rtt_ms", time.Since(pingStart).Milliseconds()),
-						)
-					}
-					continue
-				}
-				if ctx.Err() != nil {
-					return
-				}
-				missed++
-				if errors.Is(err, context.DeadlineExceeded) && missed < maxMissed {
-					if logger != nil {
-						logger.Warn("ws keepalive ping timeout",
-							slog.String("event", "ws_keepalive_timeout"),
-							slog.String("role", role),
-							slog.String("request_id", requestID),
-							slog.Uint64("attempt", uint64(attempt)),
-							slog.Int("missed_pings", missed),
-							slog.Int("max_missed", maxMissed),
-						)
-					}
-					continue
-				}
-				errKind, closeCode := classifyWSError(err)
-				if logger != nil {
-					logger.Warn("ws keepalive failed",
-						slog.String("event", "ws_keepalive_failed"),
-						slog.String("role", role),
-						slog.String("request_id", requestID),
-						slog.Uint64("attempt", uint64(attempt)),
-						slog.Int("missed_pings", missed),
-						slog.String("error_kind", errKind),
-						slog.Int("ws_close_code", closeCode),
-					)
-				}
-				_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
-				return
-			}
+}
+
+// --- S3 E2EE Blob Side-Channel HTTP Endpoints (§3.4) ---
+
+func (s *Server) parseAndAuthorizeBlobRoute(
+	w http.ResponseWriter,
+	r *http.Request,
+	principal *AuthPrincipal,
+	isPut bool,
+) (reqID string, attempt uint32, dir pb.FrameDirection, dirStr string, seq uint64, ok bool) {
+	reqID = r.PathValue("id")
+	if !protocol.IsValidRequestID(reqID) {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid request_id")
+		return "", 0, 0, "", 0, false
+	}
+	attempt64, err := strconv.ParseUint(r.PathValue("attempt"), 10, 32)
+	if err != nil || attempt64 == 0 {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid attempt")
+		return "", 0, 0, "", 0, false
+	}
+	attempt = uint32(attempt64)
+
+	dirStr = r.PathValue("direction")
+	dir, err = protocol.ParseFrameDirection(dirStr)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid direction")
+		return "", 0, 0, "", 0, false
+	}
+
+	seq, err = strconv.ParseUint(r.PathValue("seq"), 10, 64)
+	if err != nil || seq == 0 {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "invalid seq")
+		return "", 0, 0, "", 0, false
+	}
+
+	// Principal kind strictly fixes allowed direction.
+	switch principal.Kind {
+	case PrincipalHost:
+		if isPut && dir != pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP {
+			s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host may only PUT host_to_app blobs")
+			return "", 0, 0, "", 0, false
 		}
-	}()
-	return func() {
-		cancel()
-		<-done
+		if !isPut && dir != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+			s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host may only GET app_to_host blobs")
+			return "", 0, 0, "", 0, false
+		}
+	case PrincipalDevice:
+		if isPut && dir != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+			s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device may only PUT app_to_host blobs")
+			return "", 0, 0, "", 0, false
+		}
+		if !isPut && dir != pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP {
+			s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "device may only GET host_to_app blobs")
+			return "", 0, 0, "", 0, false
+		}
+	default:
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "host or device token required")
+		return "", 0, 0, "", 0, false
 	}
+
+	meta, err := s.store.GetRequestMeta(r.Context(), reqID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return "", 0, 0, "", 0, false
+	}
+	if meta.Record.UserId != principal.UserID || (principal.Kind == PrincipalHost && meta.Record.HostId != principal.HostID) {
+		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "request not found")
+		return "", 0, 0, "", 0, false
+	}
+	// Authorized regardless of terminal state, provided attempt <= REQUEST.attempt.
+	if attempt > meta.Record.Attempt {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "attempt not authorized")
+		return "", 0, 0, "", 0, false
+	}
+	return reqID, attempt, dir, dirStr, seq, true
+}
+
+func (s *Server) handlePutSessionBlob(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	reqID, attempt, dir, dirStr, seq, ok := s.parseAndAuthorizeBlobRoute(w, r, principal, true)
+	if !ok {
+		return
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(protocol.MaxBlobBytes)+1))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "failed reading blob body")
+		return
+	}
+	if len(data) == 0 {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "empty blob body")
+		return
+	}
+	if len(data) > protocol.MaxBlobBytes {
+		s.writeError(w, http.StatusRequestEntityTooLarge, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "blob exceeds maximum size")
+		return
+	}
+	var wf pb.WireFrame
+	if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, err.Error())
+		return
+	}
+	if wf.RequestId != reqID || wf.Attempt != attempt || wf.Direction != dir || wf.Envelope.Seq != seq {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "wire frame metadata does not match blob path")
+		return
+	}
+	if wf.TerminalOutcome != pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED {
+		s.writeError(w, http.StatusBadRequest, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST, "terminal frames must be sent inline")
+		return
+	}
+	if err := s.blobStore.Put(r.Context(), sessionBlobKey(reqID, attempt, dirStr, seq), data); err != nil {
+		s.logger.Error("failed storing session blob", slog.String("request_id", reqID), slog.String("error", err.Error()))
+		s.writeError(w, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_UNSPECIFIED, "failed storing session blob")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleGetSessionBlob(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	reqID, attempt, _, dirStr, seq, ok := s.parseAndAuthorizeBlobRoute(w, r, principal, false)
+	if !ok {
+		return
+	}
+	data, err := s.blobStore.Get(r.Context(), sessionBlobKey(reqID, attempt, dirStr, seq))
+	if errors.Is(err, ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, pb.ErrorCode_ERROR_CODE_NOT_FOUND, "blob not found")
+		return
+	}
+	if err != nil {
+		s.logger.Error("failed reading session blob", slog.String("request_id", reqID), slog.String("error", err.Error()))
+		s.writeError(w, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_UNSPECIFIED, "failed reading session blob")
+		return
+	}
+	w.Header().Set("Content-Type", ContentTypeProtobuf)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

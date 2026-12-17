@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -140,45 +142,90 @@ func randomSessionNonce(t *testing.T) []byte {
 	return b
 }
 
-func (a *simulatedApp) dialAppSession(t *testing.T, ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte) {
-	t.Helper()
+func (a *simulatedApp) tryDialAppSession(ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte, bool, error) {
 	u, err := url.Parse(a.baseURL)
 	if err != nil {
-		t.Fatalf("parse baseURL: %v", err)
+		return nil, nil, false, err
 	}
 	u.Scheme = "ws"
-	u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-	u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
+	u.Path = "/"
+	u.RawQuery = fmt.Sprintf("role=app&request_id=%s&attempt=%d", reqID, attempt)
 	conn, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + a.deviceToken}},
 	})
 	if err != nil {
-		t.Fatalf("dial app ws: %v", err)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, nil, false, err
 	}
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
-	hostNonce, err := base64.RawURLEncoding.DecodeString(resp.Header.Get(protocol.HostNonceHeader))
-	if err != nil || len(hostNonce) != protocol.SessionNonceSize {
-		t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, err, len(hostNonce))
+	conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+
+	joinRaw, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}},
+	})
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
 	}
-	conn.SetReadLimit(4 * 1024 * 1024)
+	if err := conn.Write(ctx, websocket.MessageText, joinRaw); err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	msgType, data, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	if msgType != websocket.MessageText {
+		_ = conn.CloseNow()
+		return nil, nil, false, fmt.Errorf("expected text frame, got %v", msgType)
+	}
+	frame, err := protocol.DecodeRelaySocketFrame(data)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, nil, false, err
+	}
+	if closed := frame.GetSocketClosed(); closed != nil && closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		return nil, nil, true, nil
+	}
+	joined := frame.GetAppSessionJoined()
+	if joined == nil || len(joined.HostNonce) != protocol.SessionNonceSize {
+		_ = conn.CloseNow()
+		return nil, nil, false, fmt.Errorf("expected AppSessionJoined with 32-byte host_nonce, got %+v", frame)
+	}
+	return conn, joined.HostNonce, false, nil
+}
+
+func (a *simulatedApp) dialAppSession(t *testing.T, ctx context.Context, reqID string, attempt uint32) (*websocket.Conn, []byte) {
+	t.Helper()
+	conn, hostNonce, offline, err := a.tryDialAppSession(ctx, reqID, attempt)
+	if err != nil || offline {
+		t.Fatalf("dial app ws failed: offline=%v err=%v", offline, err)
+	}
 	return conn, hostNonce
 }
 
 func startLocalRelay(t *testing.T) (*httptest.Server, *relay.MemoryStore, *lockedBuffer, *simulatedApp) {
 	t.Helper()
 	store := relay.NewMemoryStore()
+	httpSrv, _, logBuf, app := startLocalRelayWithStore(t, store)
+	return httpSrv, store, logBuf, app
+}
+
+func startLocalRelayWithStore(t *testing.T, store relay.Store) (*httptest.Server, *relay.Server, *lockedBuffer, *simulatedApp) {
+	t.Helper()
 	logBuf := &lockedBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
 	cfg := relay.DefaultConfig()
 	cfg.EnableDevAuth = true
-	cfg.TickInterval = 50 * time.Millisecond
 
 	srv := relay.NewServer(store, relay.RealClock{}, nil, logger, cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	go srv.RunScheduler(ctx)
-	t.Cleanup(cancel)
+	t.Cleanup(srv.Shutdown)
 
 	httpSrv := httptest.NewServer(srv.Handler())
 	t.Cleanup(httpSrv.Close)
@@ -222,7 +269,7 @@ func startLocalRelay(t *testing.T) (*httptest.Server, *relay.MemoryStore, *locke
 	}
 	app.deviceID = regDev.Device.Id
 	app.deviceToken = regDev.DeviceToken
-	return httpSrv, store, logBuf, app
+	return httpSrv, srv, logBuf, app
 }
 
 func buildCLIBinary(t *testing.T) string {
@@ -275,26 +322,35 @@ func sendAppFrame(t *testing.T, ctx context.Context, conn *websocket.Conn, ciphe
 	if err != nil {
 		t.Fatalf("seal app frame: %v", err)
 	}
-	raw, err := proto.Marshal(wf)
+	encoded, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+	})
 	if err != nil {
-		t.Fatalf("marshal wire frame: %v", err)
+		t.Fatalf("encode socket frame: %v", err)
 	}
-	if err := conn.Write(ctx, websocket.MessageBinary, raw); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, encoded); err != nil {
 		t.Fatalf("write app frame: %v", err)
 	}
 }
 
 func readHostFrame(t *testing.T, ctx context.Context, conn *websocket.Conn, cipher *e2ee.SessionCipher) *pb.SessionFrame {
 	t.Helper()
-	_, data, err := conn.Read(ctx)
+	msgType, data, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read host frame: %v", err)
 	}
-	var wf pb.WireFrame
-	if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
-		t.Fatalf("unmarshal host wire frame: %v", err)
+	if msgType != websocket.MessageText {
+		t.Fatalf("expected text frame from host, got %v", msgType)
 	}
-	frame, err := cipher.Open(&wf)
+	sf, err := protocol.DecodeRelaySocketFrame(data)
+	if err != nil {
+		t.Fatalf("decode host socket frame: %v", err)
+	}
+	wf := sf.GetWireFrame()
+	if wf == nil {
+		t.Fatalf("expected WireFrame from host, got %+v", sf)
+	}
+	frame, err := cipher.Open(wf)
 	if err != nil {
 		t.Fatalf("open host frame: %v", err)
 	}
@@ -861,7 +917,7 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 	cfgDir := t.TempDir()
 	pairCLI(t, cliBin, httpSrv.URL, cfgDir, app, "host-e2e-abort")
 
-	reqCmd := exec.Command(cliBin, "request", "--no-helper", "--reason", "Test 503 retry and abort", "--", "/bin/sh", "-c", "echo ATTEMPT_STARTED; sleep 30")
+	reqCmd := exec.Command(cliBin, "request", "--no-helper", "--reason", "Test offline retry and abort", "--", "/bin/sh", "-c", "echo ATTEMPT_STARTED; sleep 30")
 	reqCmd.Env = append(os.Environ(), cli.EnvConfigDir+"="+cfgDir)
 	out, err := reqCmd.CombinedOutput()
 	if err != nil {
@@ -869,34 +925,20 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 	}
 	reqID := strings.TrimSpace(string(out))
 
-	// 1. Host offline: Ready succeeds (attempt 1), but dialing app session returns 503 and releases lock back to pending.
+	// 1. Host offline: Ready succeeds (attempt 1), AppSessionJoin receives ATTEMPT_ABORTED and releases lock back to pending.
 	var ready1 pb.ReadyResponse
 	if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &ready1); st != http.StatusOK || ready1.Request.Attempt != 1 {
 		t.Fatalf("ready attempt 1 status=%d rec=%+v", st, ready1.Request)
 	}
-	u, err := url.Parse(app.baseURL)
-	if err != nil {
-		t.Fatalf("parse baseURL: %v", err)
-	}
-	u.Scheme = "ws"
-	u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-	u.RawQuery = "attempt=1"
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, resp, dialErr := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-	})
-	if dialErr == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
-		status := 0
-		if resp != nil {
-			status = resp.StatusCode
-		}
-		t.Fatalf("expected 503 when host offline, got err=%v status=%d", dialErr, status)
+	if _, _, offline, err := app.tryDialAppSession(ctx, reqID, 1); err != nil || !offline {
+		t.Fatalf("expected ATTEMPT_ABORTED when host offline, got offline=%v err=%v", offline, err)
 	}
 	var afterOffline pb.AuthRequestRecord
 	if st := app.doProto(t, http.MethodGet, "/v1/requests/"+reqID, nil, &afterOffline); st != http.StatusOK || afterOffline.State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected request returned to pending after 503, got status=%d state=%v", st, afterOffline.State)
+		t.Fatalf("expected request returned to pending after host offline, got status=%d state=%v", st, afterOffline.State)
 	}
 
 	// 2. Start host helper now and retry Ready until host session is online.
@@ -915,58 +957,14 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 		}
 	})
 
-	var (
-		appWS     *websocket.Conn
-		hostNonce []byte
-		attempt   uint32
-	)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		var readyResp pb.ReadyResponse
-		if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &readyResp); st != http.StatusOK {
-			time.Sleep(25 * time.Millisecond)
-			continue
-		}
-		attempt = readyResp.Request.Attempt
-		u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
-		conn, r, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-		})
-		if err == nil {
-			if r != nil && r.Body != nil {
-				_ = r.Body.Close()
-			}
-			hn, decErr := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-			if decErr != nil || len(hn) != protocol.SessionNonceSize {
-				t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, decErr, len(hn))
-			}
-			conn.SetReadLimit(4 * 1024 * 1024)
-			appWS = conn
-			hostNonce = hn
-			break
-		}
-		if r == nil || r.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("unexpected dial error waiting for host helper: %v (resp=%+v)", err, r)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if appWS == nil {
-		t.Fatal("timed out retrying Ready after host helper started")
-	}
+	appWS, hostNonce, attempt := waitReadyAndDialApp(t, ctx, app, reqID)
 	defer appWS.Close(websocket.StatusNormalClosure, "")
 	if attempt < 2 {
-		t.Fatalf("expected retry attempt >= 2 after 503, got %d", attempt)
+		t.Fatalf("expected retry attempt >= 2 after host offline, got %d", attempt)
 	}
 
 	hostKey, _ := e2ee.DeriveHostKey(app.accountKey, "host-e2e-abort")
-	appNonce := randomSessionNonce(t)
-	appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, attempt, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
-	if err != nil {
-		t.Fatalf("NewSessionCipher: %v", err)
-	}
-	sendAppFrame(t, ctx, appWS, appCipher, &pb.SessionFrame{
-		Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
-	})
+	appCipher := sendStartCommand(t, ctx, appWS, reqID, attempt, hostKey, hostNonce)
 
 	var ptyOut strings.Builder
 	for !strings.Contains(ptyOut.String(), "ATTEMPT_STARTED") {
@@ -992,7 +990,7 @@ func TestEndToEndAbortAttemptAndHostOfflineRetry(t *testing.T) {
 	}
 	_ = appWS.Close(websocket.StatusNormalClosure, "")
 
-	deadline = time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	var returnedPending bool
 	for time.Now().Before(deadline) {
 		var cur pb.AuthRequestRecord
@@ -1116,58 +1114,11 @@ func TestEndToEndCancelAndDenyKillActiveCommandGroup(t *testing.T) {
 			assertHelperDetached(t, reqID, reqCmd.Process.Pid)
 
 			// Wait briefly for detached helper to connect and go online, then tap Ready.
-			var (
-				appWS     *websocket.Conn
-				hostNonce []byte
-				attempt   uint32
-			)
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				var readyResp pb.ReadyResponse
-				if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &readyResp); st != http.StatusOK {
-					time.Sleep(25 * time.Millisecond)
-					continue
-				}
-				attempt = readyResp.Request.Attempt
-				u, _ := url.Parse(app.baseURL)
-				u.Scheme = "ws"
-				u.Path = fmt.Sprintf("/v1/sessions/%s/app", reqID)
-				u.RawQuery = fmt.Sprintf("attempt=%d", attempt)
-				conn, r, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-					HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app.deviceToken}},
-				})
-				if err == nil {
-					if r != nil && r.Body != nil {
-						_ = r.Body.Close()
-					}
-					hn, decErr := base64.RawURLEncoding.DecodeString(r.Header.Get(protocol.HostNonceHeader))
-					if decErr != nil || len(hn) != protocol.SessionNonceSize {
-						t.Fatalf("missing/invalid %s on app ws upgrade: err=%v len=%d", protocol.HostNonceHeader, decErr, len(hn))
-					}
-					conn.SetReadLimit(4 * 1024 * 1024)
-					appWS = conn
-					hostNonce = hn
-					break
-				}
-				if r == nil || r.StatusCode != http.StatusServiceUnavailable {
-					t.Fatalf("unexpected dial error: %v (resp=%+v)", err, r)
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-			if appWS == nil {
-				t.Fatal("timed out connecting app session to running helper")
-			}
+			appWS, hostNonce, attempt := waitReadyAndDialApp(t, ctx, app, reqID)
 			defer appWS.Close(websocket.StatusNormalClosure, "")
 
 			hostKey, _ := e2ee.DeriveHostKey(app.accountKey, "host-e2e-kill-active")
-			appNonce := randomSessionNonce(t)
-			appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, attempt, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
-			if err != nil {
-				t.Fatalf("NewSessionCipher: %v", err)
-			}
-			sendAppFrame(t, ctx, appWS, appCipher, &pb.SessionFrame{
-				Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
-			})
+			appCipher := sendStartCommand(t, ctx, appWS, reqID, attempt, hostKey, hostNonce)
 
 			pidRe := regexp.MustCompile(`SHELL_PID=(\d+)\s+CHILD_PID=(\d+)`)
 			var ptyOut strings.Builder
@@ -1226,4 +1177,591 @@ func TestEndToEndCancelAndDenyKillActiveCommandGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+type exitCommitFaultStore struct {
+	*relay.MemoryStore
+	failCompleteLeft atomic.Int32
+	failReleaseLeft  atomic.Int32
+	completeCalls    atomic.Int32
+	releaseCalls     atomic.Int32
+}
+
+func (s *exitCommitFaultStore) CompleteRequest(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
+	s.completeCalls.Add(1)
+	if s.failCompleteLeft.Add(-1) >= 0 {
+		return nil, errors.New("injected CompleteRequest failure")
+	}
+	return s.MemoryStore.CompleteRequest(ctx, requestID, attempt, now)
+}
+
+func (s *exitCommitFaultStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
+	s.releaseCalls.Add(1)
+	if s.failReleaseLeft.Add(-1) >= 0 {
+		return nil, false, errors.New("injected ReleaseReadyLock failure")
+	}
+	return s.MemoryStore.ReleaseReadyLock(ctx, requestID, attempt, now)
+}
+
+func TestEndToEndHelperCommandExitedCommitFailureRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		command      []string
+		failComplete int32
+		failRelease  int32
+		wantState    pb.RequestState
+		wantExitCode int32
+		wantAborted  bool
+	}{
+		{
+			name:         "transient_completed_commit_failure_recovers_via_sealed_retry",
+			command:      []string{"/bin/sh", "-c", "exit 0"},
+			failComplete: 1,
+			wantState:    pb.RequestState_REQUEST_STATE_COMPLETED,
+			wantExitCode: 0,
+		},
+		{
+			name:         "persistent_completed_commit_failure_disconnects_to_release",
+			command:      []string{"/bin/sh", "-c", "exit 0"},
+			failComplete: 100,
+			wantState:    pb.RequestState_REQUEST_STATE_PENDING,
+			wantAborted:  true,
+		},
+		{
+			name:         "transient_failed_commit_failure_recovers_via_sealed_retry",
+			command:      []string{"/bin/sh", "-c", "exit 7"},
+			failRelease:  1,
+			wantState:    pb.RequestState_REQUEST_STATE_PENDING,
+			wantExitCode: 7,
+		},
+		{
+			name:        "persistent_startup_failure_commit_failure_disconnects_to_release",
+			command:     []string{"/nonexistent/agent-access-missing-binary-for-test"},
+			failRelease: 100,
+			wantState:   pb.RequestState_REQUEST_STATE_PENDING,
+			wantAborted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &exitCommitFaultStore{MemoryStore: relay.NewMemoryStore()}
+			httpSrv, _, _, app := startLocalRelayWithStore(t, store)
+
+			cfg, hostClient, hostKey, reqID := pairInProcessHostAndCreateRequest(t, httpSrv, app, "host-commit-recovery", tc.command)
+			helperDone := startInProcessHelper(t, cfg, reqID)
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			appWS, hostNonce, attempt := waitReadyAndDialApp(t, ctx, app, reqID)
+			defer appWS.Close(websocket.StatusNormalClosure, "")
+
+			// Arm commit fault injection only after the helper is online and the app has joined.
+			store.completeCalls.Store(0)
+			store.releaseCalls.Store(0)
+			store.failCompleteLeft.Store(tc.failComplete)
+			store.failReleaseLeft.Store(tc.failRelease)
+
+			appCipher := sendStartCommand(t, ctx, appWS, reqID, attempt, hostKey, hostNonce)
+
+			gotAborted := false
+			var gotExit *pb.CommandExited
+			for gotExit == nil && !gotAborted {
+				_, raw, err := appWS.Read(ctx)
+				if err != nil {
+					t.Fatalf("appWS.Read: %v", err)
+				}
+				sf, err := protocol.DecodeRelaySocketFrame(raw)
+				if err != nil {
+					t.Fatalf("DecodeRelaySocketFrame: %v", err)
+				}
+				switch k := sf.Kind.(type) {
+				case *pb.RelaySocketFrame_WireFrame:
+					frame, err := appCipher.Open(k.WireFrame)
+					if err != nil {
+						t.Fatalf("appCipher.Open: %v", err)
+					}
+					if ex := frame.GetCommandExited(); ex != nil {
+						gotExit = ex
+					}
+				case *pb.RelaySocketFrame_SocketClosed:
+					if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED {
+						gotAborted = true
+					} else {
+						t.Fatalf("unexpected SocketClosed: %+v", k.SocketClosed)
+					}
+				}
+			}
+
+			if tc.wantAborted {
+				if !gotAborted {
+					t.Fatalf("expected app to receive ATTEMPT_ABORTED after persistent commit failure, got exit=%+v", gotExit)
+				}
+			} else {
+				if gotExit == nil || gotExit.ExitCode != tc.wantExitCode {
+					t.Fatalf("expected CommandExited(%d), got %+v", tc.wantExitCode, gotExit)
+				}
+			}
+
+			// Verify relay state matches expected final state (never stranded IN_PROGRESS!).
+			deadline := time.Now().Add(4 * time.Second)
+			var lastState pb.RequestState
+			for time.Now().Before(deadline) {
+				cur, err := hostClient.GetRequest(ctx, reqID)
+				if err == nil {
+					lastState = cur.State
+					if cur.State == tc.wantState {
+						break
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if lastState != tc.wantState {
+				t.Fatalf("expected relay state %v, got %v", tc.wantState, lastState)
+			}
+			if tc.failComplete > 0 && store.completeCalls.Load() < 2 {
+				t.Fatalf("expected sealed CommandExited(COMPLETED) retries, completeCalls=%d", store.completeCalls.Load())
+			}
+			if tc.failRelease > 0 && store.releaseCalls.Load() < 2 {
+				t.Fatalf("expected sealed CommandExited(FAILED) retries, releaseCalls=%d", store.releaseCalls.Load())
+			}
+			if tc.wantState == pb.RequestState_REQUEST_STATE_COMPLETED {
+				waitForHelperCompletion(t, helperDone)
+			}
+		})
+	}
+}
+
+func pairInProcessHostAndCreateRequest(
+	t *testing.T,
+	httpSrv *httptest.Server,
+	app *simulatedApp,
+	hostID string,
+	command []string,
+) (*cli.HostConfig, *cli.Client, []byte, string) {
+	t.Helper()
+	hostKey, err := e2ee.DeriveHostKey(app.accountKey, hostID)
+	if err != nil {
+		t.Fatalf("DeriveHostKey: %v", err)
+	}
+	pairSess, err := e2ee.StartHostPairing(hostID)
+	if err != nil {
+		t.Fatalf("StartHostPairing: %v", err)
+	}
+	tmpClient, err := cli.NewClient(httpSrv.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	initResp, err := tmpClient.InitPairing(context.Background(), &pb.PairingInitRequest{
+		LookupId:         pairSess.LookupID,
+		HostEphemeralPub: pairSess.PublicKey,
+		PubMac:           pairSess.PubMAC,
+		HostName:         pairSess.HostName,
+	})
+	if err != nil {
+		t.Fatalf("InitPairing: %v", err)
+	}
+	app.approvePairingCode(t, pairSess.Code, hostID)
+	pollResp, err := tmpClient.PollPairing(context.Background(), pairSess.LookupID, initResp.PollToken)
+	if err != nil || !pollResp.Approved {
+		t.Fatalf("PollPairing: resp=%+v err=%v", pollResp, err)
+	}
+	secret, err := pairSess.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
+	if err != nil {
+		t.Fatalf("OpenPairingSecret: %v", err)
+	}
+	hostClient, err := cli.NewClient(httpSrv.URL, secret.HostToken)
+	if err != nil {
+		t.Fatalf("NewClient(host): %v", err)
+	}
+	var randID [16]byte
+	if _, err := rand.Read(randID[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	reqID := fmt.Sprintf("req_%x", randID)
+	sealedPayload, err := e2ee.SealRequestPayload(hostKey, reqID, hostID, &pb.RequestPayload{
+		Command:   command,
+		Reason:    "test " + hostID,
+		Project:   &pb.Project{Kind: &pb.Project_Directory{Directory: &pb.Directory{Path: "/tmp"}}},
+		Requester: &pb.Requester{Kind: &pb.Requester_Unidentified{Unidentified: &pb.UnidentifiedCaller{}}},
+		HostName:  hostID,
+	})
+	if err != nil {
+		t.Fatalf("SealRequestPayload: %v", err)
+	}
+	if _, err := hostClient.CreateRequest(context.Background(), &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: sealedPayload,
+	}); err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+	cfg := &cli.HostConfig{
+		RelayURL:      httpSrv.URL,
+		HostID:        hostID,
+		HostName:      hostID,
+		HostKeyBase64: base64.StdEncoding.EncodeToString(hostKey),
+		HostToken:     secret.HostToken,
+		UserID:        app.userID,
+	}
+	return cfg, hostClient, hostKey, reqID
+}
+
+func waitForHostBound(t *testing.T, store *relay.MemoryStore, reqID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		meta, err := store.GetRequestMeta(context.Background(), reqID)
+		if err == nil && meta != nil && meta.HostConnID != "" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for host to bind request %s", reqID)
+}
+
+func waitReadyAndDialApp(t *testing.T, ctx context.Context, app *simulatedApp, reqID string) (*websocket.Conn, []byte, uint32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var readyResp pb.ReadyResponse
+		if st := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, &readyResp); st != http.StatusOK {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		attempt := readyResp.Request.Attempt
+		conn, hostNonce, offline, err := app.tryDialAppSession(ctx, reqID, attempt)
+		if err == nil && !offline {
+			return conn, hostNonce, attempt
+		}
+		if err != nil {
+			t.Fatalf("tryDialAppSession: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out connecting app session to helper")
+	return nil, nil, 0
+}
+
+func startInProcessHelper(t *testing.T, cfg *cli.HostConfig, reqID string) <-chan error {
+	t.Helper()
+	t.Setenv(cli.EnvConfigDir, t.TempDir())
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- cli.RunHelper(t.Context(), cfg, reqID)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("RunHelper did not stop on cancellation")
+		}
+	})
+	return done
+}
+
+func waitForHelperCompletion(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunHelper: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunHelper did not exit after completion")
+	}
+}
+
+func sendStartCommand(t *testing.T, ctx context.Context, conn *websocket.Conn, reqID string, attempt uint32, hostKey, hostNonce []byte) *e2ee.SessionCipher {
+	t.Helper()
+	appNonce := randomSessionNonce(t)
+	cipher, err := e2ee.NewSessionCipher(hostKey, reqID, attempt, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+	if err != nil {
+		t.Fatalf("NewSessionCipher(%d): %v", attempt, err)
+	}
+	sendAppFrame(t, ctx, conn, cipher, &pb.SessionFrame{
+		Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{Cols: 80, Rows: 24, HostNonce: hostNonce, AppNonce: appNonce}},
+	})
+	return cipher
+}
+
+func TestEndToEndHostAbortOrderingWithLocalGatewayInterceptor(t *testing.T) {
+	t.Run("delayed_start_command_after_attempt_aborted_while_idle_never_launches", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayWithStore(t, store)
+
+		markerPath := filepath.Join(t.TempDir(), "ran.txt")
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-idle",
+			[]string{"/bin/sh", "-c", fmt.Sprintf("printf 'ran\\n' >> %q", markerPath)},
+		)
+
+		// Hold StartCommand(1) until the relay delivers the abort on the host socket.
+		heldStart := make(chan []byte, 1)
+		afterAbort := make(chan func([]byte) error, 1)
+		srv.LocalGateway().SetPostInterceptor(func(_ string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err != nil {
+				return next(payload)
+			}
+			if wf := frame.GetWireFrame(); wf != nil && wf.Direction == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST &&
+				wf.Attempt == 1 && wf.GetEnvelope().GetSeq() == 1 {
+				heldStart <- bytes.Clone(payload)
+				return nil
+			}
+			if err := next(payload); err != nil {
+				return err
+			}
+			if closed := frame.GetSocketClosed(); closed != nil &&
+				closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED && closed.Attempt == 1 {
+				afterAbort <- next
+			}
+			return nil
+		})
+
+		helperDone := startInProcessHelper(t, cfg, reqID)
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1: wait for helper to bind, send StartCommand(1) (held by interceptor), then disconnect app immediately.
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		sendStartCommand(t, ctx, appWS1, reqID, att1, hostKey, hostNonce1)
+		var start []byte
+		select {
+		case start = <-heldStart:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for interceptor to hold StartCommand(1)")
+		}
+		_ = appWS1.CloseNow()
+
+		select {
+		case deliver := <-afterAbort:
+			if delErr := deliver(start); delErr != nil {
+				t.Fatalf("failed delivering delayed StartCommand(1) after ATTEMPT_ABORTED(1): %v", delErr)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ATTEMPT_ABORTED(1) + delayed StartCommand(1)")
+		}
+
+		// Give helper ample time to process the delayed StartCommand(1); it MUST NOT launch.
+		time.Sleep(250 * time.Millisecond)
+		if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no launch marker after idle ATTEMPT_ABORTED(1), stat error %v", err)
+		}
+
+		// Attempt 2: runs cleanly once and completes.
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		cipher2 := sendStartCommand(t, ctx, appWS2, reqID, att2, hostKey, hostNonce2)
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("expected attempt 2 exit 0, got %d (%q)", ex.ExitCode, ex.ErrorMessage)
+				}
+				break
+			}
+		}
+		waitForHelperCompletion(t, helperDone)
+		data, err := os.ReadFile(markerPath)
+		if err != nil || strings.Count(string(data), "ran") != 1 {
+			t.Fatalf("expected command to run exactly once on attempt 2, got data=%q err=%v", string(data), err)
+		}
+	})
+
+	t.Run("delayed_duplicate_attempt_aborted_during_newer_attempt_is_ignored", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayWithStore(t, store)
+
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-stale",
+			[]string{"/bin/sh", "-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+		)
+
+		duplicateAbort := make(chan func() error, 1)
+		var capture sync.Once
+		srv.LocalGateway().SetPostInterceptor(func(_ string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err != nil {
+				return next(payload)
+			}
+			if closed := frame.GetSocketClosed(); closed != nil &&
+				closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED && closed.Attempt == 1 {
+				capture.Do(func() {
+					duplicateAbort <- func() error { return next(payload) }
+				})
+			}
+			return next(payload)
+		})
+
+		helperDone := startInProcessHelper(t, cfg, reqID)
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1: wait for helper to bind, start command, wait for READY, then disconnect app to trigger ATTEMPT_ABORTED(1).
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		cipher1 := sendStartCommand(t, ctx, appWS1, reqID, att1, hostKey, hostNonce1)
+		var out1 strings.Builder
+		for !strings.Contains(out1.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS1, cipher1)
+			if to := f.GetTerminalOutput(); to != nil {
+				out1.Write(to.Data)
+			}
+		}
+		_ = appWS1.CloseNow()
+
+		// Attempt 2: start command and wait for READY, then inject duplicate ATTEMPT_ABORTED(1) mid-flight!
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		cipher2 := sendStartCommand(t, ctx, appWS2, reqID, att2, hostKey, hostNonce2)
+		var out2 strings.Builder
+		for !strings.Contains(out2.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+		}
+
+		// Deliver the delayed/duplicate ATTEMPT_ABORTED(1) while attempt 2 is actively waiting on stdin.
+		select {
+		case deliver := <-duplicateAbort:
+			if err := deliver(); err != nil {
+				t.Fatalf("deliver duplicate ATTEMPT_ABORTED(1): %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ATTEMPT_ABORTED(1)")
+		}
+
+		// Attempt 2 must STILL be alive and consume stdin cleanly!
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("still-alive\n")}},
+		})
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("stale ATTEMPT_ABORTED(1) interrupted attempt 2: exit=%d err=%q out=%q", ex.ExitCode, ex.ErrorMessage, out2.String())
+				}
+				break
+			}
+		}
+		if !strings.Contains(out2.String(), "GOT:still-alive") {
+			t.Fatalf("expected GOT:still-alive on attempt 2, got %q", out2.String())
+		}
+		waitForHelperCompletion(t, helperDone)
+	})
+
+	t.Run("newer_attempt_start_command_before_abort_supersedes_and_launches", func(t *testing.T) {
+		store := relay.NewMemoryStore()
+		httpSrv, srv, _, app := startLocalRelayWithStore(t, store)
+
+		cfg, _, hostKey, reqID := pairInProcessHostAndCreateRequest(
+			t, httpSrv, app, "host-abort-supersede",
+			[]string{"/bin/sh", "-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+		)
+
+		// Hold ATTEMPT_ABORTED(1) so attempt 1 is still actively running in runPTYAttempt
+		// when attempt 2 sends StartCommand(2) and StdinInput(2).
+		delayedAbort1 := make(chan func() error, 1)
+		var holdOnce sync.Once
+		srv.LocalGateway().SetPostInterceptor(func(_ string, payload []byte, next func([]byte) error) error {
+			frame, err := protocol.DecodeRelaySocketFrame(payload)
+			if err != nil {
+				return next(payload)
+			}
+			if closed := frame.GetSocketClosed(); closed != nil &&
+				closed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED && closed.Attempt == 1 {
+				held := false
+				holdOnce.Do(func() {
+					held = true
+					payloadCopy := append([]byte(nil), payload...)
+					delayedAbort1 <- func() error { return next(payloadCopy) }
+				})
+				if held {
+					return nil
+				}
+			}
+			return next(payload)
+		})
+
+		helperDone := startInProcessHelper(t, cfg, reqID)
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+
+		// Attempt 1 starts and blocks waiting for stdin.
+		waitForHostBound(t, store, reqID)
+		appWS1, hostNonce1, att1 := waitReadyAndDialApp(t, ctx, app, reqID)
+		if att1 != 1 {
+			t.Fatalf("expected attempt 1, got %d", att1)
+		}
+		cipher1 := sendStartCommand(t, ctx, appWS1, reqID, att1, hostKey, hostNonce1)
+		var out1 strings.Builder
+		for !strings.Contains(out1.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS1, cipher1)
+			if to := f.GetTerminalOutput(); to != nil {
+				out1.Write(to.Data)
+			}
+		}
+		// Disconnect app 1 -> relay releases attempt 1, interceptor holds ATTEMPT_ABORTED(1).
+		_ = appWS1.CloseNow()
+		var deliverDelayedAbort1 func() error
+		select {
+		case deliverDelayedAbort1 = <-delayedAbort1:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ATTEMPT_ABORTED(1) to be held")
+		}
+
+		// Before ATTEMPT_ABORTED(1) reaches the helper, app 2 acquires attempt 2 and sends StartCommand(2).
+		appWS2, hostNonce2, att2 := waitReadyAndDialApp(t, ctx, app, reqID)
+		defer appWS2.CloseNow()
+		if att2 != 2 {
+			t.Fatalf("expected attempt 2, got %d", att2)
+		}
+		cipher2 := sendStartCommand(t, ctx, appWS2, reqID, att2, hostKey, hostNonce2)
+		var out2 strings.Builder
+		for !strings.Contains(out2.String(), "READY") {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+		}
+
+		// Delivering the delayed ATTEMPT_ABORTED(1) now must also not interrupt attempt 2.
+		if err := deliverDelayedAbort1(); err != nil {
+			t.Fatalf("deliver delayed ATTEMPT_ABORTED(1): %v", err)
+		}
+		sendAppFrame(t, ctx, appWS2, cipher2, &pb.SessionFrame{
+			Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("attempt-2-ok\n")}},
+		})
+		for {
+			f := readHostFrame(t, ctx, appWS2, cipher2)
+			if to := f.GetTerminalOutput(); to != nil {
+				out2.Write(to.Data)
+			}
+			if ex := f.GetCommandExited(); ex != nil {
+				if ex.ExitCode != 0 {
+					t.Fatalf("attempt 2 failed after superseding attempt 1: exit=%d err=%q out=%q", ex.ExitCode, ex.ErrorMessage, out2.String())
+				}
+				break
+			}
+		}
+		if !strings.Contains(out2.String(), "GOT:attempt-2-ok") {
+			t.Fatalf("expected GOT:attempt-2-ok on attempt 2, got %q", out2.String())
+		}
+		waitForHelperCompletion(t, helperDone)
+	})
 }

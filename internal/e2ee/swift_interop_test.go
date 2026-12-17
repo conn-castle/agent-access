@@ -70,7 +70,7 @@ func TestGoSwiftCryptoKitInterop(t *testing.T) {
 	}
 
 	// 2. Seal a RequestPayload in Go and decrypt + strictly decode in Swift (and vice versa).
-	const reqID = "req-swift-1"
+	const reqID = "req_0123456789abcdef0123456789abcdef"
 	reqPayload := &pb.RequestPayload{
 		Command:   []string{"gh", "auth", "login"},
 		Reason:    "Swift interop check",

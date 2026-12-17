@@ -571,38 +571,6 @@ private func parseDiagnosticPingRTTs(from logText: String) -> (okRTTs: [Int], fa
     return (okRTTs, failures)
 }
 
-private func parseRelayPingRTTs(
-    from logText: String,
-    requestID: String
-) -> (appRTTs: [Int], hostRTTs: [Int], failures: [String]) {
-    var appRTTs: [Int] = []
-    var hostRTTs: [Int] = []
-    var failures: [String] = []
-    for rawLine in logText.split(whereSeparator: \.isNewline) {
-        let line = String(rawLine)
-        guard let data = line.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            continue
-        }
-        guard (obj["request_id"] as? String) == requestID else {
-            continue
-        }
-        let event = obj["event"] as? String ?? ""
-        if event == "ws_ping_ok" {
-            let role = obj["role"] as? String ?? ""
-            let rtt = (obj["rtt_ms"] as? NSNumber)?.intValue ?? -1
-            if role == "app" {
-                appRTTs.append(rtt)
-            } else if role == "host" {
-                hostRTTs.append(rtt)
-            }
-        } else if event == "ws_keepalive_timeout" || event == "ws_keepalive_failed" {
-            failures.append(line)
-        }
-    }
-    return (appRTTs, hostRTTs, failures)
-}
-
 private func parseHelperPingRTTs(
     from logText: String,
     requestID: String
@@ -630,33 +598,8 @@ private func parseHelperPingRTTs(
 @Suite("Cross-Stack E2E (Swift <-> Go Relay <-> CLI)", .serialized)
 struct CrossStackE2ETests {
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["RELEASED_CLI"] != nil)) @MainActor
-    func releasedRequestSurvivesReaderUpgrade() async throws {
-        let harness = try CrossStackHarness()
-        try await harness.startRelay()
-        let (coordinator, client) = try await harness.setupSignedInCoordinator()
-        _ = try await harness.pairHost(coordinator: coordinator, isLocalMacHost: false)
-        let id = try await harness.submitRequest(reason: "Released request", command: ["/usr/bin/true"])
-        try await coordinator.refreshRequests()
-        let request = try #require(coordinator.requests.first(where: { $0.id == id }))
-        #expect(request.reason == "Released request")
-        #expect(!request.supportsDenyReason)
-        await #expect(throws: RelayClientError.self) {
-            try await coordinator.deny(requestID: id, reason: "unsupported")
-        }
-        try await coordinator.deny(requestID: id)
-        let denied = try await client.getRequest(id: id, waitSeconds: nil)
-        #expect(denied.state == .denied && !denied.hasDenyReason)
-        #expect(try await harness.waitRequest(requestID: id) == "denied")
-        let upgraded = try #require(ProcessInfo.processInfo.environment["UPGRADED_CLI"])
-        let result = try await harness.runProcess(executable: upgraded, arguments: ["wait", "--timeout", "0", id],
-                                                  environment: harness.cliEnvironment())
-        #expect(result.status == 0 && result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "denied")
-        await harness.verifyCleanTeardown(context: "released request")
-    }
-
-    // Scenario 1: Idle session survives bidirectional WebSocket keepalive on all 4 legs
-    // (Swift->Relay, Relay->Swift, Relay->CLI, CLI->Relay) and completes via delayed stdin.
+    // Scenario 1: Idle session survives client-driven SocketPing/SocketPong keepalive on both
+    // endpoints (Swift->Relay and CLI->Relay) and completes via delayed stdin.
     @Test @MainActor
     func idleSessionSurvivesBidirectionalKeepaliveAndDelayedStdin() async throws {
         DiagnosticLog.clearLogs()
@@ -725,20 +668,13 @@ struct CrossStackE2ETests {
         let waitState = try await harness.waitRequest(requestID: reqID, timeout: "10s")
         #expect(waitState == "completed")
 
-        // Verify all 4 keepalive legs logged >= 8 healthy pings with < 1000ms RTT and zero timeouts.
+        // Verify both client-driven SocketPing/SocketPong legs logged >= 8 healthy pings with < 1000ms RTT.
         let swiftStats = parseDiagnosticPingRTTs(from: DiagnosticLog.readRecentLogs(maxBytes: 128 * 1024))
-        let relayStats = parseRelayPingRTTs(from: harness.relayLogContents(), requestID: reqID)
         let helperStats = parseHelperPingRTTs(from: harness.helperLogContents(), requestID: reqID)
 
         #expect(swiftStats.failures.isEmpty, "Unexpected Swift keepalive failures: \(swiftStats.failures)")
         #expect(swiftStats.okRTTs.count >= 8, "Expected >= 8 Swift->Relay ws_ping_ok, got \(swiftStats.okRTTs.count)")
         #expect((swiftStats.okRTTs.max() ?? 9999) < 1000, "Swift->Relay max RTT too high: \(swiftStats.okRTTs)")
-
-        #expect(relayStats.failures.isEmpty, "Unexpected Relay keepalive failures: \(relayStats.failures)")
-        #expect(relayStats.appRTTs.count >= 8, "Expected >= 8 Relay->Swift ws_ping_ok, got \(relayStats.appRTTs.count)")
-        #expect((relayStats.appRTTs.max() ?? 9999) < 1000, "Relay->Swift max RTT too high: \(relayStats.appRTTs)")
-        #expect(relayStats.hostRTTs.count >= 8, "Expected >= 8 Relay->CLI ws_ping_ok, got \(relayStats.hostRTTs.count)")
-        #expect((relayStats.hostRTTs.max() ?? 9999) < 1000, "Relay->CLI max RTT too high: \(relayStats.hostRTTs)")
 
         #expect(helperStats.failures.isEmpty, "Unexpected CLI keepalive failures: \(helperStats.failures)")
         #expect(helperStats.okRTTs.count >= 8, "Expected >= 8 CLI->Relay ws_ping_ok, got \(helperStats.okRTTs.count)")

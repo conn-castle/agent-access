@@ -2,7 +2,8 @@ import AgentAccessProtocol
 import Foundation
 
 public enum AgentAccessConstants {
-    public static let defaultRelayURL = URL(string: "https://relay.agent-access.dev")!
+    public static let defaultRelayURL = URL(string: "https://api.agent-access.dev")!
+    public static let defaultWSURL = URL(string: "wss://ws.agent-access.dev")!
     public static let privacyPolicyURL = URL(string: "https://agent-access.dev/privacy")!
     public static let serviceTermsURL = URL(string: "https://agent-access.dev/terms")!
     public static let supportURL = URL(string: "https://agent-access.dev/support")!

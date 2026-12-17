@@ -22,9 +22,14 @@ func validSealedEnvelope() *pb.SealedEnvelope {
 	}
 }
 
+const (
+	testReqID1 = "req_0123456789abcdef0123456789abcdef"
+	testReqID2 = "req_fedcba9876543210fedcba9876543210"
+)
+
 func validAuthRequestRecord() *pb.AuthRequestRecord {
 	return &pb.AuthRequestRecord{
-		Id:         "req-1",
+		Id:         testReqID1,
 		UserId:     "user-1",
 		HostId:     "host-1",
 		State:      pb.RequestState_REQUEST_STATE_PENDING,
@@ -248,7 +253,7 @@ func TestUnmarshalStrictRejectsDuplicateOrConflictingOneofs(t *testing.T) {
 	// 5. Repeated messages each with distinct oneof arms must still succeed (no false positives).
 	r1 := validAuthRequestRecord()
 	r2 := validAuthRequestRecord()
-	r2.Id = "req-2"
+	r2.Id = testReqID2
 	listRaw, err := proto.Marshal(&pb.ListRequestsResponse{Requests: []*pb.AuthRequestRecord{r1, r2}})
 	if err != nil {
 		t.Fatalf("marshal list: %v", err)
@@ -342,7 +347,7 @@ func TestValidateWireAndSessionFrames(t *testing.T) {
 	appNonce := bytes.Repeat([]byte{0x22}, KeySize)
 
 	validWire := &pb.WireFrame{
-		RequestId: "req-1",
+		RequestId: testReqID1,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
 		Envelope:  env,
@@ -797,33 +802,169 @@ func TestValidateDeviceAndPresenceRequests(t *testing.T) {
 		}
 	}
 
-	// UpdatePresenceRequest
+	// MacPresenceUpdate
 	for _, st := range []pb.MacPresenceStatus{
 		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
 		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
 		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING,
-		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_OFFLINE,
 	} {
-		req := &pb.UpdatePresenceRequest{Status: st, ShownRequestIds: []string{"req-1"}}
-		if err := ValidateUpdatePresenceRequest(req); err != nil {
-			t.Fatalf("expected valid UpdatePresenceRequest for %v, got %v", st, err)
+		req := &pb.MacPresenceUpdate{Status: st, ShownRequestIds: []string{testReqID1}}
+		if err := ValidateMacPresenceUpdate(req); err != nil {
+			t.Fatalf("expected valid MacPresenceUpdate for %v, got %v", st, err)
 		}
 	}
 	for _, tc := range []struct {
 		name string
-		req  *pb.UpdatePresenceRequest
+		req  *pb.MacPresenceUpdate
 	}{
 		{"nil", nil},
-		{"unspecified status", &pb.UpdatePresenceRequest{Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_UNSPECIFIED}},
-		{"unknown status enum", &pb.UpdatePresenceRequest{Status: pb.MacPresenceStatus(99)}},
-		{"empty shown_request_id", &pb.UpdatePresenceRequest{
+		{"unspecified status", &pb.MacPresenceUpdate{Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_UNSPECIFIED}},
+		{"removed offline status (4)", &pb.MacPresenceUpdate{Status: pb.MacPresenceStatus(4)}},
+		{"unknown status enum", &pb.MacPresenceUpdate{Status: pb.MacPresenceStatus(99)}},
+		{"invalid shown_request_id", &pb.MacPresenceUpdate{
 			Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-			ShownRequestIds: []string{"req-1", " "},
+			ShownRequestIds: []string{testReqID1, "req-1"},
 		}},
 	} {
-		if err := ValidateUpdatePresenceRequest(tc.req); err == nil {
-			t.Fatalf("ValidateUpdatePresenceRequest(%s) expected error", tc.name)
+		if err := ValidateMacPresenceUpdate(tc.req); err == nil {
+			t.Fatalf("ValidateMacPresenceUpdate(%s) expected error", tc.name)
 		}
+	}
+}
+
+func TestRequestIDAndRelaySocketFrameCodec(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{testReqID1, true},
+		{testReqID2, true},
+		{"", false},
+		{"req-1", false},
+		{"req_0123456789ABCDEF0123456789abcdef", false},
+		{"req_0123456789abcdef0123456789abcde", false},
+		{"req_0123456789abcdef0123456789abcdef0", false},
+		{"req_0123456789abcdef0123456789abcdeg", false},
+		{"req_../0123456789abcdef0123456789ab", false},
+	} {
+		if got := IsValidRequestID(tc.id); got != tc.want {
+			t.Fatalf("IsValidRequestID(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+
+	if err := ValidateCreateRequest(&pb.CreateRequestRequest{Id: "req-1", Payload: validSealedEnvelope()}); err == nil {
+		t.Fatal("expected ValidateCreateRequest to reject non-regex request_id")
+	}
+	if err := ValidateCreateRequest(&pb.CreateRequestRequest{Id: testReqID1, Payload: validSealedEnvelope()}); err != nil {
+		t.Fatalf("expected valid CreateRequestRequest, got %v", err)
+	}
+
+	for _, dir := range []pb.FrameDirection{
+		pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
+	} {
+		label, err := FormatFrameDirection(dir)
+		if err != nil {
+			t.Fatalf("FormatFrameDirection(%v): %v", dir, err)
+		}
+		parsed, err := ParseFrameDirection(label)
+		if err != nil || parsed != dir {
+			t.Fatalf("ParseFrameDirection(%q) = (%v, %v), want %v", label, parsed, err, dir)
+		}
+	}
+	if _, err := ParseFrameDirection("invalid"); err == nil {
+		t.Fatal("expected error for invalid direction string")
+	}
+
+	hostNonce := bytes.Repeat([]byte{0x11}, SessionNonceSize)
+	appNonce := bytes.Repeat([]byte{0x22}, SessionNonceSize)
+	validFrames := []*pb.RelaySocketFrame{
+		{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}},
+		{Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}}},
+		{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, Detail: "done"}}},
+		{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED, Detail: "app disconnected", Attempt: 2}}},
+		{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: &pb.WireFrame{
+			RequestId: testReqID1,
+			Attempt:   1,
+			Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+			Envelope:  &pb.EncryptedEnvelope{Version: EnvelopeVersionV1, Seq: 1, Ciphertext: bytes.Repeat([]byte{0xab}, 24)},
+			HostNonce: hostNonce,
+			AppNonce:  appNonce,
+		}}},
+		{Kind: &pb.RelaySocketFrame_WireFrameBlobRef{WireFrameBlobRef: &pb.WireFrameBlobRef{
+			RequestId: testReqID1,
+			Attempt:   1,
+			Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+			Seq:       2,
+		}}},
+		{Kind: &pb.RelaySocketFrame_HostSessionJoin{HostSessionJoin: &pb.HostSessionJoin{HostNonce: hostNonce}}},
+		{Kind: &pb.RelaySocketFrame_HostSessionJoined{HostSessionJoined: &pb.HostSessionJoined{}}},
+		{Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}}},
+		{Kind: &pb.RelaySocketFrame_AppSessionJoined{AppSessionJoined: &pb.AppSessionJoined{HostNonce: hostNonce}}},
+		{Kind: &pb.RelaySocketFrame_MacPresenceUpdate{MacPresenceUpdate: &pb.MacPresenceUpdate{
+			Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+			ShownRequestIds: []string{testReqID1},
+		}}},
+		{Kind: &pb.RelaySocketFrame_RequestsChanged{RequestsChanged: &pb.RequestsChanged{}}},
+	}
+	for i, f := range validFrames {
+		encoded, err := EncodeRelaySocketFrame(f)
+		if err != nil {
+			t.Fatalf("EncodeRelaySocketFrame[%d]: %v", i, err)
+		}
+		decoded, err := DecodeRelaySocketFrame(encoded)
+		if err != nil {
+			t.Fatalf("DecodeRelaySocketFrame[%d]: %v", i, err)
+		}
+		if !proto.Equal(decoded, f) {
+			t.Fatalf("round-trip mismatch[%d]: got %+v, want %+v", i, decoded, f)
+		}
+	}
+
+	// Reject invalid RelaySocketFrame variants.
+	for _, tc := range []struct {
+		name  string
+		frame *pb.RelaySocketFrame
+	}{
+		{"nil", nil},
+		{"empty oneof", &pb.RelaySocketFrame{}},
+		{"unspecified close reason", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{}}}},
+		{"attempt set on terminal close", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL, Attempt: 1}}}},
+		{"attempt set on replaced close", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketClosed{SocketClosed: &pb.SocketClosed{Reason: pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED, Attempt: 1}}}},
+		{"short host_nonce in join", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_HostSessionJoin{HostSessionJoin: &pb.HostSessionJoin{HostNonce: []byte{1}}}}},
+		{"short host_nonce in app_joined", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_AppSessionJoined{AppSessionJoined: &pb.AppSessionJoined{HostNonce: []byte{1}}}}},
+		{"blob ref seq 0", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrameBlobRef{WireFrameBlobRef: &pb.WireFrameBlobRef{RequestId: testReqID1, Attempt: 1, Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, Seq: 0}}}},
+		{"blob ref bad request_id", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrameBlobRef{WireFrameBlobRef: &pb.WireFrameBlobRef{RequestId: "req-1", Attempt: 1, Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, Seq: 1}}}},
+		{"oversize > 32 KiB", &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: &pb.WireFrame{
+			RequestId: testReqID1,
+			Attempt:   1,
+			Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+			Envelope:  &pb.EncryptedEnvelope{Version: EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 25*1024)},
+			HostNonce: hostNonce,
+			AppNonce:  appNonce,
+		}}}},
+	} {
+		if _, err := EncodeRelaySocketFrame(tc.frame); err == nil {
+			t.Fatalf("EncodeRelaySocketFrame(%s) expected error", tc.name)
+		}
+	}
+
+	// Reject non-protocol JSON, empty, oversize, and conflicting oneof arms on decode.
+	if _, err := DecodeRelaySocketFrame([]byte(`{"message":"Internal server error","connectionId":"abc","requestId":"def"}`)); err == nil {
+		t.Fatal("expected API GW JSON frame to be rejected")
+	}
+	if _, err := DecodeRelaySocketFrame(nil); err == nil {
+		t.Fatal("expected empty frame to be rejected")
+	}
+	if _, err := DecodeRelaySocketFrame(bytes.Repeat([]byte("A"), MaxWebSocketFrameBytes+1)); err == nil {
+		t.Fatal("expected oversize frame to be rejected")
+	}
+	pingRaw, _ := proto.Marshal(&pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}})
+	pongRaw, _ := proto.Marshal(&pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPong{SocketPong: &pb.SocketPong{}}})
+	combined := append(append([]byte{}, pingRaw...), pongRaw...)
+	var dupSocket pb.RelaySocketFrame
+	if err := UnmarshalStrict(combined, &dupSocket, ValidateRelaySocketFrame); err == nil {
+		t.Fatal("expected conflicting RelaySocketFrame oneof arms to be rejected")
 	}
 }
 

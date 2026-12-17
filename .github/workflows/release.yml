@@ -55,6 +55,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_RELAY_REVISION: ${{ vars.BOOTSTRAP_RELAY_REVISION }}
         run: python3 delivery/plan.py
 
   web:
@@ -133,6 +134,9 @@ jobs:
     steps:
       - *checkout
       - *python
+      - &go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with: {go-version-file: go.mod}
       - *guard
       - &infra
         name: Verify applied relay infrastructure
@@ -149,6 +153,7 @@ jobs:
         env:
           DEPLOY_ROLE: ${{ secrets.DEPLOY_ROLE }}
           PREVIOUS_RELAY: ${{ fromJSON(needs.plan.outputs.plan).previous_relay }}
+          BOOTSTRAP_RELAY: ${{ fromJSON(needs.plan.outputs.plan).bootstrap_relay }}
           ROLLBACK_RELAY: ${{ fromJSON(needs.plan.outputs.plan).rollback_relay }}
           MIN_CLI_VERSION: ${{ fromJSON(needs.plan.outputs.plan).minimum }}
       - run: python3 delivery/plan.py relay
@@ -173,8 +178,7 @@ jobs:
       - *checkout
       - *python
       - *infra
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
-        with: {go-version-file: go.mod}
+      - *go
       - name: Recheck published readers and deployed boundary before signing
         run: make check-compatibility RELEASED_TAG="$PREVIOUS" REQUIRE_READERS=1
         timeout-minutes: 15
@@ -256,6 +260,7 @@ jobs:
     steps:
       - *checkout
       - *python
+      - *go
       - *guard
       - *infra
       - *aws

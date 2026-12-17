@@ -23,6 +23,22 @@ aws iam get-role --role-name "$role" |
     and .[0].Condition.StringEquals["token.actions.githubusercontent.com:aud"]=="sts.amazonaws.com"
   ' >/dev/null || { echo 'Require configured deploy role and exact immutable repository and relay environment OIDC trust' >&2; exit 1; }
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=delivery/package-lambda.sh
+source "$script_dir/package-lambda.sh"
+
+hex_to_base64() {
+  python3 -B - "$1" <<'PY'
+import base64
+import sys
+
+raw = bytes.fromhex(sys.argv[1])
+if len(raw) != 32:
+    raise SystemExit("expected 32-byte sha256 hex digest")
+print(base64.b64encode(raw).decode("ascii"))
+PY
+}
+
 stack() {
   aws cloudformation describe-stacks --stack-name AgentAccessStack |
     jq -ecS '.Stacks[0] | select(.StackStatus=="CREATE_COMPLETE" or .StackStatus=="UPDATE_COMPLETE") |
@@ -30,67 +46,91 @@ stack() {
 }
 outputs=$(stack)
 table=$(jq -er .DynamoTableName <<<"$outputs")
-cluster=$(jq -er .EcsClusterName <<<"$outputs")
-service=$(jq -er .EcsServiceName <<<"$outputs")
+fn=$(jq -er .RelayFunctionName <<<"$outputs")
+artifact_bucket=$(jq -er .RelayArtifactBucketName <<<"$outputs")
+blob_bucket=$(jq -er .RelayBlobBucketName <<<"$outputs")
 
-stable_task() {
-  aws ecs describe-services --cluster "$cluster" --services "$service" |
-    jq -er --arg target "${1:-}" '
-      select((.failures|length)==0 and (.services|length)==1) | .services[0] |
-      select(.status=="ACTIVE" and .desiredCount==1 and .deploymentConfiguration.minimumHealthyPercent==0 and
-        .deploymentConfiguration.maximumPercent==100 and .deploymentConfiguration.deploymentCircuitBreaker.rollback==true
-        and .deploymentConfiguration.deploymentCircuitBreaker.enable==true) |
-      if any(.deployments[]; .taskDefinition==$target and .rolloutState=="FAILED") then error("Relay rollout failed")
-      elif .runningCount==1 and (.deployments|length)==1 and .deployments[0].rolloutState=="COMPLETED"
-        and .deployments[0].status=="PRIMARY" and .deployments[0].taskDefinition==.taskDefinition
-        then .taskDefinition | strings
-      elif $target!="" then "pending"
-      else empty end' ||
-    { echo 'Expected one stable relay task with rollback enabled' >&2; return 1; }
+live_alias_version() {
+  aws lambda get-alias --function-name "$fn" --name live |
+    jq -er '.FunctionVersion | strings | select(test("^[0-9]+$"))'
 }
-previous=$(stable_task)
-url=https://relay.agent-access.dev
+
+wait_lambda_updated() {
+  local status attempt cfg
+  for attempt in {1..60}; do
+    cfg=$(aws lambda get-function-configuration --function-name "$fn")
+    status=$(jq -er '.LastUpdateStatus // "Successful"' <<<"$cfg")
+    case "$status" in
+      Successful)
+        printf '%s\n' "$cfg"
+        return 0
+        ;;
+      Failed) echo 'Lambda update failed' >&2; return 1 ;;
+      InProgress)
+        if ((attempt == 60)); then echo 'Timed out waiting for Lambda update' >&2; return 1; fi
+        sleep 5
+        ;;
+      *) echo "Unexpected Lambda update status: $status" >&2; return 1 ;;
+    esac
+  done
+}
+
+previous_version=$(live_alias_version)
+url=https://api.agent-access.dev
 current=$(curl -fsS "$url/v1/cli/version")
+jq -e '.sealed==true' <<<"$current" >/dev/null || { echo 'Expected sealed relay' >&2; exit 1; }
 revision=$(jq -r '.revision // ""' <<<"$current")
 live_min=$(jq -r '.min // ""' <<<"$current")
 required=$MIN_CLI_VERSION
+bootstrap_relay=${BOOTSTRAP_RELAY:-}
+if [[ -n "$bootstrap_relay" && ! "$bootstrap_relay" =~ ^[0-9a-f]{40}$ ]]; then
+  echo 'Invalid BOOTSTRAP_RELAY revision' >&2
+  exit 1
+fi
 if [[ -z "$revision" ]]; then
-  if [[ -n "$PREVIOUS_RELAY$required" ]] || ! jq -e '.=={"latest":"0.1.4"}' <<<"$current" >/dev/null; then
-    echo 'Missing live revision outside the first bridge' >&2
+  if [[ -n "$PREVIOUS_RELAY$bootstrap_relay$required" ]]; then
+    echo 'Missing live revision outside initial bootstrap' >&2
     exit 1
   fi
 else
-  jq -e '.sealed==true' <<<"$current" >/dev/null || { echo 'Expected sealed relay' >&2; exit 1; }
-  if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" && "$revision" != "${ROLLBACK_RELAY:-}" ]]; then
+  allowed_bootstrap=""
+  if [[ -z "$PREVIOUS_RELAY" && -n "$bootstrap_relay" ]]; then
+    allowed_bootstrap=$bootstrap_relay
+  fi
+  if [[ "$revision" != "$PREVIOUS_RELAY" && "$revision" != "$GITHUB_SHA" &&
+        "$revision" != "${ROLLBACK_RELAY:-}" && "$revision" != "$allowed_bootstrap" ]]; then
     echo 'Unrecognized live relay. Reconcile before proceeding.' >&2
     exit 1
   fi
 fi
 
-# Clone the exact running definition, never the latest (possibly abandoned) registration.
-registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
-repository="$registry/agent-access-relay"
-task=$(aws ecs describe-task-definition --task-definition "$previous" |
-  jq -ec --arg arn "$previous" --arg table "$table" --arg rev "$revision" --arg min "$live_min" '
-    def values_for($name): [.containerDefinitions[0].environment[] | select(.name==$name).value];
-    .taskDefinition |
-    if .status!="ACTIVE" then error("Expected an ACTIVE task definition")
-    elif .taskDefinitionArn!=$arn or .runtimePlatform.cpuArchitecture!="ARM64" or
-      (.containerDefinitions|length)!=1 or .containerDefinitions[0].name!="RelayContainer"
-      then error("Unexpected relay task definition")
-    elif values_for("RELAY_DYNAMODB_TABLE")!=[$table] then error("Relay table differs from stack")
-    elif values_for("RELEASE_REVISION")!=(if $rev=="" then [] else [$rev] end) or
-      values_for("MIN_CLI_VERSION")!=(if $rev=="" then [] else [$min] end)
-      then error("Live task and HTTPS release disagree")
-    else . end |
-    # RegisterTaskDefinition input fields only. Preserve optional settings when present.
-    {family,taskRoleArn,executionRoleArn,networkMode,containerDefinitions,volumes,placementConstraints,
-     requiresCompatibilities,cpu,memory,pidMode,ipcMode,proxyConfiguration,inferenceAccelerators,
-     ephemeralStorage,runtimePlatform,enableFaultInjection} | with_entries(select(.value!=null))')
-image=$(jq -er '.containerDefinitions[0].image' <<<"$task")
-if [[ -n "$revision" && ( "${image%@*}" != "$repository" || ! "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ) ]]; then
-  echo 'Expected a pinned relay image in the delivery repository' >&2
-  exit 1
+# Verify the exact live alias version agrees with CloudFormation outputs and HTTPS.
+live_cfg=$(aws lambda get-function-configuration --function-name "$fn" --qualifier "$previous_version")
+live_env=$(jq -ec --arg ver "$previous_version" --arg table "$table" --arg blob "$blob_bucket" \
+         --arg rev "$revision" --arg min "$live_min" '
+    if .State != "Active" then error("Expected an Active Lambda version")
+    elif .Version != $ver or .Runtime != "provided.al2023" or .Handler != "bootstrap" or .Architectures != ["arm64"]
+      then error("Unexpected relay Lambda configuration")
+    elif (.Environment.Variables.RELAY_DYNAMODB_TABLE // "") != $table
+      then error("Relay table differs from stack")
+    elif (.Environment.Variables.RELAY_BLOB_BUCKET // "") != $blob
+      then error("Relay blob bucket differs from stack")
+    elif (.Environment.Variables.RELEASE_REVISION // "") != $rev or
+         (.Environment.Variables.MIN_CLI_VERSION // "") != $min
+      then error("Live Lambda and HTTPS release disagree")
+    else (.Environment.Variables // {}) end' <<<"$live_cfg")
+
+live_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$live_cfg")
+artifact_key=$(jq -r '.RELAY_ARTIFACT_KEY // ""' <<<"$live_env")
+artifact_sha256=$(jq -r '.RELAY_ARTIFACT_SHA256 // ""' <<<"$live_env")
+if [[ -n "$revision" ]]; then
+  [[ "$artifact_key" =~ ^releases/[A-Za-z0-9._/-]+\.zip$ && "$artifact_key" != *..* ]] ||
+    { echo 'Expected a pinned Lambda artifact key on live version' >&2; exit 1; }
+  [[ "$artifact_sha256" =~ ^[a-f0-9]{64}$ ]] ||
+    { echo 'Expected a pinned Lambda artifact SHA-256 on live version' >&2; exit 1; }
+  live_expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
+  [[ "$live_code_sha256" == "$live_expected_code_sha256" ]] ||
+    { echo 'Live Lambda CodeSha256 does not match pinned RELAY_ARTIFACT_SHA256' >&2; exit 1; }
 fi
 
 # Never undo a stricter operational floor on a routine code deployment.
@@ -101,57 +141,68 @@ print(minimum(*sys.argv[1:]))
 PY
 )
 export MIN_CLI_VERSION
-expected=$previous
-if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
-  # Floor-only activation on the same SHA must reuse the bridge image.
-  if [[ "$revision" != "$GITHUB_SHA" ]]; then
-    aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-    metadata="$RUNNER_TEMP/relay-image.json"
-    git archive "$GITHUB_SHA" go.mod go.sum internal protocol relay |
-      docker buildx build --platform linux/arm64 -f relay/Dockerfile --push --metadata-file "$metadata" \
-        -t "$repository:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_JOB" -
-    digest=$(jq -er '.["containerimage.digest"] | strings | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
-    image="$repository@$digest"
-  fi
-  definition="$RUNNER_TEMP/relay-task.json"
-  jq -c --arg image "$image" '
-    .containerDefinitions[0] |= (.image=$image |
-      .environment |= (map(select(.name!="RELEASE_REVISION" and .name!="MIN_CLI_VERSION")) +
-        [{name:"RELEASE_REVISION",value:env.GITHUB_SHA},{name:"MIN_CLI_VERSION",value:env.MIN_CLI_VERSION}]))' <<<"$task" > "$definition"
-  expected=$(aws ecs register-task-definition --cli-input-json "file://$definition" |
-    jq -er '.taskDefinition.taskDefinitionArn | strings')
-  [[ "${expected%:*}" == "${previous%:*}" && "${expected##*:}" =~ ^[0-9]+$ && "$expected" != "$previous" ]] ||
-    { echo 'Expected a new revision of the same relay task family' >&2; exit 1; }
 
-  # AWS CLI JSON pagination sums Count across all pages. Reject partial results.
-  quiet=0
-  for _ in {1..60}; do
-    count=$(aws dynamodb scan --table-name "$table" --consistent-read --select COUNT \
-      --filter-expression 'gsi1_pk = :active' --expression-attribute-values '{":active":{"S":"REQ_STATE#NONTERMINAL"}}' |
-      jq -er 'if .LastEvaluatedKey!=null or .NextToken!=null then error("Incomplete relay scan")
-              else .Count | numbers end')
-    if [[ "$count" == 0 ]]; then quiet=$((quiet+1)); else quiet=0; fi
-    if ((quiet >= 2)); then break; fi
-    sleep 10
-  done
-  ((quiet >= 2)) || { echo 'Active requests did not drain. No restart. Retry Delivery later.' >&2; exit 1; }
-  [[ "$(stack)" == "$outputs" && "$(stable_task)" == "$previous" ]] ||
-    { echo 'Stack or service changed during delivery' >&2; exit 1; }
-  aws ecs update-service --cluster "$cluster" --service "$service" --task-definition "$expected" >/dev/null
-  # Task counts can settle before ALB health checks complete. Allow briefly stale reads
-  # of the old revision after UpdateService, but never accept it as a successful rollout.
-  for attempt in {1..60}; do
-    observed=$(stable_task "$expected")
-    [[ "$observed" == "$expected" ]] && break
-    if [[ "$observed" != pending && ( "$observed" != "$previous" || $attempt -gt 3 ) ]]; then break; fi
-    if ((attempt == 60)); then echo 'Timed out waiting for relay rollout' >&2; exit 1; fi
-    sleep 10
-  done
-else
-  observed=$(stable_task)
+expected_version=$previous_version
+if [[ "$revision" != "$GITHUB_SHA" || "$live_min" != "$MIN_CLI_VERSION" ]]; then
+  if [[ "$revision" != "$GITHUB_SHA" ]]; then
+    zip_path="$RUNNER_TEMP/relay-lambda.zip"
+    artifact_sha256=$(package_lambda "$GITHUB_SHA" "$zip_path")
+    expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
+    artifact_key="releases/${GITHUB_SHA}-${artifact_sha256}.zip"
+    aws s3 cp "$zip_path" "s3://${artifact_bucket}/${artifact_key}" >/dev/null
+    aws lambda update-function-code --function-name "$fn" --s3-bucket "$artifact_bucket" --s3-key "$artifact_key" >/dev/null
+    latest_cfg=$(wait_lambda_updated)
+    latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+    [[ "$latest_code_sha256" == "$expected_code_sha256" ]] ||
+      { echo 'Deployed Lambda code digest does not match uploaded artifact SHA-256' >&2; exit 1; }
+  else
+    # Floor-only activation on the same SHA: verify $LATEST still has the exact
+    # pinned artifact digest (restoring from RelayArtifactBucket if an interrupted
+    # update or rollback left stale code in $LATEST).
+    expected_code_sha256=$(hex_to_base64 "$artifact_sha256")
+    latest_cfg=$(wait_lambda_updated)
+    latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+    if [[ "$latest_code_sha256" != "$expected_code_sha256" ]]; then
+      aws lambda update-function-code --function-name "$fn" --s3-bucket "$artifact_bucket" --s3-key "$artifact_key" >/dev/null
+      latest_cfg=$(wait_lambda_updated)
+      latest_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$latest_cfg")
+      [[ "$latest_code_sha256" == "$expected_code_sha256" ]] ||
+        { echo 'Deployed Lambda code digest does not match pinned artifact SHA-256' >&2; exit 1; }
+    fi
+  fi
+
+  version_desc="delivery rev:${GITHUB_SHA} min:${MIN_CLI_VERSION} sha256:${artifact_sha256}"
+  env_file="$RUNNER_TEMP/lambda-env.json"
+  jq -c --arg rev "$GITHUB_SHA" --arg min "$MIN_CLI_VERSION" \
+        --arg key "$artifact_key" --arg sha "$artifact_sha256" \
+    '{Variables: (. + {
+      RELEASE_REVISION: $rev,
+      MIN_CLI_VERSION: $min,
+      RELAY_ARTIFACT_KEY: $key,
+      RELAY_ARTIFACT_SHA256: $sha
+    })}' <<<"$live_env" > "$env_file"
+  aws lambda update-function-configuration --function-name "$fn" \
+    --description "$version_desc" --environment "file://$env_file" >/dev/null
+  wait_lambda_updated >/dev/null
+
+  [[ "$(stack)" == "$outputs" && "$(live_alias_version)" == "$previous_version" ]] ||
+    { echo 'Stack or alias changed during delivery' >&2; exit 1; }
+
+  pub_json=$(aws lambda publish-version --function-name "$fn" \
+    --code-sha256 "$expected_code_sha256" \
+    --description "$version_desc")
+  pub_code_sha256=$(jq -er '.CodeSha256 | strings' <<<"$pub_json")
+  [[ "$pub_code_sha256" == "$expected_code_sha256" ]] ||
+    { echo 'Published Lambda version CodeSha256 does not match pinned artifact SHA-256' >&2; exit 1; }
+  expected_version=$(jq -er '.Version | strings | select(test("^[0-9]+$"))' <<<"$pub_json")
+  [[ "$expected_version" != "$previous_version" ]] ||
+    { echo 'Expected a new published Lambda version' >&2; exit 1; }
+
+  aws lambda update-alias --function-name "$fn" --name live --function-version "$expected_version" >/dev/null
 fi
-[[ "$(stack)" == "$outputs" && "$observed" == "$expected" ]] ||
-  { echo 'Stack changed or ECS did not retain the requested task revision' >&2; exit 1; }
+
+[[ "$(stack)" == "$outputs" && "$(live_alias_version)" == "$expected_version" ]] ||
+  { echo 'Stack changed or Lambda alias did not retain the requested version' >&2; exit 1; }
 curl -fsS "$url/healthz" | grep -qx ok
 curl -fsS "$url/v1/cli/version" | jq -e --arg sha "$GITHUB_SHA" --arg min "$MIN_CLI_VERSION" \
   '.revision==$sha and (.min // "")==$min and .sealed==true'

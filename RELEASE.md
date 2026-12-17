@@ -136,14 +136,16 @@ on both platforms before promotion. Offline tests cannot prove store acceptance.
    iOS first, no spaces. Dispatch on green main. Both downloadable versions,
    builds and GitHub source receipts must match. Until then the relay and
    CLI stay held and the website advertises only the verified iOS listing.
-4. Keep hosts quiet for the single-task restarts. Delivery requires two
-   consistent zero-active counts before each ECS update. It verifies
-   table identity, ECS and HTTPS revision. The bridge accepts supported 0.1.x
-   requests through 0.1.4. Before signing, CI exercises the public readers
-   against the effective relay source. Delivery checks prior and new Mac
-   signatures and notarization, verifies archive provenance, waits for the
-   tap PR merge and tests the installed Formula before setting Latest.
-   Activation raises the minimum to 0.2.0 and checks HTTP 426. The next
+4. Serverless relay deployments are stateless and atomic: `delivery/relay.sh`
+   builds a deterministic ARM64 Linux `bootstrap` zip, uploads it to
+   `RelayArtifactBucket`, updates `RelayFunction`, publishes an immutable Lambda
+   version, and atomically flips the `live` alias. It verifies `RelayTable`,
+   `RelayBlobBucket`, Lambda configuration, and `https://api.agent-access.dev`
+   revision and CLI minimum. Before signing, CI exercises the serverless wire
+   contract and published serverless readers against the relay. Delivery checks
+   prior and new Mac signatures and notarization, verifies archive provenance,
+   waits for the tap PR merge and tests the installed Formula before setting
+   Latest. Activation raises the minimum to 0.2.0 and checks HTTP 426. The next
    reconciliation enables native Mac availability on Pages.
 5. With authorization, run `make verify-release` on the upgraded Mac with
    `MAC_APP` and `APPLE_TEAM_ID` set. Test each host, denial with and without
@@ -152,41 +154,89 @@ on both platforms before promotion. Offline tests cannot prove store acceptance.
 
 ## Relay setup and infrastructure changes
 
-In us-east-1 create the private, immutable `agent-access-relay` ECR repository.
-Grant the existing ECS execution role pull on it and retain current and rollback
-images. Scope the delivery role to its own GetRole, DescribeStacks on
-`AgentAccessStack`, base-table Scan with `dynamodb:Select=COUNT`, [ECR push](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-push-iam.html)
-on this repository, DescribeTaskDefinition, [RegisterTaskDefinition](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ecs.html)
-on the relay family ARN with revision wildcard, and DescribeServices and
-UpdateService on the one service. Restrict `ecs:task-definition` to that
-family on updates. Only pass the existing task
-and execution roles to `ecs-tasks.amazonaws.com`. Limit regional wildcard
-reads and registry login to us-east-1. No bootstrap roles, shared asset writes
-or CloudFormation writes. Stack updates can reuse an administrator service
-role. Review all workflow and image inputs as production code with access to
-relay data and injected secrets.
+Phase 1 deploys the serverless Go Lambda relay additively alongside the existing
+ECS service in `AgentAccessStack`:
+- Serverless endpoints: `https://api.agent-access.dev` (API Gateway HTTP API)
+  and `wss://ws.agent-access.dev` (API Gateway WebSocket API), sharing a single
+  ACM certificate (`ServerlessAcmCertificateArn`).
+- Existing `RelayTable` keeps its original logical ID (zero table replacement);
+  the serverless relay stamps `relay_mode="serverless"` on its `REQ#<id>/META`
+  rows and isolates its active-request pointers under `SACTREQ#` so existing
+  ECS (`relay.agent-access.dev`) stays undisturbed during Apple App Review
+  overlap.
+- Legacy ECS and serverless Lambda have separate CDK pins so updating Lambda
+  revisions or raising the serverless `MIN_CLI_VERSION` floor never restarts or
+  alters the legacy ECS task:
+  - Legacy ECS pins: `RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`,
+    `ECS_MIN_CLI_VERSION`, `ACM_CERTIFICATE_ARN`.
+  - Serverless Lambda pins: `RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`,
+    `RELEASE_REVISION`, `MIN_CLI_VERSION`, `SERVERLESS_ACM_CERTIFICATE_ARN`.
+- Scope the delivery OIDC role to its own `iam:GetRole`,
+  `cloudformation:DescribeStacks` on `AgentAccessStack`, `s3:PutObject` on
+  `RelayArtifactBucket` (`releases/*`), and `lambda:GetAlias`,
+  `lambda:GetFunctionConfiguration`, `lambda:UpdateFunctionCode`,
+  `lambda:UpdateFunctionConfiguration`, `lambda:PublishVersion`, and
+  `lambda:UpdateAlias` on `RelayFunction` in `us-east-1`. No bootstrap roles,
+  shared asset writes or CloudFormation writes. Review all workflow and Lambda
+  artifact inputs as production code with access to relay data and SSM secrets.
+
+### First serverless deployment (bootstrap sequence)
+
+Because `RelayArtifactBucket` and `RelayFunction` live in the same stack and
+`RelayFunction` validates `CodeSha256` against the pinned S3 object at creation,
+perform the initial Phase 1 deployment in three operator steps while Delivery is
+paused:
+
+1. **Stage S3 buckets (no ECS or `RelayTable` changes):** Synthesize and deploy
+   with `RELAY_BOOTSTRAP_BUCKETS_ONLY=1` alongside the live legacy ECS pins
+   (`RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`, `ECS_MIN_CLI_VERSION`,
+   `ACM_CERTIFICATE_ARN`). Confirm the change set only adds `RelayArtifactBucket`
+   and `RelayBlobBucket`, then record the `RelayArtifactBucketName` stack output.
+2. **Build and upload the initial pinned Lambda zip:** From the reviewed `main`
+   commit, run `./delivery/package-lambda.sh HEAD bin/relay-lambda.zip`. Note
+   the printed `RELEASE_REVISION`, `RELAY_ARTIFACT_KEY`, and
+   `RELAY_ARTIFACT_SHA256`, then upload the zip:
+   `aws s3 cp bin/relay-lambda.zip "s3://<RelayArtifactBucketName>/<RELAY_ARTIFACT_KEY>"`.
+3. **Create the serverless relay stack and DNS records:** Deploy `AgentAccessStack`
+   without `RELAY_BOOTSTRAP_BUCKETS_ONLY`, pinning both the legacy ECS vars
+   (unchanged) and the serverless vars from step 2 (`RELAY_ARTIFACT_KEY`,
+   `RELAY_ARTIFACT_SHA256`, `RELEASE_REVISION`, `MIN_CLI_VERSION`,
+   `SERVERLESS_ACM_CERTIFICATE_ARN`). Point Cloudflare CNAME records for
+   `api.agent-access.dev` and `ws.agent-access.dev` to
+   `ServerlessHttpApiCustomDomainTarget` and
+   `ServerlessWebSocketApiCustomDomainTarget`, then verify
+   `https://api.agent-access.dev/healthz` and `/v1/cli/version`.
 
 Web and TestFlight can run with `DELIVERY_ENABLED=true` while relay setup
 is pending. Keep `FIRST_READERS` unset until the first activation prerequisites
-are met. Verify the existing single-task service, role grants, ECR, ACM, SSM
-references and table recovery. Leave the running 0.1.4 task in place for the
-bridge. Only after verification set repository variable `VERIFIED_INFRA_TREE`
-to the output of `git rev-parse HEAD:infra` on the reviewed main checkout.
+are met. Verify `RelayFunction`, `RelayLiveAlias`, `RelayArtifactBucket`,
+`RelayBlobBucket`, `ServerlessHttpApi`, `ServerlessWebSocketApi`, `TimerMachine`,
+SSM references, and `RelayTable` PITR recovery. Only after verification set
+repository variables `VERIFIED_INFRA_TREE` to `git rev-parse HEAD:infra` and
+`BOOTSTRAP_RELAY_REVISION` to `git rev-parse HEAD` (the exact reviewed `main`
+commit deployed in step 3) on the reviewed main checkout. Delivery validates
+`BOOTSTRAP_RELAY_REVISION` as an ancestor of `main` and accepts it only before
+the first `delivery/relay/*` receipt exists, so `main` can advance during App
+Review without blocking the first automated serverless deployment or weakening
+unknown-revision rejection afterwards (unset `BOOTSTRAP_RELAY_REVISION` after
+first activation).
 
 Relay, CLI publication and activation each require that baseline, even if a
 prior job was skipped. Only `infra/test/` is excluded from comparison. Mixed
 code and infrastructure changes stay held until the infrastructure is verified.
 
 For later infrastructure changes pause Delivery and wait for runs to finish.
-Apply changes separately as an operator. Pin the current service task’s
-`RELAY_IMAGE_DIGEST` (sha256 digest), `RELEASE_REVISION` and `MIN_CLI_VERSION`
-(explicitly empty only during the bridge) and the HTTPS listener’s
-`ACM_CERTIFICATE_ARN` at CDK synth. Review the change set for service resets
-and table replacement. Drain before restarts. CDK [retains replaced task
-definitions](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-updatereplacepolicy.html)
-for rollback. Verify actual roles, task, table, HTTPS revision and floor
-after applying. Only then update the tree variable and resume. Infrastructure
-alone needs no relay code receipt.
+Apply changes separately as an operator. Pin the live Lambda artifact's
+`RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`, `RELEASE_REVISION`,
+`MIN_CLI_VERSION`, and `SERVERLESS_ACM_CERTIFICATE_ARN` alongside the separate
+legacy ECS pins (`RELAY_IMAGE_DIGEST`, `ECS_RELEASE_REVISION`,
+`ECS_MIN_CLI_VERSION`, `ACM_CERTIFICATE_ARN`) at CDK synth. Review the change
+set to confirm `RelayTable` and legacy ECS are untouched. Both CDK and
+`delivery/relay.sh` enforce the pinned zip SHA-256 via `CodeSha256` on
+`PublishVersion` and retain published Lambda versions for instant rollback.
+Verify actual roles, `live` alias version, table, `https://api.agent-access.dev`
+revision, and CLI floor after applying. Only then update `VERIFIED_INFRA_TREE`
+and resume. Infrastructure alone needs no relay code receipt.
 
 ## Routine delivery and recovery
 
@@ -222,8 +272,10 @@ On failure disable delivery. Inspect provider state and `delivery/` tags for
 upload reservations, IOS and MAC_OS qualification, public readers, relay,
 formula, activated and web or web-store. Reconcile ambiguous uploads, drafts
 or pending PRs before retrying. Never move tags or replace published assets.
-Restore the last verified Pages deployment or the immediately preceding
-verified ECS revision, preserving the CLI minimum and sealed request support.
+Restore the last verified Pages deployment or roll back the Lambda `live` alias
+to the immediately preceding verified version
+(`aws lambda update-alias --function-name <RelayFunctionName> --name live --function-version <prev>`),
+preserving the CLI minimum and sealed request support.
 Keep both readers. Leave relay receipts intact and merge a relay fix on main.
 Only a new relay deployment can roll forward from the previous verified
 revision. Unknown live revisions block deployment. The CLI stays held until

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -34,14 +35,30 @@ const (
 )
 
 var (
-	completedConfirmTimeout       = 3 * time.Second
-	hostWSKeepaliveInterval       = 30 * time.Second
-	hostWSPingTimeout             = 10 * time.Second
-	hostWSMaxMissedPings          = 3
-	urlWrapIdleFlushDelay         = 150 * time.Millisecond
-	helperLogMaxBytes       int64 = 512 * 1024
-	helperLogMu             sync.Mutex
+	completedConfirmTimeout              = 3 * time.Second
+	hostWSJoinTimeout                    = 10 * time.Second
+	hostWSKeepaliveInterval              = 5 * time.Minute
+	hostWSPingTimeout                    = 15 * time.Second
+	hostWSProactiveReconnect             = 105 * time.Minute
+	hostWSProactiveReconnectJitter       = 2 * time.Minute
+	ptyCoalesceMaxBytes                  = 16 * 1024
+	ptyCoalesceMaxDelay                  = 25 * time.Millisecond
+	urlWrapIdleFlushDelay                = 150 * time.Millisecond
+	helperLogMaxBytes              int64 = 512 * 1024
+	helperLogMu                    sync.Mutex
 )
+
+type socketClosedError struct {
+	Reason pb.SocketCloseReason
+	Detail string
+}
+
+func (e *socketClosedError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("socket closed (%s): %s", e.Reason.String(), e.Detail)
+	}
+	return fmt.Sprintf("socket closed (%s)", e.Reason.String())
+}
 
 func resolveHostWSKeepaliveConfig() (time.Duration, time.Duration, error) {
 	interval := hostWSKeepaliveInterval
@@ -77,6 +94,19 @@ func safeHelperErrorCode(err error) string {
 	if errors.As(err, &cliErr) && cliErr.Code != "" {
 		return cliErr.Code
 	}
+	var scErr *socketClosedError
+	if errors.As(err, &scErr) {
+		switch scErr.Reason {
+		case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL:
+			return "socket_closed_request_terminal"
+		case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+			return "socket_closed_replaced"
+		case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+			return "socket_closed_attempt_aborted"
+		default:
+			return "socket_closed"
+		}
+	}
 	var closeErr websocket.CloseError
 	if errors.As(err, &closeErr) {
 		return fmt.Sprintf("ws_close_%d", closeErr.Code)
@@ -86,6 +116,12 @@ func safeHelperErrorCode(err error) string {
 	}
 	if errors.Is(err, errConflict) {
 		return "conflict"
+	}
+	if errors.Is(err, errReorderWindowExceeded) {
+		return "reorder_window_exceeded"
+	}
+	if errors.Is(err, errReorderGapTimeout) {
+		return "reorder_gap_timeout"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "context_canceled"
@@ -245,6 +281,91 @@ func SpawnDetachedHelper(requestID string) error {
 	return cmd.Process.Release()
 }
 
+type hostSocket struct {
+	conn       *websocket.Conn
+	hostNonce  []byte
+	gen        uint64
+	writeMu    sync.Mutex
+	pongCh     chan struct{}
+	superseded atomic.Bool
+}
+
+func (hs *hostSocket) sendSocketFrame(ctx context.Context, frame *pb.RelaySocketFrame) error {
+	hs.writeMu.Lock()
+	defer hs.writeMu.Unlock()
+	return writeSocketFrame(ctx, hs.conn, frame)
+}
+
+func (hs *hostSocket) closeNormal() {
+	_ = hs.conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func randomJitter(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return time.Duration(binary.LittleEndian.Uint64(b[:]) % uint64(max))
+}
+
+func dialAndJoinHostSession(ctx context.Context, client *Client, requestID string, gen uint64) (*hostSocket, error) {
+	hostNonce := make([]byte, protocol.SessionNonceSize)
+	if _, err := rand.Read(hostNonce); err != nil {
+		return nil, fmt.Errorf("generate host nonce: %w", err)
+	}
+	conn, err := client.DialHostSession(ctx, requestID)
+	if err != nil {
+		return nil, err
+	}
+
+	joinCtx, cancelJoin := context.WithTimeout(ctx, hostWSJoinTimeout)
+	defer cancelJoin()
+
+	if err := writeSocketFrame(joinCtx, conn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_HostSessionJoin{
+			HostSessionJoin: &pb.HostSessionJoin{HostNonce: hostNonce},
+		},
+	}); err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("send HostSessionJoin: %w", err)
+	}
+
+	for {
+		msgType, raw, err := conn.Read(joinCtx)
+		if err != nil {
+			_ = conn.CloseNow()
+			return nil, fmt.Errorf("wait for HostSessionJoined: %w", err)
+		}
+		if msgType != websocket.MessageText {
+			continue
+		}
+		if isGatewayJSONPayload(raw) {
+			logHelperEvent(requestID, "ws_gateway_json_ignored", nil)
+			continue
+		}
+		frame, err := protocol.DecodeRelaySocketFrame(raw)
+		if err != nil {
+			logHelperEvent(requestID, "invalid_socket_frame", err)
+			continue
+		}
+		switch k := frame.Kind.(type) {
+		case *pb.RelaySocketFrame_HostSessionJoined:
+			return &hostSocket{
+				conn:      conn,
+				hostNonce: hostNonce,
+				gen:       gen,
+				pongCh:    make(chan struct{}, 1),
+			}, nil
+		case *pb.RelaySocketFrame_SocketClosed:
+			_ = conn.Close(websocket.StatusNormalClosure, "")
+			return nil, &socketClosedError{Reason: k.SocketClosed.Reason, Detail: k.SocketClosed.Detail}
+		}
+	}
+}
+
 // RunHelper connects the requesting host to the relay for a single request ID,
 // waits for an authenticated StartCommand frame, executes the requested command
 // inside a PTY with URL capture and loopback replay, and exits once the request
@@ -266,7 +387,7 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 		return err
 	}
 
-	rec, err := client.GetRequest(ctx, requestID, 0)
+	rec, err := client.GetRequest(ctx, requestID)
 	if err != nil {
 		if errors.Is(err, protocol.ErrExpired) {
 			return nil
@@ -297,103 +418,110 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 	defer cancelHelper()
 
 	var highestAttempt uint32
+	var nextGen atomic.Uint64
+	var preJoined *hostSocket
 	backoff := 250 * time.Millisecond
 
 	for {
 		if ctx.Err() != nil {
+			if preJoined != nil {
+				preJoined.closeNormal()
+			}
 			logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
 			return ctx.Err()
 		}
 		if helperCtx.Err() != nil || time.Now().Unix() >= rec.ExpiresAt {
+			if preJoined != nil {
+				preJoined.closeNormal()
+			}
 			logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
 			return nil
 		}
-		cur, err := client.GetRequest(helperCtx, requestID, 0)
-		if err != nil {
-			if ctx.Err() != nil {
-				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
-				return ctx.Err()
+
+		hs := preJoined
+		preJoined = nil
+		if hs == nil {
+			cur, err := client.GetRequest(helperCtx, requestID)
+			if err != nil {
+				if ctx.Err() != nil {
+					logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
+					return ctx.Err()
+				}
+				if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= rec.ExpiresAt {
+					logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
+					return nil
+				}
+				var cliErr *CLIError
+				if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
+					logHelperEvent(requestID, "get_request_terminal_error", err)
+					return err
+				}
+				logHelperEvent(requestID, "get_request_retry", err)
+				if !sleepUntilRetry(ctx, helperCtx, rec.ExpiresAt, &backoff) {
+					if ctx.Err() != nil {
+						logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
+						return ctx.Err()
+					}
+					logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
+					return nil
+				}
+				continue
 			}
-			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= rec.ExpiresAt {
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
+			if protocol.IsTerminalState(cur.State) || time.Now().Unix() >= cur.ExpiresAt {
+				logHelperEventFields(requestID, "helper_exited", nil, "reason=terminal_state", "state="+protocol.FormatRequestState(cur.State))
 				return nil
 			}
-			var cliErr *CLIError
-			if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
-				logHelperEvent(requestID, "get_request_terminal_error", err)
-				return err
-			}
-			logHelperEvent(requestID, "get_request_retry", err)
-			sleep := backoff
-			if untilExpiry := time.Until(time.Unix(rec.ExpiresAt, 0)); untilExpiry <= 0 {
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
-				return nil
-			} else if untilExpiry < sleep {
-				sleep = untilExpiry
-			}
-			select {
-			case <-ctx.Done():
-				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
-				return ctx.Err()
-			case <-helperCtx.Done():
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
-				return nil
-			case <-time.After(sleep):
-				if backoff < 5*time.Second {
-					backoff *= 2
+
+			gen := nextGen.Add(1)
+			hs, err = dialAndJoinHostSession(helperCtx, client, requestID, gen)
+			if err != nil {
+				if ctx.Err() != nil {
+					logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
+					return ctx.Err()
+				}
+				if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= cur.ExpiresAt {
+					logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
+					return nil
+				}
+				var scErr *socketClosedError
+				if errors.As(err, &scErr) {
+					if scErr.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+						logHelperEventFields(requestID, "helper_exited", err, "reason=ws_terminal")
+						return nil
+					}
+					if scErr.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
+						logHelperEventFields(requestID, "session_replaced", err)
+						return nil
+					}
+				}
+				var cliErr *CLIError
+				if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
+					logHelperEvent(requestID, "dial_host_session_terminal_error", err)
+					return err
+				}
+				logHelperEvent(requestID, "dial_host_session_retry", err)
+				if !sleepUntilRetry(ctx, helperCtx, cur.ExpiresAt, &backoff) {
+					if ctx.Err() != nil {
+						logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
+						return ctx.Err()
+					}
+					logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
+					return nil
 				}
 				continue
 			}
 		}
-		if protocol.IsTerminalState(cur.State) || time.Now().Unix() >= cur.ExpiresAt {
-			logHelperEventFields(requestID, "helper_exited", nil, "reason=terminal_state", "state="+protocol.FormatRequestState(cur.State))
-			return nil
-		}
 
-		hostNonce := make([]byte, protocol.SessionNonceSize)
-		if _, err := rand.Read(hostNonce); err != nil {
-			return fmt.Errorf("generate host nonce: %w", err)
-		}
-
-		conn, err := client.DialHostSession(helperCtx, requestID, hostNonce)
-		if err != nil {
-			if ctx.Err() != nil {
-				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
-				return ctx.Err()
-			}
-			if helperCtx.Err() != nil || errors.Is(err, protocol.ErrExpired) || time.Now().Unix() >= cur.ExpiresAt {
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
-				return nil
-			}
-			logHelperEvent(requestID, "dial_host_session_retry", err)
-			sleep := backoff
-			if untilExpiry := time.Until(time.Unix(cur.ExpiresAt, 0)); untilExpiry <= 0 {
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
-				return nil
-			} else if untilExpiry < sleep {
-				sleep = untilExpiry
-			}
-			select {
-			case <-ctx.Done():
-				logHelperEventFields(requestID, "helper_exited", ctx.Err(), "reason=canceled")
-				return ctx.Err()
-			case <-helperCtx.Done():
-				logHelperEventFields(requestID, "helper_exited", nil, "reason=expired")
-				return nil
-			case <-time.After(sleep):
-				if backoff < 5*time.Second {
-					backoff *= 2
-				}
-				continue
-			}
-		}
 		connStart := time.Now()
 		attemptBefore := highestAttempt
-		logHelperEventFields(requestID, "ws_connected", nil, fmt.Sprintf("highest_attempt=%d", highestAttempt))
-		done, err := serveHostConnection(helperCtx, conn, client, hostKey, requestID, hostNonce, payload.Command, &highestAttempt, keepaliveInterval, keepaliveTimeout)
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		logHelperEventFields(requestID, "ws_connected", nil, fmt.Sprintf("highest_attempt=%d", highestAttempt), fmt.Sprintf("gen=%d", hs.gen))
+		done, replacement, serveErr := serveHostConnection(helperCtx, hs, &nextGen, client, hostKey, requestID, payload.Command, &highestAttempt, keepaliveInterval, keepaliveTimeout)
+		hs.closeNormal()
 		connDurationMs := time.Since(connStart).Milliseconds()
 		if done {
+			if replacement != nil {
+				replacement.closeNormal()
+			}
 			logHelperEventFields(requestID, "helper_exited", nil,
 				"reason=completed",
 				fmt.Sprintf("duration_ms=%d", connDurationMs),
@@ -401,56 +529,75 @@ func RunHelper(ctx context.Context, cfg *HostConfig, requestID string) error {
 			)
 			return nil
 		}
+		if replacement != nil {
+			// Seamless same-process proactive 105-min reconnect; switch immediately.
+			backoff = 250 * time.Millisecond
+			preJoined = replacement
+			logHelperEventFields(requestID, "ws_proactive_reconnected", nil,
+				fmt.Sprintf("duration_ms=%d", connDurationMs),
+				fmt.Sprintf("old_gen=%d", hs.gen),
+				fmt.Sprintf("new_gen=%d", replacement.gen),
+			)
+			continue
+		}
 		if time.Since(connStart) >= 5*time.Second || highestAttempt > attemptBefore {
 			backoff = 250 * time.Millisecond
 		}
-		fastReconnect := false
-		if err != nil {
-			var closeErr websocket.CloseError
-			if errors.As(err, &closeErr) {
-				switch closeErr.Code {
-				case protocol.CloseCodeRequestTerminal:
-					logHelperEventFields(requestID, "helper_exited", err, "reason=ws_terminal", fmt.Sprintf("duration_ms=%d", connDurationMs))
+		if serveErr != nil {
+			var scErr *socketClosedError
+			if errors.As(serveErr, &scErr) {
+				switch scErr.Reason {
+				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL:
+					logHelperEventFields(requestID, "helper_exited", serveErr, "reason=ws_terminal", fmt.Sprintf("duration_ms=%d", connDurationMs))
 					return nil
-				case protocol.CloseCodeReplaced:
-					logHelperEventFields(requestID, "session_replaced", err, fmt.Sprintf("duration_ms=%d", connDurationMs))
+				case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+					logHelperEventFields(requestID, "session_replaced", serveErr, fmt.Sprintf("duration_ms=%d", connDurationMs))
 					return nil
-				case protocol.CloseCodeAttemptAborted:
-					logHelperEventFields(requestID, "attempt_aborted", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
-					fastReconnect = true
 				default:
-					logHelperEventFields(requestID, "host_session_closed", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
+					logHelperEventFields(requestID, "host_session_closed", serveErr, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 				}
 			} else {
-				logHelperEventFields(requestID, "host_session_error", err, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
+				logHelperEventFields(requestID, "host_session_error", serveErr, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 			}
 		} else {
 			logHelperEventFields(requestID, "ws_disconnected", nil, fmt.Sprintf("duration_ms=%d", connDurationMs), fmt.Sprintf("attempt=%d", highestAttempt))
 		}
-		if !fastReconnect {
-			sleep := backoff
-			if untilExpiry := time.Until(time.Unix(cur.ExpiresAt, 0)); untilExpiry <= 0 {
-				return nil
-			} else if untilExpiry < sleep {
-				sleep = untilExpiry
-			}
-			select {
-			case <-ctx.Done():
+		if !sleepUntilRetry(ctx, helperCtx, rec.ExpiresAt, &backoff) {
+			if ctx.Err() != nil {
 				return ctx.Err()
-			case <-helperCtx.Done():
-				return nil
-			case <-time.After(sleep):
-				if backoff < 5*time.Second {
-					backoff *= 2
-				}
 			}
+			return nil
 		}
 	}
 }
 
+func sleepUntilRetry(ctx, helperCtx context.Context, expiresAt int64, backoff *time.Duration) bool {
+	sleep := *backoff
+	untilExpiry := time.Until(time.Unix(expiresAt, 0))
+	if untilExpiry <= 0 {
+		return false
+	}
+	if untilExpiry < sleep {
+		sleep = untilExpiry
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-helperCtx.Done():
+		return false
+	case <-time.After(sleep):
+		if *backoff < 5*time.Second {
+			*backoff *= 2
+		}
+		return true
+	}
+}
+
 type wsReadItem struct {
-	wf  *pb.WireFrame
-	err error
+	attempt uint32
+	entry   ReorderEntry
+	closed  *pb.SocketClosed
+	err     error
 }
 
 type loopbackTarget struct {
@@ -572,55 +719,137 @@ func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
 	return errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
 }
 
-func confirmCompletedWithRelay(ctx context.Context, client *Client, requestID string) bool {
-	if client == nil {
-		return false
+const maxCommandExitedRetries = 3
+
+func sendAndConfirmCommandExited(
+	connCtx context.Context,
+	hs *hostSocket,
+	client *Client,
+	sessCipher *e2ee.SessionCipher,
+	requestID string,
+	attempt uint32,
+	exitCode int32,
+	errMsg string,
+	outcome pb.CommandOutcome,
+) (completed bool, connErr error) {
+	wf, err := sessCipher.Seal(&pb.SessionFrame{
+		Payload: &pb.SessionFrame_CommandExited{
+			CommandExited: &pb.CommandExited{
+				ExitCode:     exitCode,
+				ErrorMessage: errMsg,
+			},
+		},
+	}, outcome)
+	if err != nil {
+		return false, err
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, completedConfirmTimeout)
+	sockFrame := &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+	}
+	writeExit := func() error {
+		wCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
+		defer cancel()
+		return hs.sendSocketFrame(wCtx, sockFrame)
+	}
+	if err := writeExit(); err != nil {
+		logHelperEvent(requestID, "send_command_exited_failed", err)
+		return false, err
+	}
+	if client == nil {
+		return false, nil
+	}
+
+	pollCtx, cancel := context.WithTimeout(connCtx, completedConfirmTimeout)
 	defer cancel()
 
+	retryInterval := completedConfirmTimeout / (maxCommandExitedRetries + 1)
+	if retryInterval < 50*time.Millisecond {
+		retryInterval = 50 * time.Millisecond
+	}
+	if retryInterval > 500*time.Millisecond {
+		retryInterval = 500 * time.Millisecond
+	}
+	pollInterval := 50 * time.Millisecond
+	if completedConfirmTimeout < 200*time.Millisecond {
+		pollInterval = 20 * time.Millisecond
+	}
+
+	lastSendAt := time.Now()
+	retriesSent := 0
+	var lastObserved *pb.AuthRequestRecord
+
 	for {
-		cur, err := client.GetRequest(pollCtx, requestID, 0)
-		if err == nil {
-			if cur.State == pb.RequestState_REQUEST_STATE_COMPLETED || protocol.IsTerminalState(cur.State) {
-				return true
+		cur, err := client.GetRequest(pollCtx, requestID)
+		switch {
+		case err == nil:
+			lastObserved = cur
+			if protocol.IsTerminalState(cur.State) {
+				return true, nil
 			}
-		} else if errors.Is(err, protocol.ErrExpired) {
-			return true
-		} else {
+			if outcome == pb.CommandOutcome_COMMAND_OUTCOME_FAILED {
+				if cur.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || cur.Attempt != attempt {
+					return false, nil
+				}
+			}
+			if cur.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS &&
+				cur.Attempt == attempt &&
+				retriesSent < maxCommandExitedRetries &&
+				time.Since(lastSendAt) >= retryInterval {
+				retriesSent++
+				lastSendAt = time.Now()
+				logHelperEventFields(requestID, "command_exited_retry", nil,
+					fmt.Sprintf("attempt=%d", attempt),
+					fmt.Sprintf("retry=%d", retriesSent),
+					fmt.Sprintf("outcome=%v", outcome),
+				)
+				if writeErr := writeExit(); writeErr != nil {
+					logHelperEvent(requestID, "send_command_exited_failed", writeErr)
+					return false, writeErr
+				}
+			}
+		case errors.Is(err, protocol.ErrExpired):
+			return true, nil
+		default:
 			var cliErr *CLIError
 			if errors.As(err, &cliErr) && (cliErr.Code == ErrCodeNotFound || cliErr.Code == ErrCodeNotPaired) {
-				return false
+				return false, err
 			}
 		}
+
 		select {
+		case <-connCtx.Done():
+			return false, connCtx.Err()
 		case <-pollCtx.Done():
-			return false
-		case <-time.After(50 * time.Millisecond):
+			if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
+				logHelperEventFields(requestID, "completion_not_confirmed", nil, fmt.Sprintf("attempt=%d", attempt))
+			} else {
+				logHelperEventFields(requestID, "failed_exit_not_confirmed", nil, fmt.Sprintf("attempt=%d", attempt))
+			}
+			// If the relay still holds this attempt IN_PROGRESS (or status could not be
+			// verified at all), disconnect so $disconnect / reconnect HostSessionJoin
+			// releases the attempt lock instead of stranding the app on a dead attempt.
+			if lastObserved == nil ||
+				(lastObserved.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && lastObserved.Attempt == attempt) {
+				return false, fmt.Errorf("command exited (%v) for attempt %d not confirmed on relay; disconnecting to release attempt", outcome, attempt)
+			}
+			return false, nil
+		case <-time.After(pollInterval):
 		}
 	}
 }
 
-func startHostWSKeepalive(parentCtx context.Context, conn *websocket.Conn, interval, pingTimeout time.Duration) func() {
-	return startHostWSKeepaliveWithLogging(parentCtx, conn, "", interval, pingTimeout, hostWSMaxMissedPings)
-}
-
-func startHostWSKeepaliveWithLogging(
+func startHostSocketKeepalive(
 	parentCtx context.Context,
-	conn *websocket.Conn,
+	hs *hostSocket,
 	requestID string,
 	interval time.Duration,
 	pingTimeout time.Duration,
-	maxMissed int,
 ) func() {
 	if interval <= 0 {
 		return func() {}
 	}
 	if pingTimeout <= 0 {
-		pingTimeout = 10 * time.Second
-	}
-	if maxMissed <= 0 {
-		maxMissed = 3
+		pingTimeout = 15 * time.Second
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
@@ -628,45 +857,52 @@ func startHostWSKeepaliveWithLogging(
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		missed := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// Drain any stale buffered pong before sending the new ping.
+				select {
+				case <-hs.pongCh:
+				default:
+				}
 				pingStart := time.Now()
-				pCtx, pCancel := context.WithTimeout(ctx, pingTimeout)
-				err := conn.Ping(pCtx)
-				pCancel()
-				if err == nil {
-					missed = 0
+				wCtx, wCancel := context.WithTimeout(ctx, pingTimeout)
+				err := hs.sendSocketFrame(wCtx, &pb.RelaySocketFrame{
+					Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}},
+				})
+				wCancel()
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if requestID != "" {
+						logHelperEvent(requestID, "ws_keepalive_failed", err)
+					}
+					_ = hs.conn.Close(websocket.StatusGoingAway, "keepalive ping write failed")
+					return
+				}
+
+				timer := time.NewTimer(pingTimeout)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-hs.pongCh:
+					timer.Stop()
 					if requestID != "" {
 						logHelperEventFields(requestID, "ws_ping_ok", nil,
 							fmt.Sprintf("rtt_ms=%d", time.Since(pingStart).Milliseconds()),
 						)
 					}
-					continue
-				}
-				if ctx.Err() != nil {
+				case <-timer.C:
+					if requestID != "" {
+						logHelperEvent(requestID, "ws_keepalive_failed", context.DeadlineExceeded)
+					}
+					_ = hs.conn.Close(websocket.StatusGoingAway, "keepalive ping timeout")
 					return
 				}
-				missed++
-				if errors.Is(err, context.DeadlineExceeded) && missed < maxMissed {
-					if requestID != "" {
-						logHelperEventFields(requestID, "ws_keepalive_timeout", err,
-							fmt.Sprintf("missed=%d", missed),
-							fmt.Sprintf("max_missed=%d", maxMissed),
-						)
-					}
-					continue
-				}
-				if requestID != "" {
-					logHelperEventFields(requestID, "ws_keepalive_failed", err,
-						fmt.Sprintf("missed=%d", missed),
-					)
-				}
-				_ = conn.Close(websocket.StatusGoingAway, "keepalive ping failed")
-				return
 			}
 		}
 	}()
@@ -731,7 +967,6 @@ func (r *ptyQueryResponder) Feed(chunk []byte) [][]byte {
 		if data[i+1] != '[' {
 			continue
 		}
-		// Find CSI final byte (0x40..0x7E).
 		end := -1
 		for j := i + 2; j < len(data); j++ {
 			b := data[j]
@@ -739,7 +974,6 @@ func (r *ptyQueryResponder) Feed(chunk []byte) [][]byte {
 				end = j
 				break
 			}
-			// Guard against malformed/non-CSI bytes.
 			if b < 0x20 || b > 0x3f {
 				end = -2
 				break
@@ -797,67 +1031,233 @@ func isBottomRightProbe(params string) bool {
 
 func serveHostConnection(
 	ctx context.Context,
-	conn *websocket.Conn,
+	hs *hostSocket,
+	nextGen *atomic.Uint64,
 	client *Client,
 	hostKey []byte,
 	requestID string,
-	hostNonce []byte,
 	command []string,
 	highestAttempt *uint32,
 	keepaliveInterval time.Duration,
 	keepaliveTimeout time.Duration,
-) (terminal bool, err error) {
-	if len(hostNonce) != protocol.SessionNonceSize {
-		return false, fmt.Errorf("host_nonce must be %d bytes, got %d", protocol.SessionNonceSize, len(hostNonce))
+) (terminal bool, replacement *hostSocket, err error) {
+	if len(hs.hostNonce) != protocol.SessionNonceSize {
+		return false, nil, fmt.Errorf("host_nonce must be %d bytes, got %d", protocol.SessionNonceSize, len(hs.hostNonce))
 	}
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
 
-	stopKeepalive := startHostWSKeepaliveWithLogging(connCtx, conn, requestID, keepaliveInterval, keepaliveTimeout, hostWSMaxMissedPings)
+	stopKeepalive := startHostSocketKeepalive(connCtx, hs, requestID, keepaliveInterval, keepaliveTimeout)
 	defer stopKeepalive()
 
-	// Single reader goroutine owns conn.Read so per-attempt cancellation never
+	proactiveDelay := hostWSProactiveReconnect + randomJitter(hostWSProactiveReconnectJitter)
+	var proactiveTimer *time.Timer
+	var proactiveCh <-chan time.Time
+	if hostWSProactiveReconnect > 0 && client != nil {
+		proactiveTimer = time.NewTimer(proactiveDelay)
+		defer proactiveTimer.Stop()
+		proactiveCh = proactiveTimer.C
+	}
+	proactiveDue := false
+
+	// Single reader goroutine owns hs.conn.Read so per-attempt cancellation never
 	// tears down a healthy WebSocket connection.
 	inbound := make(chan wsReadItem, 64)
 	go func() {
 		defer close(inbound)
 		for {
-			msgType, data, readErr := conn.Read(connCtx)
+			msgType, raw, readErr := hs.conn.Read(connCtx)
 			if readErr != nil {
 				inbound <- wsReadItem{err: readErr}
 				return
 			}
-			if msgType != websocket.MessageBinary {
+			if msgType != websocket.MessageText {
 				continue
 			}
-			var wf pb.WireFrame
-			if err := protocol.UnmarshalStrict(data, &wf, protocol.ValidateWireFrame); err != nil {
-				logHelperEvent(requestID, "invalid_wire_frame", err)
+			if isGatewayJSONPayload(raw) {
+				logHelperEvent(requestID, "ws_gateway_json_ignored", nil)
 				continue
 			}
-			if wf.RequestId != requestID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+			frame, decErr := protocol.DecodeRelaySocketFrame(raw)
+			if decErr != nil {
+				logHelperEvent(requestID, "invalid_socket_frame", decErr)
 				continue
 			}
-			inbound <- wsReadItem{wf: &wf}
+			switch k := frame.Kind.(type) {
+			case *pb.RelaySocketFrame_SocketPong:
+				select {
+				case hs.pongCh <- struct{}{}:
+				default:
+				}
+			case *pb.RelaySocketFrame_SocketClosed:
+				if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED && hs.superseded.Load() {
+					// Superseded by same-process proactive reconnect; ignore.
+					return
+				}
+				inbound <- wsReadItem{closed: k.SocketClosed}
+				if k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL ||
+					k.SocketClosed.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
+					return
+				}
+			case *pb.RelaySocketFrame_WireFrame:
+				wf := k.WireFrame
+				if wf.RequestId != requestID || wf.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+					continue
+				}
+				inbound <- wsReadItem{attempt: wf.Attempt, entry: ReorderEntry{WireFrame: wf}}
+			case *pb.RelaySocketFrame_WireFrameBlobRef:
+				ref := k.WireFrameBlobRef
+				if ref.RequestId != requestID || ref.Direction != pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST {
+					continue
+				}
+				inbound <- wsReadItem{attempt: ref.Attempt, entry: ReorderEntry{BlobRef: ref}}
+			}
 		}
 	}()
 
-	for item := range inbound {
-		if item.err != nil {
-			return false, item.err
+	tryProactiveSwap := func() (*hostSocket, bool, error) {
+		if client == nil || nextGen == nil {
+			return nil, false, nil
 		}
-		wf := item.wf
-		if wf.Attempt <= *highestAttempt {
-			// Reject attempt replay so AES-GCM nonces/keys can never be reused.
+		hs.superseded.Store(true)
+		newGen := nextGen.Add(1)
+		newHS, swapErr := dialAndJoinHostSession(connCtx, client, requestID, newGen)
+		if swapErr == nil {
+			return newHS, false, nil
+		}
+		hs.superseded.Store(false)
+		var scErr *socketClosedError
+		if errors.As(swapErr, &scErr) && scErr.Reason == pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+			return nil, true, nil
+		}
+		logHelperEvent(requestID, "ws_proactive_reconnect_retry", swapErr)
+		return nil, false, swapErr
+	}
+
+	preCipherBufs := make(map[uint32]*SessionReorderBuffer)
+	var pendingItems []wsReadItem
+	gapSweep := time.NewTicker(250 * time.Millisecond)
+	defer gapSweep.Stop()
+
+	// Retire attempts monotonically, keeping any buffered frames for newer attempts.
+	retireThrough := func(attempt uint32) {
+		*highestAttempt = max(*highestAttempt, attempt)
+		for att := range preCipherBufs {
+			if att <= attempt {
+				delete(preCipherBufs, att)
+			}
+		}
+	}
+	abortPreCipherAttempt := func(att uint32, event string, cause error) (bool, *hostSocket, error) {
+		logHelperEventFields(requestID, event, cause, fmt.Sprintf("attempt=%d", att))
+		retireThrough(att)
+		return false, nil, fmt.Errorf("abort attempt %d (%s): %w", att, event, cause)
+	}
+
+	for {
+		if proactiveDue && len(preCipherBufs) == 0 && len(pendingItems) == 0 {
+			newHS, isTerm, swapErr := tryProactiveSwap()
+			if isTerm {
+				return true, nil, nil
+			}
+			if newHS != nil {
+				return false, newHS, nil
+			}
+			if swapErr != nil {
+				// Retry proactive swap after a short delay while keeping active socket alive.
+				proactiveDue = false
+				if proactiveTimer != nil {
+					proactiveTimer.Reset(30 * time.Second)
+				}
+			}
+		}
+
+		var item wsReadItem
+		if len(pendingItems) > 0 {
+			item = pendingItems[0]
+			pendingItems = pendingItems[1:]
+		} else {
+			select {
+			case <-connCtx.Done():
+				return false, nil, connCtx.Err()
+
+			case <-proactiveCh:
+				proactiveDue = true
+				continue
+
+			case now := <-gapSweep.C:
+				for att, buf := range preCipherBufs {
+					if buf.HasGap() && now.Sub(buf.GapSince()) >= reorderGapTimeout {
+						return abortPreCipherAttempt(att, "pre_cipher_reorder_gap_timeout", errReorderGapTimeout)
+					}
+				}
+				continue
+
+			case nextItem, ok := <-inbound:
+				if !ok {
+					return false, nil, nil
+				}
+				item = nextItem
+			}
+		}
+
+		if item.err != nil {
+			return false, nil, item.err
+		}
+		if item.closed != nil {
+			switch item.closed.Reason {
+			case pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL,
+				pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED:
+				return false, nil, &socketClosedError{Reason: item.closed.Reason, Detail: item.closed.Detail}
+			case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+				abortedAtt := item.closed.Attempt
+				if abortedAtt > 0 {
+					retireThrough(abortedAtt)
+				} else {
+					clear(preCipherBufs)
+				}
+				logHelperEventFields(requestID, "attempt_aborted_idle", nil,
+					fmt.Sprintf("aborted_attempt=%d", abortedAtt),
+					fmt.Sprintf("highest_attempt=%d", *highestAttempt),
+				)
+				continue
+			default:
+				continue
+			}
+		}
+
+		if item.attempt <= *highestAttempt {
 			logHelperEvent(requestID, "attempt_replay_rejected", nil)
 			continue
 		}
-		if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hostNonce) {
+
+		buf := preCipherBufs[item.attempt]
+		if buf == nil {
+			buf = NewSessionReorderBuffer()
+			preCipherBufs[item.attempt] = buf
+		}
+		ready, pushErr := buf.Push(item.entry, time.Now())
+		if pushErr != nil {
+			return abortPreCipherAttempt(item.attempt, "pre_cipher_reorder_failed", pushErr)
+		}
+		if len(ready) == 0 {
+			continue
+		}
+
+		// The first ready frame must be StartCommand. Discard this buffer
+		// on validation failure, or transfer it to the running attempt.
+		delete(preCipherBufs, item.attempt)
+		wf, resErr := resolveReorderEntry(connCtx, client, ready[0])
+		buf.ResetGapClock(time.Now())
+		if resErr != nil {
+			return abortPreCipherAttempt(item.attempt, "start_blob_fetch_failed", resErr)
+		}
+		if len(wf.HostNonce) != protocol.SessionNonceSize || len(wf.AppNonce) != protocol.SessionNonceSize || !hmac.Equal(wf.HostNonce, hs.hostNonce) {
 			logHelperEvent(requestID, "session_nonce_mismatch", nil)
 			continue
 		}
 
-		sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, wf.AppNonce)
+		sessCipher, err := e2ee.NewSessionCipher(hostKey, requestID, wf.Attempt, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hs.hostNonce, wf.AppNonce)
 		if err != nil {
 			logHelperEvent(requestID, "session_cipher_init_failed", err)
 			continue
@@ -872,46 +1272,59 @@ func serveHostConnection(
 		if startCmd == nil {
 			continue
 		}
-		if !hmac.Equal(startCmd.HostNonce, hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
+		if !hmac.Equal(startCmd.HostNonce, hs.hostNonce) || !hmac.Equal(startCmd.AppNonce, wf.AppNonce) {
 			logHelperEvent(requestID, "start_command_nonce_mismatch", nil)
 			continue
 		}
-		*highestAttempt = wf.Attempt
 
-		completed, readErr := runPTYAttempt(connCtx, conn, client, requestID, wf.Attempt, inbound, sessCipher, command, startCmd)
+		retireThrough(wf.Attempt)
+		completed, retiredAtt, deferred, readErr := runPTYAttempt(connCtx, hs, client, requestID, wf.Attempt, inbound, buf, ready[1:], sessCipher, command, startCmd)
+		retireThrough(retiredAtt)
+		if len(deferred) > 0 {
+			pendingItems = append(deferred, pendingItems...)
+		}
 		if completed {
-			return true, nil
+			return true, nil, nil
 		}
 		if readErr != nil {
-			return false, readErr
+			return false, nil, readErr
 		}
-		// Recoverable failure on live connection: stay connected for next Ready attempt.
+		// Check if proactive reconnect fired while this attempt was attached.
+		select {
+		case <-proactiveCh:
+			proactiveDue = true
+		default:
+		}
 	}
-	return false, nil
 }
 
 func runPTYAttempt(
 	connCtx context.Context,
-	conn *websocket.Conn,
+	hs *hostSocket,
 	client *Client,
 	requestID string,
 	attempt uint32,
 	inbound <-chan wsReadItem,
+	attemptBuf *SessionReorderBuffer,
+	initialReady []ReorderEntry,
 	sessCipher *e2ee.SessionCipher,
 	command []string,
 	startCmd *pb.StartCommand,
-) (completed bool, connErr error) {
+) (completed bool, retiredAttempt uint32, deferredItems []wsReadItem, connErr error) {
+	retiredAttempt = attempt
 	attemptStartedAt := time.Now()
 	var terminalBytes atomic.Uint64
 	var urlsCaptured atomic.Uint64
 	var loopbacksReplayed atomic.Uint64
+	var highestAbortedAttempt atomic.Uint32
+	highestAbortedAttempt.Store(attempt)
 	attemptCtx, cancelAttempt := context.WithCancel(connCtx)
 	defer cancelAttempt()
 
-	var writeMu sync.Mutex
+	var sendMu sync.Mutex
 	sendFrame := func(frame *pb.SessionFrame, outcome pb.CommandOutcome) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		sendMu.Lock()
+		defer sendMu.Unlock()
 		wf, err := sessCipher.Seal(frame, outcome)
 		if err != nil {
 			return err
@@ -920,23 +1333,41 @@ func runPTYAttempt(
 		if err != nil {
 			return err
 		}
-		writeCtx, cancel := context.WithTimeout(connCtx, 10*time.Second)
+		writeCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer cancel()
-		return conn.Write(writeCtx, websocket.MessageBinary, raw)
+
+		// CommandExited must ALWAYS travel inline so the relay sees terminal_outcome
+		// and commits state before forwarding. Oversize non-exit frames use S3 blobs.
+		if outcome == pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED && len(raw) > protocol.MaxInlineWireFrameBytes {
+			if client == nil {
+				return fmt.Errorf("frame size %d exceeds inline WS cap %d without blob client", len(raw), protocol.MaxInlineWireFrameBytes)
+			}
+			if err := client.PutSessionBlob(writeCtx, wf.RequestId, wf.Attempt, wf.Direction, wf.Envelope.Seq, raw); err != nil {
+				return fmt.Errorf("put session blob: %w", err)
+			}
+			return hs.sendSocketFrame(writeCtx, &pb.RelaySocketFrame{
+				Kind: &pb.RelaySocketFrame_WireFrameBlobRef{
+					WireFrameBlobRef: &pb.WireFrameBlobRef{
+						RequestId: wf.RequestId,
+						Attempt:   wf.Attempt,
+						Direction: wf.Direction,
+						Seq:       wf.Envelope.Seq,
+					},
+				},
+			})
+		}
+		return hs.sendSocketFrame(writeCtx, &pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+		})
 	}
 
 	shim, err := NewURLShim()
 	if err != nil {
 		logHelperEvent(requestID, "url_shim_failed", err)
-		if sendErr := sendFrame(&pb.SessionFrame{
-			Payload: &pb.SessionFrame_CommandExited{
-				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: err.Error()},
-			},
-		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
-			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-			return false, sendErr
-		}
-		return false, nil
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, err.Error(), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		return comp, attempt, nil, cErr
 	}
 	defer shim.Close()
 
@@ -960,15 +1391,10 @@ func runPTYAttempt(
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
 		logHelperEvent(requestID, "pty_start_failed", err)
-		if sendErr := sendFrame(&pb.SessionFrame{
-			Payload: &pb.SessionFrame_CommandExited{
-				CommandExited: &pb.CommandExited{ExitCode: -1, ErrorMessage: fmt.Sprintf("start command: %v", err)},
-			},
-		}, pb.CommandOutcome_COMMAND_OUTCOME_FAILED); sendErr != nil {
-			logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-			return false, sendErr
-		}
-		return false, nil
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		comp, cErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, -1, fmt.Sprintf("start command: %v", err), pb.CommandOutcome_COMMAND_OUTCOME_FAILED)
+		return comp, attempt, nil, cErr
 	}
 	defer ptmx.Close()
 
@@ -1032,11 +1458,61 @@ func runPTYAttempt(
 		}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
 	}
 
+	// PTY output coalescer (16 KiB / 25ms) prevents concurrent Lambda fan-out
+	// throttling on rapid PTY output while staying under the 20 KiB inline cap.
+	ptyChunks := make(chan []byte, 64)
 	var ioWG sync.WaitGroup
+	ioWG.Add(1)
+	go func() {
+		defer ioWG.Done()
+		var buf []byte
+		var flushTimer *time.Timer
+		var flushCh <-chan time.Time
+		flush := func() {
+			if flushTimer != nil {
+				flushTimer.Stop()
+				flushTimer = nil
+				flushCh = nil
+			}
+			if len(buf) == 0 {
+				return
+			}
+			out := buf
+			buf = nil
+			_ = sendFrame(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_TerminalOutput{
+					TerminalOutput: &pb.TerminalOutput{Data: out},
+				},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+		}
+		for {
+			select {
+			case chunk, ok := <-ptyChunks:
+				if !ok {
+					flush()
+					return
+				}
+				if len(buf) > 0 && len(buf)+len(chunk) > ptyCoalesceMaxBytes {
+					flush()
+				}
+				buf = append(buf, chunk...)
+				if len(buf) >= ptyCoalesceMaxBytes {
+					flush()
+				} else if flushTimer == nil {
+					flushTimer = time.NewTimer(ptyCoalesceMaxDelay)
+					flushCh = flushTimer.C
+				}
+			case <-flushCh:
+				flush()
+			}
+		}
+	}()
+
 	// 1. Stream PTY output, respond to terminal status queries, and extract terminal URLs.
 	ioWG.Add(1)
 	go func() {
 		defer ioWG.Done()
+		defer close(ptyChunks)
 		var wrapTimerMu sync.Mutex
 		var wrapTimer *time.Timer
 		stopWrapTimer := func() {
@@ -1061,11 +1537,7 @@ func runPTYAttempt(
 					writePTY(reply)
 				}
 
-				_ = sendFrame(&pb.SessionFrame{
-					Payload: &pb.SessionFrame_TerminalOutput{
-						TerminalOutput: &pb.TerminalOutput{Data: chunk},
-					},
-				}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				ptyChunks <- chunk
 
 				for _, u := range scanner.Feed(chunk) {
 					emitCapturedURL(u, "terminal")
@@ -1101,37 +1573,35 @@ func runPTYAttempt(
 		}
 	}()
 
-	// 3. Dispatch inbound app frames while command runs.
+	// 3. Dispatch inbound app frames (through SessionReorderBuffer + head-of-line blob fetch) while command runs.
 	var readErrMu sync.Mutex
 	var wsReadErr error
+	var deferred []wsReadItem
 	var inboundWG sync.WaitGroup
 	inboundWG.Add(1)
 	go func() {
 		defer inboundWG.Done()
 		var loopbackWG sync.WaitGroup
 		defer loopbackWG.Wait()
-		for {
-			select {
-			case <-attemptCtx.Done():
-				return
-			case item, ok := <-inbound:
-				if !ok {
-					readErrMu.Lock()
-					wsReadErr = errors.New("host session closed")
-					readErrMu.Unlock()
+
+		dispatchEntries := func(entries []ReorderEntry) bool {
+			for _, e := range entries {
+				wf, resErr := resolveReorderEntry(attemptCtx, client, e)
+				attemptBuf.ResetGapClock(time.Now())
+				if resErr != nil {
+					if attemptCtx.Err() == nil {
+						logHelperEventFields(requestID, "blob_fetch_failed", resErr, fmt.Sprintf("attempt=%d", attempt))
+					}
 					killChildGroup()
-					return
+					return false
 				}
-				if item.err != nil {
-					readErrMu.Lock()
-					wsReadErr = item.err
-					readErrMu.Unlock()
+				frame, openErr := sessCipher.Open(wf)
+				if openErr != nil {
+					if attemptCtx.Err() == nil {
+						logHelperEventFields(requestID, "decrypt_frame_failed", openErr, fmt.Sprintf("attempt=%d", attempt))
+					}
 					killChildGroup()
-					return
-				}
-				frame, err := sessCipher.Open(item.wf)
-				if err != nil {
-					continue
+					return false
 				}
 				switch p := frame.Payload.(type) {
 				case *pb.SessionFrame_StdinInput:
@@ -1184,6 +1654,101 @@ func runPTYAttempt(
 					killChildGroup()
 				}
 			}
+			return true
+		}
+
+		if len(initialReady) > 0 {
+			if !dispatchEntries(initialReady) {
+				return
+			}
+		}
+
+		gapTick := time.NewTicker(100 * time.Millisecond)
+		defer gapTick.Stop()
+
+		for {
+			select {
+			case <-attemptCtx.Done():
+				return
+			case now := <-gapTick.C:
+				if attemptBuf.HasGap() && now.Sub(attemptBuf.GapSince()) >= reorderGapTimeout {
+					logHelperEventFields(requestID, "reorder_gap_timeout", errReorderGapTimeout, fmt.Sprintf("attempt=%d", attempt))
+					killChildGroup()
+					return
+				}
+			case item, ok := <-inbound:
+				if !ok {
+					readErrMu.Lock()
+					wsReadErr = errors.New("host session closed")
+					readErrMu.Unlock()
+					killChildGroup()
+					return
+				}
+				if item.err != nil {
+					readErrMu.Lock()
+					wsReadErr = item.err
+					readErrMu.Unlock()
+					killChildGroup()
+					return
+				}
+				if item.closed != nil {
+					switch item.closed.Reason {
+					case pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED:
+						if item.closed.Attempt > 0 && item.closed.Attempt < attempt {
+							// Stale or duplicate abort for an earlier attempt; ignore so the active attempt continues.
+							logHelperEventFields(requestID, "attempt_aborted_stale_ignored", nil,
+								fmt.Sprintf("aborted_attempt=%d", item.closed.Attempt),
+								fmt.Sprintf("active_attempt=%d", attempt),
+							)
+							continue
+						}
+						if item.closed.Attempt > highestAbortedAttempt.Load() {
+							highestAbortedAttempt.Store(item.closed.Attempt)
+						}
+						// Peer app disconnected or attempt lease expired; abort command and keep host WS ready.
+						logHelperEventFields(requestID, "attempt_aborted_signal", nil,
+							fmt.Sprintf("aborted_attempt=%d", item.closed.Attempt),
+							fmt.Sprintf("attempt=%d", attempt),
+						)
+						killChildGroup()
+						return
+					default:
+						readErrMu.Lock()
+						wsReadErr = &socketClosedError{Reason: item.closed.Reason, Detail: item.closed.Detail}
+						readErrMu.Unlock()
+						killChildGroup()
+						return
+					}
+				}
+				if item.attempt < attempt {
+					continue
+				}
+				if item.attempt > attempt {
+					// A newer attempt already started on the relay (e.g., after lease expiry
+					// before ATTEMPT_ABORTED(attempt) reached this helper). Preserve the frame
+					// for the outer pre-cipher loop and terminate this superseded attempt.
+					logHelperEventFields(requestID, "attempt_superseded_by_newer_frame", nil,
+						fmt.Sprintf("active_attempt=%d", attempt),
+						fmt.Sprintf("newer_attempt=%d", item.attempt),
+					)
+					readErrMu.Lock()
+					deferred = append(deferred, item)
+					readErrMu.Unlock()
+					killChildGroup()
+					return
+				}
+				ready, pushErr := attemptBuf.Push(item.entry, time.Now())
+				if pushErr != nil {
+					logHelperEventFields(requestID, "reorder_window_exceeded", pushErr, fmt.Sprintf("attempt=%d", attempt))
+					killChildGroup()
+					return
+				}
+				if len(ready) > 0 {
+					if !dispatchEntries(ready) {
+						return
+					}
+				}
+			}
 		}
 	}()
 
@@ -1198,8 +1763,7 @@ func runPTYAttempt(
 	killTimerMu.Unlock()
 	stopParentCancelWatch()
 
-	// Ensure no orphaned grandchildren (e.g. callback HTTP servers spawned by a
-	// shell/Python wrapper) survive an abort or disconnect.
+	// Ensure no orphaned grandchildren survive an abort or disconnect.
 	if (wasAborted || connCtx.Err() != nil) && cmd.Process != nil {
 		pgid := -cmd.Process.Pid
 		if syscall.Kill(pgid, 0) == nil {
@@ -1239,6 +1803,7 @@ func runPTYAttempt(
 
 	readErrMu.Lock()
 	rErr := wsReadErr
+	deferredOut := deferred
 	readErrMu.Unlock()
 
 	exitCode := 0
@@ -1256,7 +1821,7 @@ func runPTYAttempt(
 
 	attemptDurationMs := time.Since(attemptStartedAt).Milliseconds()
 	outcome := pb.CommandOutcome_COMMAND_OUTCOME_FAILED
-	if exitCode == 0 && rErr == nil {
+	if exitCode == 0 && rErr == nil && !wasAborted {
 		outcome = pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED
 	}
 	if rErr != nil {
@@ -1270,22 +1835,13 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=aborted",
 		)
-		return false, rErr
+		return false, highestAbortedAttempt.Load(), deferredOut, rErr
 	}
-	sendErr := sendFrame(&pb.SessionFrame{
-		Payload: &pb.SessionFrame_CommandExited{
-			CommandExited: &pb.CommandExited{
-				ExitCode:     int32(exitCode),
-				ErrorMessage: errMsg,
-			},
-		},
-	}, outcome)
-	if sendErr != nil {
-		logHelperEvent(requestID, "send_command_exited_failed", sendErr)
-		return false, sendErr
-	}
+	sendMu.Lock()
+	confirmedCompleted, confirmErr := sendAndConfirmCommandExited(connCtx, hs, client, sessCipher, requestID, attempt, int32(exitCode), errMsg, outcome)
+	sendMu.Unlock()
 	if outcome == pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED {
-		logHelperEventFields(requestID, "command_exited", nil,
+		logHelperEventFields(requestID, "command_exited", confirmErr,
 			fmt.Sprintf("attempt=%d", attempt),
 			"exit_code=0",
 			fmt.Sprintf("duration_ms=%d", attemptDurationMs),
@@ -1295,13 +1851,9 @@ func runPTYAttempt(
 			fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 			"outcome=completed",
 		)
-		if confirmCompletedWithRelay(connCtx, client, requestID) {
-			return true, nil
-		}
-		logHelperEvent(requestID, "completion_not_confirmed", nil)
-		return false, nil
+		return confirmedCompleted, highestAbortedAttempt.Load(), deferredOut, confirmErr
 	}
-	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), nil,
+	logHelperEventFields(requestID, fmt.Sprintf("command_exited_nonzero_%d", exitCode), confirmErr,
 		fmt.Sprintf("attempt=%d", attempt),
 		fmt.Sprintf("exit_code=%d", exitCode),
 		fmt.Sprintf("duration_ms=%d", attemptDurationMs),
@@ -1311,5 +1863,5 @@ func runPTYAttempt(
 		fmt.Sprintf("loopbacks=%d", loopbacksReplayed.Load()),
 		"outcome=failed",
 	)
-	return false, nil
+	return confirmedCompleted, highestAbortedAttempt.Load(), deferredOut, confirmErr
 }

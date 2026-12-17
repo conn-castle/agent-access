@@ -413,6 +413,8 @@ public final class MacMainWindowController {
 public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private static let relayURLDefaultsKey = "agentAccessRelayURL"
     private static let relayURLEnvKey = "AGENT_ACCESS_RELAY_URL"
+    private static let wsURLDefaultsKey = "agentAccessWSURL"
+    private static let wsURLEnvKey = "AGENT_ACCESS_WS_URL"
 
     public private(set) var coordinator: AppCoordinator?
     public private(set) var launchAtLoginManager: LaunchAtLoginManager?
@@ -424,7 +426,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     public private(set) var mainWindowController: MacMainWindowController?
 
     private var observationTask: Task<Void, Never>?
-    private var pollingTask: Task<Void, Never>?
+    private var accountKeyRetryTask: Task<Void, Never>?
     private var activeObserverToken: NSObjectProtocol?
     private var wakeObserverToken: NSObjectProtocol?
     private var hasCompletedInitialRestore = false
@@ -433,9 +435,10 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let baseURL = Self.configuredRelayURL()
+        let wsOverride = Self.configuredWSBaseURL()
         let relayClient: URLSessionRelayClient
         do {
-            relayClient = try URLSessionRelayClient(baseURL: baseURL)
+            relayClient = try URLSessionRelayClient(baseURL: baseURL, wsBaseURLOverride: wsOverride)
         } catch {
             relayClient = try! URLSessionRelayClient(baseURL: AgentAccessConstants.defaultRelayURL)
         }
@@ -459,8 +462,17 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let presenceMonitor = MacPresenceMonitor(coordinator: coordinator)
         let floatingPanelController = FloatingPanelController(
             coordinator: coordinator,
-            onDisplayedUnlockedRequests: { [weak presenceMonitor] shownIDs in
-                presenceMonitor?.markRequestsDisplayed(shownIDs)
+            onDisplayedUnlockedRequests: { [weak presenceMonitor, weak coordinator] shownIDs in
+                guard let coordinator else {
+                    presenceMonitor?.markRequestsDisplayed(shownIDs)
+                    return
+                }
+                let pendingByID = Dictionary(
+                    uniqueKeysWithValues: coordinator.requests
+                        .filter { $0.state == .pending }
+                        .map { ($0.id, $0) }
+                )
+                presenceMonitor?.markRequestsDisplayed(shownIDs.compactMap { pendingByID[$0] })
             }
         )
         let menuBarController = MenuBarController(
@@ -472,11 +484,9 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             },
             onPopoverVisibilityChanged: { [weak presenceMonitor, weak coordinator] isVisible in
                 guard isVisible, let coordinator else { return }
-                let unlockedIDs = FloatingPanelController
-                    .visiblePanelRequests(from: coordinator.requests)
-                    .map(\.id)
-                if !unlockedIDs.isEmpty {
-                    presenceMonitor?.markRequestsDisplayed(unlockedIDs)
+                let pendingRequests = coordinator.requests.filter { $0.state == .pending }
+                if !pendingRequests.isEmpty {
+                    presenceMonitor?.markRequestsDisplayed(pendingRequests)
                 }
             }
         )
@@ -525,23 +535,15 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        pollingTask?.cancel()
-        pollingTask = nil
+        accountKeyRetryTask?.cancel()
+        accountKeyRetryTask = nil
         observationTask?.cancel()
         observationTask = nil
-
-        guard let presenceMonitor else {
-            let handler = loopbackHandler
-            Task {
-                await handler?.cancelActiveListeners()
-            }
-            return .terminateNow
-        }
+        presenceMonitor?.disconnectForTermination()
 
         let handler = loopbackHandler
         Task { @MainActor in
             await handler?.cancelActiveListeners()
-            await presenceMonitor.reportOfflineForTermination()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -556,8 +558,8 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserverToken)
             self.wakeObserverToken = nil
         }
-        pollingTask?.cancel()
-        pollingTask = nil
+        accountKeyRetryTask?.cancel()
+        accountKeyRetryTask = nil
         observationTask?.cancel()
         observationTask = nil
         let handler = loopbackHandler
@@ -571,16 +573,12 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleApplicationDidBecomeActive() {
         guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
-        pollingTask?.cancel()
-        pollingTask = nil
-        updateRequestPollingLoop(shouldPoll: true)
+        presenceMonitor?.handleWakeOrActivation()
     }
 
     private func handleSystemDidWake() {
         guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
-        pollingTask?.cancel()
-        pollingTask = nil
-        updateRequestPollingLoop(shouldPoll: true)
+        presenceMonitor?.handleWakeOrActivation()
     }
 
     private func startObservingCoordinator(_ coordinator: AppCoordinator) {
@@ -610,11 +608,11 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private func syncUIWithCoordinator() {
         guard let coordinator else { return }
         menuBarController?.updateBadge(pendingCount: coordinator.pendingCount)
+        presenceMonitor?.syncPendingRequests(coordinator.requests)
         floatingPanelController?.update(
             requests: coordinator.requests,
             activeSession: coordinator.activeSession
         )
-        presenceMonitor?.syncPendingRequests(coordinator.requests)
 
         let currentSession = coordinator.activeSession
         let isSessionActive = coordinator.isSignedIn
@@ -631,49 +629,44 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
                 await handler?.cancelActiveListeners()
             }
         }
-        if signedInTransition {
-            let monitor = presenceMonitor
-            Task { @MainActor in
-                await monitor?.reportCurrentStatusIfSignedIn()
-            }
+        if signedInTransition || signedOutTransition {
+            presenceMonitor?.updateConnectionLifecycle()
         }
         lastObservedSessionInstanceID = currentSessionID
         wasSignedIn = coordinator.isSignedIn
 
-        updateRequestPollingLoop(
-            shouldPoll: hasCompletedInitialRestore && coordinator.isSignedIn
+        if hasCompletedInitialRestore && coordinator.isSignedIn {
+            presenceMonitor?.updateConnectionLifecycle()
+        }
+
+        updateAccountKeyRetryLoop(
+            needsRetry: hasCompletedInitialRestore
+                && coordinator.isSignedIn
+                && (!coordinator.accountKeyReady || coordinator.accountKeySyncPending)
         )
     }
 
-    private func updateRequestPollingLoop(shouldPoll: Bool) {
-        if !shouldPoll {
-            pollingTask?.cancel()
-            pollingTask = nil
+    private func updateAccountKeyRetryLoop(needsRetry: Bool) {
+        if !needsRetry {
+            accountKeyRetryTask?.cancel()
+            accountKeyRetryTask = nil
             return
         }
-        guard pollingTask == nil else { return }
-
-        pollingTask = Task { [weak self] in
-            var errorBackoffSeconds: Double = 2
+        guard accountKeyRetryTask == nil else { return }
+        accountKeyRetryTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let coordinator = self?.coordinator, coordinator.isSignedIn else { return }
-                if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
-                    await coordinator.retryAccountKeySync()
-                    if Task.isCancelled { return }
-                    if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
-                        try? await Task.sleep(for: .seconds(5))
-                    }
-                    continue
-                }
-                do {
-                    try await coordinator.refreshRequests(waitSeconds: 25)
-                    errorBackoffSeconds = 2
-                } catch is CancellationError {
+                guard let coordinator = self?.coordinator,
+                      coordinator.isSignedIn,
+                      (!coordinator.accountKeyReady || coordinator.accountKeySyncPending) else {
                     return
-                } catch {
-                    try? await Task.sleep(for: .seconds(errorBackoffSeconds))
-                    errorBackoffSeconds = min(errorBackoffSeconds * 2, 30)
                 }
+                await coordinator.retryAccountKeySync()
+                if Task.isCancelled { return }
+                if coordinator.accountKeyReady && !coordinator.accountKeySyncPending {
+                    try? await coordinator.refreshRequests()
+                    return
+                }
+                try? await Task.sleep(for: .seconds(5))
             }
         }
     }
@@ -698,6 +691,28 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         _ = userDefaults
         #endif
         return AgentAccessConstants.defaultRelayURL
+    }
+
+    public static func configuredWSBaseURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userDefaults: UserDefaults = .standard
+    ) -> URL? {
+        #if DEBUG
+        if let rawEnv = environment[wsURLEnvKey],
+           let parsedEnv = URL(string: rawEnv),
+           let validatedEnv = try? RelayURLValidator.validateWSBaseURL(parsedEnv) {
+            return validatedEnv
+        }
+        if let rawDefaults = userDefaults.string(forKey: wsURLDefaultsKey),
+           let parsedDefaults = URL(string: rawDefaults),
+           let validatedDefaults = try? RelayURLValidator.validateWSBaseURL(parsedDefaults) {
+            return validatedDefaults
+        }
+        #else
+        _ = environment
+        _ = userDefaults
+        #endif
+        return nil
     }
 }
 

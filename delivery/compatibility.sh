@@ -3,25 +3,28 @@ set -euo pipefail
 mkdir -p .agent-layer/cache
 tmp=$(mktemp -d "$PWD/.agent-layer/cache/boundary.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-[[ $(git rev-parse 'refs/tags/v0.1.4^{commit}') == f232318a470e93f0ca74a31254ae6844718cf059 ]]
-latest=${RELEASED_TAG:-v0.1.4}
-candidate=${CANDIDATE_TAG:-$latest}
-if [[ "$candidate" == v0.1.4 ]]; then candidate=v0.2.0; fi
-for tag in "$candidate" "$latest"; do
-  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-done
+
+latest=${RELEASED_TAG:-}
+candidate=${CANDIDATE_TAG:-v0.2.0}
+if [[ -n "$latest" ]]; then
+  [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+fi
+[[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 
 archive() {
   local source=$1 dir=$2
   mkdir "$tmp/$dir"
   git archive "$source" go.mod go.sum cli relay internal protocol apple/Packages | tar -x -C "$tmp/$dir"
 }
+
 build() {
-  local dir=$1 version=$2
-  (cd "$3" && go build -ldflags "-X github.com/conn-castle/agent-access/cli.Version=${version#v}" -o "$tmp/$dir/host" ./cli/cmd/agent-access &&
+  local dir=$1 version=$2 src=$3
+  (cd "$src" &&
+    go build -ldflags "-X github.com/conn-castle/agent-access/cli.Version=${version#v}" -o "$tmp/$dir/host" ./cli/cmd/agent-access &&
     go build -o "$tmp/$dir/server" ./relay/cmd/agent-access-relay)
   [[ $("$tmp/$dir/host" version) == "${version#v}" ]]
 }
+
 exercise() {
   local client=$1 server=$2 reader=$3 test=$4
   local tree="$tmp/$reader" report
@@ -42,6 +45,7 @@ if len(cases) != 1 or cases[0].get("name") != sys.argv[2] + "()" or any(
     raise SystemExit("Expected one passing Swift Testing result for " + sys.argv[2])
 PY
 }
+
 receipt() {
   local tag
   tag=$(git tag --sort=-version:refname --list "delivery/$1/*" | sed -n '1p')
@@ -50,46 +54,68 @@ receipt() {
     git rev-parse "refs/tags/$tag^{commit}"
   fi
 }
-archive refs/tags/v0.1.4 old
-build old v0.1.4 "$tmp/old"
+
 mkdir "$tmp/new"
 build new "$candidate" .
-export UPGRADED_CLI="$tmp/new/host"
+
 idle=idleSessionSurvivesBidirectionalKeepaliveAndDelayedStdin
 deny=denyReasonReachesCLIEndToEndEncrypted
-export LATEST_CLI_VERSION=${latest#v} MIN_CLI_VERSION=0.1.4
-for server in old new; do
-  RELEASED_CLI=1 exercise old "$server" new releasedRequestSurvivesReaderUpgrade
-  exercise old "$server" new "$idle"
-done
+retry=failedCommandPreservesTerminalOutputAndRetrySucceeds
 
+export LATEST_CLI_VERSION=${latest:+${latest#v}}
+export MIN_CLI_VERSION=0.2.0
+
+# Always exercise the serverless wire contract across current CLI, local relay, and Swift reader.
+exercise new new new "$idle"
+exercise new new new "$deny"
+exercise new new new "$retry"
+
+# If a deployed serverless relay receipt exists, exercise current clients against it.
 relay=${RELAY_SHA:-$(receipt relay)}
+has_deployed_relay=0
 if [[ -n "$relay" ]]; then
   [[ "$relay" =~ ^[a-f0-9]{40}$ ]] || exit 1
-  archive "$relay" deployed
-  (cd "$tmp/deployed" && go build -o server ./relay/cmd/agent-access-relay)
+  if git cat-file -e "${relay}:relay/gateway.go" 2>/dev/null; then
+    archive "$relay" deployed
+    (cd "$tmp/deployed" && go build -o "$tmp/deployed/server" ./relay/cmd/agent-access-relay)
+    has_deployed_relay=1
+    exercise new deployed new "$deny"
+  fi
 fi
-export MIN_CLI_VERSION=0.2.0
-if [[ "$latest" != v0.1.4 ]]; then
-  : "${relay:?Missing deployed relay receipt}"
+
+# If RELEASED_TAG is a serverless CLI release, exercise it against current and deployed relays.
+has_released_cli=0
+if [[ -n "$latest" ]] && git cat-file -e "refs/tags/$latest:cli/reorder.go" 2>/dev/null; then
   archive "refs/tags/$latest" released
   build released "$latest" "$tmp/released"
+  has_released_cli=1
   exercise released new new "$deny"
-  exercise released deployed new "$deny"
+  if [[ "$has_deployed_relay" == 1 ]]; then
+    exercise released deployed new "$deny"
+  fi
 fi
+
+# Exercise published serverless Apple readers when receipts exist.
 for platform in IOS MAC_OS; do
   reader=$(receipt "public/$platform")
   if [[ -z "$reader" ]]; then
-    if [[ "$latest" == v0.1.4 && -z ${REQUIRE_READERS:-} ]]; then continue; fi
+    if [[ "$has_released_cli" == 0 && -z ${REQUIRE_READERS:-} ]]; then continue; fi
     echo "Missing public reader receipt for $platform" >&2
     exit 1
   fi
   if [[ -n ${REQUIRE_READERS:-} ]]; then
     [[ "$reader" == "$(jq -er --arg p "$platform" '.[$p]' <<<"$READERS")" ]]
   fi
+  if ! git cat-file -e "${reader}:apple/Packages/AgentAccessCore/Sources/AgentAccessKit/SessionReorderBuffer.swift" 2>/dev/null; then
+    if [[ -n ${REQUIRE_READERS:-} ]]; then
+      echo "Published reader for $platform predates the serverless protocol" >&2
+      exit 1
+    fi
+    continue
+  fi
   archive "$reader" "$platform"
   exercise new new "$platform" "$deny"
   exercise new new "$platform" "$idle"
-  if [[ "$latest" != v0.1.4 ]]; then exercise released new "$platform" "$deny"; fi
-  if [[ -n ${RELAY_SHA:-} ]]; then exercise new deployed "$platform" "$deny"; fi
+  if [[ "$has_released_cli" == 1 ]]; then exercise released new "$platform" "$deny"; fi
+  if [[ "$has_deployed_relay" == 1 ]]; then exercise new deployed "$platform" "$deny"; fi
 done

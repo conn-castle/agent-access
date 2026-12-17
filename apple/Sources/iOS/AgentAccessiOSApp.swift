@@ -41,10 +41,11 @@ public struct AgentAccessiOSApp: App {
 
     public init() {
         let relayURL = Self.resolvedRelayURL()
+        let wsOverride = Self.resolvedWSBaseURL()
 
         let relayClient: URLSessionRelayClient
         do {
-            relayClient = try URLSessionRelayClient(baseURL: relayURL)
+            relayClient = try URLSessionRelayClient(baseURL: relayURL, wsBaseURLOverride: wsOverride)
         } catch {
             relayClient = try! URLSessionRelayClient(baseURL: AgentAccessConstants.defaultRelayURL)
         }
@@ -82,6 +83,19 @@ public struct AgentAccessiOSApp: App {
         }
         #endif
         return AgentAccessConstants.defaultRelayURL
+    }
+
+    static func resolvedWSBaseURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        #if DEBUG
+        if let envURLString = environment["AGENT_ACCESS_WS_URL"],
+           let parsed = URL(string: envURLString),
+           let validated = try? RelayURLValidator.validateWSBaseURL(parsed) {
+            return validated
+        }
+        #endif
+        return nil
     }
 
     public var body: some Scene {

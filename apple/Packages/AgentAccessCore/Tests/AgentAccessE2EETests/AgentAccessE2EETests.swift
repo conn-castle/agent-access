@@ -286,9 +286,10 @@ private func makePubMAC(
     let hostKey = try E2EE.deriveHostKey(accountKey: acctKey, hostID: "host-1")
     let (hostNonce, appNonce) = makeTestNonces(seed: 0x11)
 
+    let req1 = "req_00000000000000000000000000000001"
     let appCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-1",
+        requestID: req1,
         attempt: 1,
         sendDirection: .appToHost,
         hostNonce: hostNonce,
@@ -296,7 +297,7 @@ private func makePubMAC(
     )
     let hostCipher = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-1",
+        requestID: req1,
         attempt: 1,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -347,7 +348,7 @@ private func makePubMAC(
     // Cross-attempt rejected, even if outer attempt header is rewritten.
     let hostAttempt2 = try SessionCipher(
         hostKey: hostKey,
-        requestID: "req-1",
+        requestID: req1,
         attempt: 2,
         sendDirection: .hostToApp,
         hostNonce: hostNonce,
@@ -379,8 +380,9 @@ private func makePubMAC(
         _ = try SessionCipher(hostKey: hostKey, requestID: "req", attempt: 1, sendDirection: .appToHost, hostNonce: Data([1]), appNonce: appNonce)
     }
 
-    let appCipher = try SessionCipher(hostKey: hostKey, requestID: "req-o", attempt: 1, sendDirection: .appToHost, hostNonce: hostNonce, appNonce: appNonce)
-    let hostCipher = try SessionCipher(hostKey: hostKey, requestID: "req-o", attempt: 1, sendDirection: .hostToApp, hostNonce: hostNonce, appNonce: appNonce)
+    let reqOutcome = "req_00000000000000000000000000000002"
+    let appCipher = try SessionCipher(hostKey: hostKey, requestID: reqOutcome, attempt: 1, sendDirection: .appToHost, hostNonce: hostNonce, appNonce: appNonce)
+    let hostCipher = try SessionCipher(hostKey: hostKey, requestID: reqOutcome, attempt: 1, sendDirection: .hostToApp, hostNonce: hostNonce, appNonce: appNonce)
 
     // Mismatched StartCommand nonces rejected without advancing sendSeq.
     var badStart = Agentaccess_V1_StartCommand()

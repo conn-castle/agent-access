@@ -1161,8 +1161,9 @@ func TestDynamoDBStoreDevicesAPNsPairingAndDeleteAccount(t *testing.T) {
 	}
 
 	// Create a request and verify DeleteAccount removes all user items including requests and tokens.
+	const reqDelID = "req_dddd0000000000000000000000000001"
 	if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
-		Id:         "req-del-1",
+		Id:         reqDelID,
 		UserId:     "user-dev",
 		HostId:     "host-1",
 		State:      pb.RequestState_REQUEST_STATE_PENDING,
@@ -1182,7 +1183,7 @@ func TestDynamoDBStoreDevicesAPNsPairingAndDeleteAccount(t *testing.T) {
 	if _, err := store.LookupToken(ctx, hostTokHash); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for deleted account host token, got %v", err)
 	}
-	if _, err := store.GetRequest(ctx, "req-del-1", now); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetRequest(ctx, reqDelID, now); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for deleted account request, got %v", err)
 	}
 	if ddb.countItems() != 0 {
@@ -1199,8 +1200,9 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 		t.Fatalf("EnsureAccount: %v", err)
 	}
 
+	const reqID1 = "req_00000000000000000000000000000101"
 	rec := &pb.AuthRequestRecord{
-		Id:         "req-1",
+		Id:         reqID1,
 		UserId:     "user-req",
 		HostId:     "host-req",
 		State:      pb.RequestState_REQUEST_STATE_PENDING,
@@ -1220,18 +1222,40 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	if err := store.CreateRequest(ctx, rec); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on duplicate CreateRequest, got %v", err)
 	}
-	if gotRec, err := store.GetRequest(ctx, "req-1", now); err != nil || !proto.Equal(gotRec.Payload, rec.Payload) {
+	if gotRec, err := store.GetRequest(ctx, reqID1, now); err != nil || !proto.Equal(gotRec.Payload, rec.Payload) {
 		t.Fatalf("GetRequest payload mismatch: got=%+v err=%v", gotRec, err)
 	}
 
-	// Verify ttl attribute equals expires_at + 7 days grace on AuthRequestRecord.
-	rawReq := ddb.getRawItem(requestPK("req-1"), metaSK())
+	// Verify ttl attribute equals expires_at + 7 days grace, SACTREQ# pointer exists, and neither GSI1 nor GSI2 is written.
+	rawReq := ddb.getRawItem(requestPK(reqID1), metaSK())
 	wantTTL := rec.ExpiresAt + requestTTLGraceSeconds
 	if ttlAV, ok := rawReq["ttl"].(*types.AttributeValueMemberN); !ok || ttlAV.Value != strconv.FormatInt(wantTTL, 10) {
 		t.Fatalf("expected request ttl=%d, got %+v", wantTTL, rawReq["ttl"])
 	}
+	if _, hasGSI1 := rawReq["gsi1_pk"]; hasGSI1 {
+		t.Fatal("expected gsi1_pk (REQ_STATE#NONTERMINAL) not written on serverless request item")
+	}
 	if _, hasGSI2 := rawReq["gsi2_pk"]; hasGSI2 {
 		t.Fatal("expected gsi2_pk not written on request item")
+	}
+	if ddb.getRawItem(userPK("user-req"), "SACTREQ#"+reqID1) == nil {
+		t.Fatal("expected SACTREQ# active pointer written")
+	}
+
+	// Verify legacy ECS ACTREQ# pointers are isolated and never returned by serverless ListActiveRequests!
+	const legacyReqID = "req_eeeeeeee000000000000000000000001"
+	ddb.mu.Lock()
+	ddb.items[memCompositeKey(userPK("user-req"), "ACTREQ#"+legacyReqID)] = map[string]types.AttributeValue{
+		"pk":          &types.AttributeValueMemberS{Value: userPK("user-req")},
+		"sk":          &types.AttributeValueMemberS{Value: "ACTREQ#" + legacyReqID},
+		"entity_type": &types.AttributeValueMemberS{Value: ddbEntityActiveReq},
+		"request_id":  &types.AttributeValueMemberS{Value: legacyReqID},
+		"user_id":     &types.AttributeValueMemberS{Value: "user-req"},
+	}
+	ddb.mu.Unlock()
+	listed, err := store.ListActiveRequests(ctx, "user-req", now)
+	if err != nil || len(listed) != 1 || listed[0].Id != reqID1 {
+		t.Fatalf("expected only SACTREQ# request %s, got %+v err=%v", reqID1, listed, err)
 	}
 
 	// Concurrent TryAcquireReadyLock: exactly 1 device wins, others get ErrAlreadyInProgress.
@@ -1240,11 +1264,12 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	var inProgressErrs int
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	leaseUntil := now.Add(30 * time.Second)
 	for i := 0; i < contenders; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			got, err := store.TryAcquireReadyLock(ctx, "user-req", "req-1", fmt.Sprintf("dev-%d", idx), now)
+			got, err := store.TryAcquireReadyLock(ctx, "user-req", reqID1, fmt.Sprintf("dev-%d", idx), leaseUntil, now)
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil {
@@ -1264,59 +1289,57 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 1 win and %d ErrAlreadyInProgress, got wins=%d errs=%d", contenders-1, wins, inProgressErrs)
 	}
 
-	readyAt, ok, err := store.ReadyAt(ctx, "req-1")
-	if err != nil || !ok || !readyAt.Equal(now) {
-		t.Fatalf("ReadyAt: at=%v ok=%v err=%v", readyAt, ok, err)
+	metaLocked, err := store.GetRequestMeta(ctx, reqID1)
+	if err != nil || metaLocked.AttemptLeaseUntil != leaseUntil.Unix() {
+		t.Fatalf("expected AttemptLeaseUntil=%d, got %+v err=%v", leaseUntil.Unix(), metaLocked, err)
 	}
 
 	// ReleaseReadyLock with stale attempt is a no-op; matching attempt returns to PENDING.
-	stale, err := store.ReleaseReadyLock(ctx, "req-1", 99, now)
-	if err != nil || stale.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		t.Fatalf("stale ReleaseReadyLock: %+v err=%v", stale, err)
+	stale, staleReleased, err := store.ReleaseReadyLock(ctx, reqID1, 99, now)
+	if err != nil || staleReleased || stale.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		t.Fatalf("stale ReleaseReadyLock: %+v released=%v err=%v", stale, staleReleased, err)
 	}
-	released, err := store.ReleaseReadyLock(ctx, "req-1", 1, now)
-	if err != nil || released.State != pb.RequestState_REQUEST_STATE_PENDING || released.ActiveDeviceId != nil {
-		t.Fatalf("ReleaseReadyLock: %+v err=%v", released, err)
+	released, okReleased, err := store.ReleaseReadyLock(ctx, reqID1, 1, now)
+	if err != nil || !okReleased || released.State != pb.RequestState_REQUEST_STATE_PENDING || released.ActiveDeviceId != nil {
+		t.Fatalf("ReleaseReadyLock: %+v released=%v err=%v", released, okReleased, err)
 	}
-	if _, ok, _ := store.ReadyAt(ctx, "req-1"); ok {
-		t.Fatal("expected ReadyAt=false after ReleaseReadyLock")
+	metaRel, _ := store.GetRequestMeta(ctx, reqID1)
+	if metaRel.AttemptLeaseUntil != 0 {
+		t.Fatalf("expected AttemptLeaseUntil=0 after ReleaseReadyLock, got %d", metaRel.AttemptLeaseUntil)
 	}
 
 	// SnoozeRequest & ResumeSnoozedRequest.
 	trig := now.Add(2 * time.Minute)
 	esc := now.Add(7 * time.Minute)
-	snoozed, err := store.SnoozeRequest(ctx, "user-req", "req-1", trig, esc, now)
+	snoozed, _, err := store.SnoozeRequest(ctx, "user-req", reqID1, trig, esc, now)
 	if err != nil || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED || snoozed.GetSnoozeUntil() != trig.Unix() {
 		t.Fatalf("SnoozeRequest: %+v err=%v", snoozed, err)
 	}
-	if _, err := store.ResumeSnoozedRequest(ctx, "req-1", now.Add(time.Minute)); !errors.Is(err, ErrInvalidState) {
+	if _, err := store.ResumeSnoozedRequest(ctx, reqID1, now.Add(time.Minute)); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState before trigger_at, got %v", err)
 	}
-	resumed, err := store.ResumeSnoozedRequest(ctx, "req-1", trig)
+	resumed, err := store.ResumeSnoozedRequest(ctx, reqID1, trig)
 	if err != nil || resumed.State != pb.RequestState_REQUEST_STATE_PENDING || resumed.SnoozeUntil != nil {
 		t.Fatalf("ResumeSnoozedRequest: %+v err=%v", resumed, err)
 	}
 
-	// Acquire & CompleteRequest removes sparse GSI keys.
-	locked, err := store.TryAcquireReadyLock(ctx, "user-req", "req-1", "dev-0", now)
+	// Acquire & CompleteRequest deletes SACTREQ# pointer.
+	locked, err := store.TryAcquireReadyLock(ctx, "user-req", reqID1, "dev-0", leaseUntil, now)
 	if err != nil {
 		t.Fatalf("re-acquire lock: %v", err)
 	}
-	completed, err := store.CompleteRequest(ctx, "req-1", locked.Attempt, now)
+	completed, err := store.CompleteRequest(ctx, reqID1, locked.Attempt, now)
 	if err != nil || completed.State != pb.RequestState_REQUEST_STATE_COMPLETED {
 		t.Fatalf("CompleteRequest: %+v err=%v", completed, err)
 	}
-	rawCompleted := ddb.getRawItem(requestPK("req-1"), metaSK())
-	if _, hasGSI1 := rawCompleted["gsi1_pk"]; hasGSI1 {
-		t.Fatal("expected gsi1_pk removed on terminal state")
-	}
-	if _, hasGSI2 := rawCompleted["gsi2_pk"]; hasGSI2 {
-		t.Fatal("expected gsi2_pk removed on terminal state")
+	if ddb.getRawItem(userPK("user-req"), "SACTREQ#"+reqID1) != nil {
+		t.Fatal("expected SACTREQ# pointer deleted on terminal state")
 	}
 
 	// Expiry behavior: GetRequest & ListActiveRequests return EXPIRED view without mutating DB!
+	const reqExpID = "req_00000000000000000000000000000102"
 	recExp := &pb.AuthRequestRecord{
-		Id:         "req-exp",
+		Id:         reqExpID,
 		UserId:     "user-req",
 		HostId:     "host-req",
 		State:      pb.RequestState_REQUEST_STATE_PENDING,
@@ -1330,7 +1353,7 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 	}
 	afterExp := now.Add(1 * time.Hour)
 
-	view, err := store.GetRequest(ctx, "req-exp", afterExp)
+	view, err := store.GetRequest(ctx, reqExpID, afterExp)
 	if err != nil || view.State != pb.RequestState_REQUEST_STATE_EXPIRED {
 		t.Fatalf("expected GetRequest EXPIRED view, got %+v err=%v", view, err)
 	}
@@ -1339,22 +1362,22 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 		t.Fatalf("expected empty ListActiveRequests after expiry, got %+v err=%v", activeList, err)
 	}
 	// DB state must still be PENDING until ExpireRequest or a mutating operation runs!
-	nonTerm, err := store.ListAllNonTerminalRequests(ctx, afterExp)
-	if err != nil || len(nonTerm) != 1 || nonTerm[0].Id != "req-exp" || nonTerm[0].State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected DB state still PENDING in ListAllNonTerminalRequests, got %+v err=%v", nonTerm, err)
+	rawMeta, err := store.GetRequestMeta(ctx, reqExpID)
+	if err != nil || rawMeta.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected DB state still PENDING in GetRequestMeta, got %+v err=%v", rawMeta, err)
 	}
 
 	// Mutating endpoints return ErrExpired on expired requests.
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name string
 		fn   func(id string) error
 	}{
 		{"TryAcquireReadyLock", func(id string) error {
-			_, err := store.TryAcquireReadyLock(ctx, "user-req", id, "dev-0", afterExp)
+			_, err := store.TryAcquireReadyLock(ctx, "user-req", id, "dev-0", afterExp.Add(30*time.Second), afterExp)
 			return err
 		}},
 		{"SnoozeRequest", func(id string) error {
-			_, err := store.SnoozeRequest(ctx, "user-req", id, afterExp.Add(time.Minute), afterExp.Add(5*time.Minute), afterExp)
+			_, _, err := store.SnoozeRequest(ctx, "user-req", id, afterExp.Add(time.Minute), afterExp.Add(5*time.Minute), afterExp)
 			return err
 		}},
 		{"DenyRequest", func(id string) error { _, err := store.DenyRequest(ctx, "user-req", id, nil, afterExp); return err }},
@@ -1367,7 +1390,7 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 			return err
 		}},
 	} {
-		id := "req-mut-" + tc.name
+		id := fmt.Sprintf("req_%032x", 0x200+i)
 		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
 			Id:         id,
 			UserId:     "user-req",
@@ -1381,7 +1404,7 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 			t.Fatalf("%s create: %v", tc.name, err)
 		}
 		if tc.name == "CompleteRequest" {
-			if _, err := store.TryAcquireReadyLock(ctx, "user-req", id, "dev-0", now); err != nil {
+			if _, err := store.TryAcquireReadyLock(ctx, "user-req", id, "dev-0", now.Add(30*time.Second), now); err != nil {
 				t.Fatalf("lock before CompleteRequest expiry test: %v", err)
 			}
 		}
@@ -1417,9 +1440,10 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 	}
 
 	hostToken, hostKey := pairTestHost(t, srv, authResp.DeviceToken, authResp.UserId, "host-ddb", "ddb-box")
+	const reqE2EID = "req_0123456789abcdef0123456789abcde0"
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-ddb-e2e",
-		Payload: dummyEnvelope(t, hostKey, "req-ddb-e2e", "host-ddb"),
+		Id:      reqE2EID,
+		Payload: dummyEnvelope(t, hostKey, reqE2EID, "host-ddb"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
@@ -1428,18 +1452,18 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", authResp.DeviceToken, nil, &listResp); code != http.StatusOK || len(listResp.Requests) != 1 {
 		t.Fatalf("list requests status=%d resp=%+v", code, &listResp)
 	}
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-ddb-e2e/ready", authResp.DeviceToken, &pb.ReadyRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqE2EID+"/ready", authResp.DeviceToken, &pb.ReadyRequest{
 		DeviceId: authResp.Device.Id,
 	}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
 
-	// Verify scheduler and deny flow work cleanly on DynamoDBStore.
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-ddb-e2e/deny", authResp.DeviceToken, nil, nil); code != http.StatusOK {
+	// Verify deny flow works cleanly on DynamoDBStore.
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqE2EID+"/deny", authResp.DeviceToken, nil, nil); code != http.StatusOK {
 		t.Fatalf("deny status %d", code)
 	}
 	var rec pb.AuthRequestRecord
-	req := httptest.NewRequest(http.MethodGet, "/v1/requests/req-ddb-e2e", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/requests/"+reqE2EID, nil)
 	req.Header.Set("Authorization", "Bearer "+hostToken)
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
@@ -1646,8 +1670,9 @@ func TestDynamoDBStoreRound2Hardening(t *testing.T) {
 }
 
 // Captured from v0.1.4 requestToDDBItem + attributevalue.MarshalMapJSON,
-// using dummyEnvelope with a synthetic all-zero host key. Terminal records
-// still carry the original ciphertext throughout the TTL grace period.
+// using dummyEnvelope with a synthetic all-zero host key. During Option 1
+// Phase 1 overlap, legacy ECS rows (lacking relay_mode="serverless") must be
+// invisible to and unmodifiable by serverless direct reads and mutations.
 func TestReleasedDynamoRecord(t *testing.T) {
 	store, db := newTestDDBStore(t)
 	raw, err := os.ReadFile("testdata/denied-v0.1.4.json")
@@ -1659,11 +1684,17 @@ func TestReleasedDynamoRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.items[memCompositeKey("REQ#example", "META")] = attrs
-	rec, err := store.GetRequest(context.Background(), "example", time.Unix(200, 0))
-	if err != nil {
+	if _, err := store.GetRequest(context.Background(), "example", time.Unix(200, 0)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for legacy ECS row without relay_mode=serverless, got %v", err)
+	}
+
+	// Verify the captured legacy payload format still decrypts cleanly when decoded directly.
+	var item ddbRequestItem
+	if err := attributevalue.UnmarshalMap(attrs, &item); err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.ValidateAuthRequestRecord(rec); err != nil {
+	rec := item.toAuthRequestRecord()
+	if err := protocol.ValidateRequestEnvelope(rec.Payload); err != nil {
 		t.Fatal(err)
 	}
 	if rec.State != pb.RequestState_REQUEST_STATE_DENIED || rec.Payload.Salt != nil {
@@ -1680,5 +1711,83 @@ func TestReleasedDynamoRecord(t *testing.T) {
 	rec.Payload.Salt = make([]byte, 32)
 	if _, err := e2ee.OpenRequestPayload(key, rec.Id, rec.HostId, rec.Payload); err == nil {
 		t.Fatal("retried salted failure as legacy")
+	}
+}
+
+func TestDynamoDBStoreServerlessIsolatesLegacyECSRequestRows(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store, db := newTestDDBStore(t)
+	if err := store.EnsureAccount(ctx, "user-1", now.Add(time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a pending legacy ECS row (no relay_mode attribute, ACTREQ# pointer).
+	const legacyReqID = "req_11111111111111111111111111111111"
+	legacyItem := requestToDDBItem(&pb.AuthRequestRecord{
+		Id:         legacyReqID,
+		UserId:     "user-1",
+		HostId:     "host-1",
+		State:      pb.RequestState_REQUEST_STATE_PENDING,
+		CreatedAt:  now.Unix(),
+		TriggerAt:  now.Unix(),
+		EscalateAt: now.Add(5 * time.Minute).Unix(),
+		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
+		Payload: &pb.SealedEnvelope{
+			Version:    1,
+			Salt:       bytes.Repeat([]byte{0x11}, protocol.KeySize),
+			Ciphertext: bytes.Repeat([]byte{0x22}, protocol.AESGCMTagSize+4),
+		},
+	})
+	legacyItem.RelayMode = "" // legacy ECS row
+	legacyAV, err := attributevalue.MarshalMap(legacyItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.items[memCompositeKey(requestPK(legacyReqID), metaSK())] = legacyAV
+
+	// Every direct read, binding, and conditional mutation must reject the legacy row with ErrNotFound / false
+	// and leave its stored state untouched.
+	if _, err := store.GetRequest(ctx, legacyReqID, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.GetRequestMeta(ctx, legacyReqID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRequestMeta legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.TryAcquireReadyLock(ctx, "user-1", legacyReqID, "dev-1", now.Add(45*time.Second), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("TryAcquireReadyLock legacy: got %v, want ErrNotFound", err)
+	}
+	if _, _, err := store.SnoozeRequest(ctx, "user-1", legacyReqID, now.Add(time.Minute), now.Add(5*time.Minute), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SnoozeRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.DenyRequest(ctx, "user-1", legacyReqID, nil, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DenyRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.CancelRequest(ctx, "user-1", "host-1", legacyReqID, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("CancelRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.BindHostSession(ctx, legacyReqID, "host-1", "conn-h", bytes.Repeat([]byte{0x33}, protocol.SessionNonceSize), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BindHostSession legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.BindAppSession(ctx, legacyReqID, "user-1", "dev-1", "conn-a", 1, now.Add(45*time.Second), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BindAppSession legacy: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.ExpireRequest(ctx, legacyReqID, now.Add(48*time.Hour)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ExpireRequest legacy: got %v, want ErrNotFound", err)
+	}
+	if ok, err := store.SetRequestMacGrace(ctx, "user-1", legacyReqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || ok {
+		t.Fatalf("SetRequestMacGrace legacy: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID); err != nil || ok {
+		t.Fatalf("MarkRequestMobileEscalated legacy: ok=%v err=%v", ok, err)
+	}
+
+	// Confirm the legacy row in DynamoDB remained completely unmodified (still PENDING, no bindings).
+	var stored ddbRequestItem
+	if err := attributevalue.UnmarshalMap(db.items[memCompositeKey(requestPK(legacyReqID), metaSK())], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if pb.RequestState(stored.State) != pb.RequestState_REQUEST_STATE_PENDING || stored.Attempt != 0 || stored.HostConnID != "" || stored.MobileEscalated {
+		t.Fatalf("legacy ECS row was mutated: %+v", stored)
 	}
 }

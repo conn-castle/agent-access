@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +14,30 @@ import (
 )
 
 const (
-	DefaultRelayURL = "https://relay.agent-access.dev"
-	EnvConfigDir    = "AGENT_ACCESS_CONFIG_DIR"
-	EnvRelayURL     = "AGENT_ACCESS_RELAY_URL"
+	DefaultRelayURL       = "https://api.agent-access.dev"
+	LegacyDefaultRelayURL = "https://relay.agent-access.dev"
+	DefaultWSURL          = "wss://ws.agent-access.dev"
+	EnvConfigDir          = "AGENT_ACCESS_CONFIG_DIR"
+	EnvRelayURL           = "AGENT_ACCESS_RELAY_URL"
+	EnvWSURL              = "AGENT_ACCESS_WS_URL"
 )
+
+func migrateLegacyRelayURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return raw, false
+	}
+	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "relay.agent-access.dev") {
+		return raw, false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return raw, false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return raw, false
+	}
+	return DefaultRelayURL, true
+}
 
 // HostConfig holds the host's persisted pairing identity and per-host E2EE key.
 type HostConfig struct {
@@ -86,6 +107,9 @@ func LoadConfig() (*HostConfig, error) {
 	}
 	if cfg.RelayURL == "" || cfg.HostID == "" || cfg.HostToken == "" || cfg.HostKeyBase64 == "" {
 		return nil, &CLIError{Code: ErrCodeNotPaired, ExitCode: ExitNotPaired, Message: "host config is incomplete; run `agent-access init`"}
+	}
+	if migrated, ok := migrateLegacyRelayURL(cfg.RelayURL); ok {
+		cfg.RelayURL = migrated
 	}
 	if _, err := cfg.HostKey(); err != nil {
 		return nil, &CLIError{Code: ErrCodeNotPaired, ExitCode: ExitNotPaired, Message: "host key is corrupt; run `agent-access init`"}

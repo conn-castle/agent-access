@@ -4,17 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,30 +43,47 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 type recordingNotifier struct {
 	mu          sync.Mutex
-	macEvents   []string
 	pushEvents  []string
 	clearEvents []string
+	failPush    bool
 }
 
-func (n *recordingNotifier) NotifyMac(_, reqID string, _ []string) {
-	n.mu.Lock()
-	n.macEvents = append(n.macEvents, reqID)
-	n.mu.Unlock()
-}
-func (n *recordingNotifier) NotifyMobilePush(_, reqID string, _ []*StoredDevice) {
-	n.mu.Lock()
-	n.pushEvents = append(n.pushEvents, reqID)
-	n.mu.Unlock()
-}
-func (n *recordingNotifier) ClearNotifications(_, reqID string) {
-	n.mu.Lock()
-	n.clearEvents = append(n.clearEvents, reqID)
-	n.mu.Unlock()
-}
-func (n *recordingNotifier) counts() (mac, push, clear int) {
+func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string, devices []*StoredDevice) MobilePushResult {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return len(n.macEvents), len(n.pushEvents), len(n.clearEvents)
+	if len(devices) == 0 {
+		return MobilePushResult{}
+	}
+	if n.failPush {
+		return MobilePushResult{TransientErr: len(devices)}
+	}
+	n.pushEvents = append(n.pushEvents, reqID)
+	return MobilePushResult{Sent: len(devices)}
+}
+
+func (n *recordingNotifier) ClearNotifications(_ context.Context, _, reqID string, devices []*StoredDevice) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(devices) == 0 {
+		return
+	}
+	n.clearEvents = append(n.clearEvents, reqID)
+}
+
+func (n *recordingNotifier) setFailPush(fail bool) {
+	n.mu.Lock()
+	n.failPush = fail
+	n.mu.Unlock()
+}
+
+func (n *recordingNotifier) counts() (push, clear int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.pushEvents), len(n.clearEvents)
+}
+
+func testReqID(n int) string {
+	return fmt.Sprintf("req_%032x", n)
 }
 
 func doProto(t *testing.T, handler http.Handler, method, path, bearer string, reqMsg, respMsg proto.Message) int {
@@ -224,6 +240,156 @@ func dummyEnvelope(t *testing.T, hostKey []byte, reqID, hostID string) *pb.Seale
 	return env
 }
 
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func randomSessionNonce(t *testing.T) []byte {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	return b
+}
+
+func dialServerlessWS(t *testing.T, httpBaseURL, query, bearer string, extra http.Header) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(httpBaseURL, "http") + "/?" + query
+	hdr := make(http.Header)
+	if bearer != "" {
+		hdr.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range extra {
+		hdr[k] = append([]string(nil), v...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err == nil && conn != nil {
+		conn.SetReadLimit(protocol.MaxWebSocketFrameBytes)
+	}
+	return conn, resp, err
+}
+
+func sendSocketFrame(t *testing.T, conn *websocket.Conn, frame *pb.RelaySocketFrame) {
+	t.Helper()
+	text, err := protocol.EncodeRelaySocketFrame(frame)
+	if err != nil {
+		t.Fatalf("EncodeRelaySocketFrame: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(text)); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+}
+
+func readSocketFrame(t *testing.T, conn *websocket.Conn, timeout time.Duration) (*pb.RelaySocketFrame, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	msgType, raw, err := conn.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if msgType != websocket.MessageText {
+		return nil, fmt.Errorf("expected text frame, got %v", msgType)
+	}
+	return protocol.DecodeRelaySocketFrame(raw)
+}
+
+func connectMacWS(t *testing.T, httpBaseURL, macToken string, status pb.MacPresenceStatus, shown ...string) *websocket.Conn {
+	t.Helper()
+	conn, resp, err := dialServerlessWS(t, httpBaseURL, "role=mac", macToken, nil)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("dial mac WS failed (status=%d): %v", code, err)
+	}
+	sendSocketFrame(t, conn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+			MacPresenceUpdate: &pb.MacPresenceUpdate{
+				Status:          status,
+				ShownRequestIds: shown,
+			},
+		},
+	})
+	for {
+		f, err := readSocketFrame(t, conn, 3*time.Second)
+		if err != nil {
+			t.Fatalf("mac WS handshake read: %v", err)
+		}
+		if f.GetSocketPong() != nil {
+			return conn
+		}
+	}
+}
+
+func connectHostWS(t *testing.T, httpBaseURL, reqID, hostToken string, hostNonce []byte) *websocket.Conn {
+	t.Helper()
+	if len(hostNonce) == 0 {
+		hostNonce = randomSessionNonce(t)
+	}
+	conn, resp, err := dialServerlessWS(t, httpBaseURL, "role=host&request_id="+reqID, hostToken, nil)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("dial host WS failed (status=%d): %v", code, err)
+	}
+	sendSocketFrame(t, conn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_HostSessionJoin{
+			HostSessionJoin: &pb.HostSessionJoin{HostNonce: hostNonce},
+		},
+	})
+	f, err := readSocketFrame(t, conn, 3*time.Second)
+	if err != nil {
+		t.Fatalf("read HostSessionJoined: %v", err)
+	}
+	if f.GetHostSessionJoined() == nil {
+		t.Fatalf("expected HostSessionJoined, got %+v", f)
+	}
+	return conn
+}
+
+func connectAppWS(t *testing.T, httpBaseURL, reqID string, attempt uint32, deviceToken string) (*websocket.Conn, []byte) {
+	t.Helper()
+	conn, resp, err := dialServerlessWS(t, httpBaseURL, fmt.Sprintf("role=app&request_id=%s&attempt=%d", reqID, attempt), deviceToken, nil)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("dial app WS failed (status=%d): %v", code, err)
+	}
+	sendSocketFrame(t, conn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_AppSessionJoin{
+			AppSessionJoin: &pb.AppSessionJoin{},
+		},
+	})
+	f, err := readSocketFrame(t, conn, 3*time.Second)
+	if err != nil {
+		t.Fatalf("read AppSessionJoined: %v", err)
+	}
+	joined := f.GetAppSessionJoined()
+	if joined == nil || len(joined.HostNonce) != 32 {
+		t.Fatalf("expected AppSessionJoined with 32-byte host_nonce, got %+v", f)
+	}
+	return conn, joined.HostNonce
+}
+
 func TestAccountKeyRaceGuard(t *testing.T) {
 	srv, _, _, _, _, _, macToken, _, iosToken, _, _, _ := setupTestEnv(t)
 
@@ -236,14 +402,12 @@ func TestAccountKeyRaceGuard(t *testing.T) {
 		t.Fatalf("expected first key registration to create %s, got status=%d resp=%+v", keyA, code, &resp1)
 	}
 
-	// Second device with same key succeeds idempotently.
 	var resp2 pb.RegisterAccountKeyResponse
 	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/account/key", iosToken, &pb.RegisterAccountKeyRequest{KeyId: keyA}, &resp2)
 	if code != http.StatusOK || resp2.Created || resp2.KeyId != keyA {
 		t.Fatalf("expected idempotent match, got status=%d resp=%+v", code, &resp2)
 	}
 
-	// Second device attempting to mint a different key gets 409 Conflict with existing key_id.
 	var resp3 pb.RegisterAccountKeyResponse
 	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/account/key", iosToken, &pb.RegisterAccountKeyRequest{KeyId: keyB}, &resp3)
 	if code != http.StatusConflict || resp3.Created || resp3.KeyId != keyA {
@@ -253,11 +417,12 @@ func TestAccountKeyRaceGuard(t *testing.T) {
 
 func TestAtomicFirstReadyWinsLock(t *testing.T) {
 	srv, _, _, _, _, macID, macToken, iosID, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+	reqID := testReqID(1)
 
 	var created pb.AuthRequestRecord
 	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-race",
-		Payload: dummyEnvelope(t, hostKey, "req-race", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, &created)
 	if code != http.StatusCreated {
 		t.Fatalf("create status %d", code)
@@ -268,11 +433,11 @@ func TestAtomicFirstReadyWinsLock(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		results <- doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-race/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil)
+		results <- doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil)
 	}()
 	go func() {
 		defer wg.Done()
-		results <- doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-race/ready", iosToken, &pb.ReadyRequest{DeviceId: iosID}, nil)
+		results <- doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", iosToken, &pb.ReadyRequest{DeviceId: iosID}, nil)
 	}()
 	wg.Wait()
 	close(results)
@@ -293,372 +458,361 @@ func TestAtomicFirstReadyWinsLock(t *testing.T) {
 	}
 }
 
-func TestPresenceAckEscalationSnoozeAndExpiry(t *testing.T) {
-	srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestParkedMacPresenceAckEscalationSnoozeAndExpiry(t *testing.T) {
+	srv, _, clk, notif, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
 	ctx := context.Background()
 
-	// 1. Online unlocked Mac -> notifies Mac first, NO mobile push yet.
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-	}, nil)
-	if code != http.StatusNoContent {
-		t.Fatalf("presence status %d", code)
+	// 1. Online unlocked Mac via parked WS -> notifies Mac via RequestsChanged poke, NO mobile push yet.
+	macConn := connectMacWS(t, ts.URL, macToken, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+	defer macConn.CloseNow()
+
+	reqID := testReqID(10)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create status %d", code)
+	}
+	poke, err := readSocketFrame(t, macConn, 3*time.Second)
+	if err != nil || poke.GetRequestsChanged() == nil {
+		t.Fatalf("expected RequestsChanged poke on Mac WS, got frame=%+v err=%v", poke, err)
+	}
+	if pushC, _ := notif.counts(); pushC != 0 {
+		t.Fatalf("expected 0 mobile pushes initially, got %d", pushC)
 	}
 
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-1",
-		Payload: dummyEnvelope(t, hostKey, "req-1", hostID),
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("create req-1 status %d", code)
-	}
-	macC, pushC, _ := notif.counts()
-	if macC != 1 || pushC != 0 {
-		t.Fatalf("expected mac=1 push=0, got mac=%d push=%d", macC, pushC)
-	}
-
-	// 2. Mac acks shown within 10s -> stays Mac-only past 10s!
+	// 2. Mac acks shown within 10s -> prevents 10s ack-timeout escalation.
 	clk.Advance(5 * time.Second)
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		ShownRequestIds: []string{"req-1"},
-	}, nil)
-	clk.Advance(15 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ = notif.counts()
-	if pushC != 0 {
-		t.Fatalf("expected no mobile push after Mac ack at +20s, got push=%d", pushC)
+	sendSocketFrame(t, macConn, &pb.RelaySocketFrame{
+		Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+			MacPresenceUpdate: &pb.MacPresenceUpdate{
+				Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+				ShownRequestIds: []string{reqID},
+			},
+		},
+	})
+	if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+		t.Fatalf("expected SocketPong, got %+v err=%v", f, err)
 	}
 
-	// Renew Mac presence lease across the 5-minute window so lease doesn't expire early.
-	for i := 0; i < 9; i++ {
-		clk.Advance(30 * time.Second)
-		doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		}, nil)
-	}
-	// Now at 5s + 15s + 270s = 290s (< 5m): still no mobile push.
-	_, pushC, _ = notif.counts()
-	if pushC != 0 {
-		t.Fatalf("expected no mobile push before 5m (290s), got push=%d", pushC)
+	clk.Advance(20 * time.Second)
+	srv.FireDueTimers(ctx)
+	if pushC, _ := notif.counts(); pushC != 0 {
+		t.Fatalf("expected ack to suppress 10s timeout escalation, got push=%d", pushC)
 	}
 
-	// Cross 5 minutes -> escalates to mobile push!
-	clk.Advance(15 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ = notif.counts()
-	if pushC != 1 {
-		t.Fatalf("expected mobile push at +5m, got push=%d", pushC)
+	// 3. Advance past 5m -> escalates to iOS.
+	clk.Advance(5 * time.Minute)
+	srv.FireDueTimers(ctx)
+	if pushC, _ := notif.counts(); pushC != 1 {
+		t.Fatalf("expected 1 mobile push after 5m escalation, got %d", pushC)
 	}
 
-	// 3. Snooze for 15 minutes -> clears notifications, reports snoozed, then runs a FRESH Mac-first +5m cycle!
+	// 4. Snooze 15m -> clears mobile notifications and starts a fresh cycle on resume.
 	var snoozed pb.AuthRequestRecord
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-1/snooze", macToken, &pb.SnoozeRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/snooze", macToken, &pb.SnoozeRequest{
 		DurationSeconds: 15 * 60,
-	}, &snoozed)
-	if code != http.StatusOK || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED || snoozed.SnoozeUntil == nil {
-		t.Fatalf("unexpected snooze response: code=%d rec=%+v", code, &snoozed)
+	}, &snoozed); code != http.StatusOK || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
+		t.Fatalf("snooze status=%d state=%v", code, snoozed.State)
 	}
-	_, _, clearC := notif.counts()
-	if clearC != 1 {
-		t.Fatalf("expected clear notification on snooze, got %d", clearC)
+	if _, clearC := notif.counts(); clearC != 1 {
+		t.Fatalf("expected 1 clear notification on snooze, got %d", clearC)
+	}
+	// Drain RequestsChanged poke emitted by snooze.
+	if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetRequestsChanged() == nil {
+		t.Fatalf("expected RequestsChanged after snooze, got %+v err=%v", f, err)
 	}
 
-	// Advance 15 minutes with Mac online -> wakes back to pending and notifies Mac first (no immediate push!).
+	// Resume at +15m -> pokes Mac again, still no second push yet until 10s ack timeout.
 	clk.Advance(15 * time.Minute)
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-	}, nil)
-	macC, pushC, _ = notif.counts()
-	if macC != 2 || pushC != 1 {
-		t.Fatalf("expected fresh Mac notify on snooze wake (mac=2, push=1), got mac=%d push=%d", macC, pushC)
+	srv.FireDueTimers(ctx)
+	if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetRequestsChanged() == nil {
+		t.Fatalf("expected RequestsChanged on snooze resume, got %+v err=%v", f, err)
+	}
+	if pushC, _ := notif.counts(); pushC != 1 {
+		t.Fatalf("expected no immediate push on snooze resume while Mac unlocked, got %d", pushC)
 	}
 
-	// Now do NOT ack shown -> 10s ack timeout escalates immediately!
-	clk.Advance(10 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ = notif.counts()
-	if pushC != 2 {
-		t.Fatalf("expected immediate mobile escalation on 10s Mac ack timeout, got push=%d", pushC)
+	// 5. No shown-ack within 10s -> escalates via 10s ack timeout.
+	clk.Advance(11 * time.Second)
+	srv.FireDueTimers(ctx)
+	if pushC, _ := notif.counts(); pushC != 2 {
+		t.Fatalf("expected 2nd mobile push after 10s unacked resume, got %d", pushC)
 	}
 
-	// 4. Advance past 24 hours -> expires cleanly!
+	// 6. 24h expiry clears mobile notifications and transitions to EXPIRED.
 	clk.Advance(24 * time.Hour)
-	srv.StepScheduler(ctx)
-	var afterExpiry pb.AuthRequestRecord
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-1", hostToken, nil, &afterExpiry)
-	if afterExpiry.State != pb.RequestState_REQUEST_STATE_EXPIRED {
-		t.Fatalf("expected EXPIRED after 24h, got %v", afterExpiry.State)
+	srv.FireDueTimers(ctx)
+	var after pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &after); code != http.StatusOK || after.State != pb.RequestState_REQUEST_STATE_EXPIRED {
+		t.Fatalf("expected EXPIRED, got code=%d state=%v", code, after.State)
+	}
+	if _, clearC := notif.counts(); clearC != 2 {
+		t.Fatalf("expected clear notification on expiry, got %d", clearC)
 	}
 }
 
-func TestImmediateMobileEscalationOnMacLockAndNoMac(t *testing.T) {
-	srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
+	t.Run("no_mac_connected_escalates_immediately", func(t *testing.T) {
+		srv, _, _, notif, _, _, _, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+		reqID := testReqID(20)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		if pushC, _ := notif.counts(); pushC != 1 {
+			t.Fatalf("expected immediate mobile push with no Mac connected, got %d", pushC)
+		}
+	})
 
-	// Case A: No Mac online -> immediate mobile escalation.
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-nomac",
-		Payload: dummyEnvelope(t, hostKey, "req-nomac", hostID),
-	}, nil)
-	macC, pushC, _ := notif.counts()
-	if macC != 0 || pushC != 1 {
-		t.Fatalf("expected immediate mobile push with no Mac online, got mac=%d push=%d", macC, pushC)
+	for _, status := range []pb.MacPresenceStatus{
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING,
+	} {
+		t.Run("mac_"+status.String(), func(t *testing.T) {
+			srv, _, clk, notif, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			macConn := connectMacWS(t, ts.URL, macToken, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+			defer macConn.CloseNow()
+
+			reqID := testReqID(21 + int(status))
+			if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+				Id:      reqID,
+				Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+			}, nil); code != http.StatusCreated {
+				t.Fatalf("create status %d", code)
+			}
+			_, _ = readSocketFrame(t, macConn, 3*time.Second) // drain poke
+
+			clk.Advance(2 * time.Second)
+			sendSocketFrame(t, macConn, &pb.RelaySocketFrame{
+				Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+					MacPresenceUpdate: &pb.MacPresenceUpdate{Status: status},
+				},
+			})
+			if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+				t.Fatalf("expected SocketPong after presence update, got %+v err=%v", f, err)
+			}
+
+			if pushC, _ := notif.counts(); pushC != 1 {
+				t.Fatalf("expected immediate mobile push on %v, got %d", status, pushC)
+			}
+		})
 	}
 
-	// Case B: Mac online & acks shown, then Mac locks -> immediate mobile escalation!
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-	}, nil)
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-lock",
-		Payload: dummyEnvelope(t, hostKey, "req-lock", hostID),
-	}, nil)
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		ShownRequestIds: []string{"req-lock"},
-	}, nil)
-	_, pushC, _ = notif.counts()
-	if pushC != 1 {
-		t.Fatalf("expected no push yet while Mac unlocked, got %d", pushC)
-	}
+	t.Run("mac_unexpected_disconnect_uses_45s_grace", func(t *testing.T) {
+		srv, _, clk, notif, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		ctx := context.Background()
 
-	clk.Advance(2 * time.Second)
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
-	}, nil)
-	_, pushC, _ = notif.counts()
-	if pushC != 2 {
-		t.Fatalf("expected immediate push when last Mac locks, got push=%d", pushC)
-	}
+		macConn := connectMacWS(t, ts.URL, macToken, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+		reqID := testReqID(25)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		_, _ = readSocketFrame(t, macConn, 3*time.Second)
+
+		// Ack shown so 10s ack timeout won't fire.
+		sendSocketFrame(t, macConn, &pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+				MacPresenceUpdate: &pb.MacPresenceUpdate{
+					Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+					ShownRequestIds: []string{reqID},
+				},
+			},
+		})
+		if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+			t.Fatalf("expected SocketPong after ack, got %+v err=%v", f, err)
+		}
+
+		// Disconnect Mac unexpectedly -> sets 45s mac_grace_until BEFORE deleting WSMAC.
+		_ = macConn.Close(websocket.StatusNormalClosure, "drop")
+		waitUntil(t, 2*time.Second, "mac disconnect processed", func() bool {
+			macs, _ := srv.store.ListWSMacs(ctx, "user-1", clk.Now())
+			return len(macs) == 0
+		})
+		if pushC, _ := notif.counts(); pushC != 0 {
+			t.Fatalf("expected 45s grace before escalating on Mac disconnect, got push=%d", pushC)
+		}
+
+		// At +44s still within grace.
+		clk.Advance(44 * time.Second)
+		srv.FireDueTimers(ctx)
+		if pushC, _ := notif.counts(); pushC != 0 {
+			t.Fatalf("expected no push before 45s grace expires, got %d", pushC)
+		}
+
+		// At +45s grace expires and escalates to mobile.
+		clk.Advance(1 * time.Second)
+		srv.FireDueTimers(ctx)
+		if pushC, _ := notif.counts(); pushC != 1 {
+			t.Fatalf("expected mobile push after 45s disconnect grace, got %d", pushC)
+		}
+	})
+
+	t.Run("transient_apns_failure_retries_after_30s", func(t *testing.T) {
+		srv, _, clk, notif, _, _, _, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+		ctx := context.Background()
+		notif.setFailPush(true)
+
+		reqID := testReqID(26)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		if pushC, _ := notif.counts(); pushC != 0 {
+			t.Fatalf("expected 0 successful pushes while APNs fails, got %d", pushC)
+		}
+
+		// Still failing until 30s backoff passes.
+		notif.setFailPush(false)
+		clk.Advance(29 * time.Second)
+		srv.FireDueTimers(ctx)
+		if pushC, _ := notif.counts(); pushC != 0 {
+			t.Fatalf("expected no retry before 30s backoff, got %d", pushC)
+		}
+
+		clk.Advance(1 * time.Second)
+		srv.FireDueTimers(ctx)
+		if pushC, _ := notif.counts(); pushC != 1 {
+			t.Fatalf("expected APNs retry to succeed at 30s, got %d", pushC)
+		}
+	})
+
+	t.Run("zero_mobile_tokens_marks_escalated_without_loop", func(t *testing.T) {
+		srv, store, _, notif, userToken, _, _, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+		ctx := context.Background()
+		// Revoke the iPhone so user has 0 mobile tokens.
+		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
+			t.Fatalf("revoke ios status %d", code)
+		}
+		reqID := testReqID(27)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		if pushC, _ := notif.counts(); pushC != 0 {
+			t.Fatalf("expected 0 pushes with no mobile tokens, got %d", pushC)
+		}
+		meta, err := store.GetRequestMeta(ctx, reqID)
+		if err != nil || !meta.MobileEscalated {
+			t.Fatalf("expected mobile_escalated=true with 0 mobile tokens, got meta=%+v err=%v", meta, err)
+		}
+	})
 }
 
 func TestSubscriptionInactiveAndHostRevocation(t *testing.T) {
-	srv, store, clk, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	srv, store, clk, _, userToken, _, _, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	ctx := context.Background()
 
-	// Create one active request while entitled.
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-active",
-		Payload: dummyEnvelope(t, hostKey, "req-active", hostID),
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("create req-active: %d", code)
-	}
-
-	// Lapse subscription: new requests fail with 402 SUBSCRIPTION_INACTIVE,
-	// while existing pending request can still be queried/denied.
-	if err := store.SetAccountEntitlement(context.Background(), "user-1", clk.Now().Add(-time.Minute)); err != nil {
-		t.Fatalf("SetAccountEntitlement: %v", err)
-	}
+	_ = store.EnsureAccount(ctx, "user-1", clk.Now().Add(-time.Minute), clk.Now())
 	var errResp pb.ErrorResponse
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-lapsed",
-		Payload: dummyEnvelope(t, hostKey, "req-lapsed", hostID),
-	}, &errResp)
-	if code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
-		t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE, got code=%d err=%+v", code, &errResp)
-	}
-	var existing pb.AuthRequestRecord
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-active", hostToken, nil, &existing)
-	if code != http.StatusOK || existing.State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected existing request to stay accessible, got %d %v", code, existing.State)
+	reqID1 := testReqID(30)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID1,
+		Payload: dummyEnvelope(t, hostKey, reqID1, hostID),
+	}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
+		t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE, got %d %+v", code, &errResp)
 	}
 
-	// Revoke host -> host token immediately rejected with 401.
-	code = doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+hostID, macToken, nil, nil)
-	if code != http.StatusNoContent {
+	_ = store.EnsureAccount(ctx, "user-1", clk.Now().Add(24*time.Hour), clk.Now())
+	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+hostID, userToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("revoke host status %d", code)
 	}
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-active", hostToken, nil, nil)
-	if code != http.StatusUnauthorized {
-		t.Fatalf("expected revoked host token to fail with 401, got %d", code)
+	reqID2 := testReqID(31)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID2,
+		Payload: dummyEnvelope(t, hostKey, reqID2, hostID),
+	}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after host revocation, got %d", code)
 	}
-	// Verify state string helper coverage.
-	if protocol.FormatRequestState(pb.RequestState_REQUEST_STATE_IN_PROGRESS) != "in-progress" {
-		t.Fatal("unexpected format state")
-	}
-}
-
-func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for: %s", desc)
-}
-
-func randomSessionNonce(t *testing.T) []byte {
-	t.Helper()
-	b := make([]byte, protocol.SessionNonceSize)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatalf("rand.Read: %v", err)
-	}
-	return b
-}
-
-func dialTestWSWithHeader(t *testing.T, httpBaseURL, path, bearer string, extra http.Header) (*websocket.Conn, *http.Response) {
-	t.Helper()
-	wsURL := "ws" + strings.TrimPrefix(httpBaseURL, "http") + path
-	hdr := http.Header{
-		"Authorization": []string{"Bearer " + bearer},
-	}
-	for k, vals := range extra {
-		hdr[k] = vals
-	}
-	if strings.HasSuffix(path, "/host") && hdr.Get(protocol.HostNonceHeader) == "" {
-		hdr.Set(protocol.HostNonceHeader, base64.RawURLEncoding.EncodeToString(randomSessionNonce(t)))
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPHeader: hdr,
-	})
-	if err != nil {
-		t.Fatalf("dial ws %s: %v", path, err)
-	}
-	return conn, resp
-}
-
-func dialTestWS(t *testing.T, httpBaseURL, path, bearer string) *websocket.Conn {
-	t.Helper()
-	conn, _ := dialTestWSWithHeader(t, httpBaseURL, path, bearer, nil)
-	return conn
-}
-
-func waitForHostAttached(t *testing.T, srv *Server, reqID string) {
-	t.Helper()
-	waitUntil(t, 2*time.Second, "host attached for "+reqID, func() bool {
-		return srv.hub.hasOnlineHost(reqID)
-	})
-}
-
-func waitForAppAttached(t *testing.T, srv *Server, reqID string, attempt uint32) {
-	t.Helper()
-	waitUntil(t, 2*time.Second, "app attached for "+reqID, func() bool {
-		srv.hub.mu.Lock()
-		sess := srv.hub.sessions[reqID]
-		srv.hub.mu.Unlock()
-		if sess == nil {
-			return false
-		}
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		return sess.app != nil && sess.attempt == attempt
-	})
 }
 
 func TestDeleteAccountRevokesSessionsHostsAndRequests(t *testing.T) {
 	srv, store, _, _, userToken, _, macToken, _, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
 	ctx := context.Background()
 
-	// Create a second user to verify deletion is strictly scoped to the caller's userID.
 	var otherSession pb.DevSessionResponse
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
 		UserId:             "user-2",
 		ActiveSubscription: true,
-	}, &otherSession)
-	if code != http.StatusOK {
+	}, &otherSession); code != http.StatusOK {
 		t.Fatalf("user-2 dev session status %d", code)
 	}
 
-	// Create a request for user-1.
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-del-acct",
-		Payload: dummyEnvelope(t, hostKey, "req-del-acct", hostID),
-	}, nil)
-	if code != http.StatusCreated {
+	reqID := testReqID(40)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
 
-	// Host token cannot delete an account.
-	code = doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", hostToken, nil, nil)
-	if code != http.StatusForbidden {
+	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", hostToken, nil, nil); code != http.StatusForbidden {
 		t.Fatalf("expected 403 for host token deleting account, got %d", code)
 	}
-
-	// User token deletes account -> 204 No Content.
-	code = doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", userToken, nil, nil)
-	if code != http.StatusNoContent {
+	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", userToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("expected 204 deleting account, got %d", code)
 	}
 
-	// All tokens belonging to user-1 (user, mac, ios, host) must now be rejected with 401.
 	for name, tok := range map[string]string{
 		"user": userToken,
 		"mac":  macToken,
 		"ios":  iosToken,
 		"host": hostToken,
 	} {
-		code = doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", tok, nil, nil)
-		if code != http.StatusUnauthorized {
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", tok, nil, nil); code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for deleted user's %s token, got %d", name, code)
 		}
 	}
 
-	// Account, devices, hosts, and requests for user-1 must be removed from store.
 	if _, err := store.GetAccount(ctx, "user-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for deleted account, got %v", err)
 	}
-	if _, err := store.GetRequest(ctx, "req-del-acct", time.Now()); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetRequest(ctx, reqID, time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for deleted user's request, got %v", err)
 	}
 	devs, hosts, err := store.ListDevicesAndHosts(ctx, "user-1")
-	if err != nil {
-		t.Fatalf("ListDevicesAndHosts: %v", err)
+	if err != nil || len(devs) != 0 || len(hosts) != 0 {
+		t.Fatalf("expected 0 devices/hosts after deletion, got devs=%d hosts=%d err=%v", len(devs), len(hosts), err)
 	}
-	if len(devs) != 0 || len(hosts) != 0 {
-		t.Fatalf("expected 0 devices and 0 hosts after account deletion, got devs=%d hosts=%d", len(devs), len(hosts))
-	}
-
-	// user-2 remains unaffected.
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", otherSession.SessionToken, nil, nil)
-	if code != http.StatusOK {
-		t.Fatalf("expected user-2 session to remain valid (200), got %d", code)
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", otherSession.SessionToken, nil, nil); code != http.StatusOK {
+		t.Fatalf("expected user-2 session still valid (200), got %d", code)
 	}
 }
 
 func TestListDevices(t *testing.T) {
 	srv, _, _, _, userToken, macID, _, iosID, _, hostID, hostToken, _ := setupTestEnv(t)
 
-	// Host token cannot list devices.
-	code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", hostToken, nil, nil)
-	if code != http.StatusForbidden {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", hostToken, nil, nil); code != http.StatusForbidden {
 		t.Fatalf("expected 403 for host token on GET /v1/devices, got %d", code)
 	}
-
 	var resp pb.ListDevicesResponse
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", userToken, nil, &resp)
-	if code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", userToken, nil, &resp); code != http.StatusOK {
 		t.Fatalf("expected 200 on GET /v1/devices, got %d", code)
 	}
-	if len(resp.Devices) != 2 || len(resp.Hosts) != 1 {
-		t.Fatalf("expected 2 devices and 1 host, got devices=%d hosts=%d", len(resp.Devices), len(resp.Hosts))
+	if len(resp.Devices) != 2 || len(resp.Hosts) != 1 || resp.Hosts[0].Id != hostID {
+		t.Fatalf("unexpected devices/hosts: %+v", &resp)
 	}
-	byID := make(map[string]*pb.DeviceRecord, len(resp.Devices))
-	for _, d := range resp.Devices {
-		byID[d.Id] = d
-	}
-	if d, ok := byID[macID]; !ok || d.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS {
-		t.Fatalf("unexpected or missing mac device: %+v", byID)
-	}
-	if d, ok := byID[iosID]; !ok || d.Platform != pb.DevicePlatform_DEVICE_PLATFORM_IOS {
-		t.Fatalf("unexpected or missing ios device: %+v", byID)
-	}
-	if resp.Hosts[0].Id != hostID || resp.Hosts[0].Name != "devbox" {
-		t.Fatalf("unexpected host: %+v", resp.Hosts[0])
-	}
-
-	// Revoke iOS device and confirm GET /v1/devices reflects removal.
-	code = doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil)
-	if code != http.StatusNoContent {
+	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("revoke ios status %d", code)
 	}
 	var respAfter pb.ListDevicesResponse
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", userToken, nil, &respAfter)
-	if code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/devices", userToken, nil, &respAfter); code != http.StatusOK {
 		t.Fatalf("GET /v1/devices after revoke status %d", code)
 	}
 	if len(respAfter.Devices) != 1 || respAfter.Devices[0].Id != macID {
@@ -666,160 +820,33 @@ func TestListDevices(t *testing.T) {
 	}
 }
 
-func TestSilentMacLeaseExpirationTriggersMobileEscalation(t *testing.T) {
-	srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ctx := context.Background()
-
-	// Mac comes online unlocked (45s lease).
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-	}, nil)
-	if code != http.StatusNoContent {
-		t.Fatalf("presence status %d", code)
-	}
-
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-lease-exp",
-		Payload: dummyEnvelope(t, hostKey, "req-lease-exp", hostID),
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	// Ack shown within 5s so the 10s ack timeout does not fire.
-	clk.Advance(5 * time.Second)
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		ShownRequestIds: []string{"req-lease-exp"},
-	}, nil)
-	if code != http.StatusNoContent {
-		t.Fatalf("presence ack status %d", code)
-	}
-	_, pushC, _ := notif.counts()
-	if pushC != 0 {
-		t.Fatalf("expected no mobile push yet, got %d", pushC)
-	}
-
-	// Advance 44s from the ack (still < 45s lease TTL) -> no escalation yet.
-	clk.Advance(44 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ = notif.counts()
-	if pushC != 0 {
-		t.Fatalf("expected no mobile push before 45s lease expiry, got %d", pushC)
-	}
-
-	// Cross 45s lease TTL without sending LOCKED/OFFLINE -> silent lease expiration triggers mobile escalation!
-	clk.Advance(1 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ = notif.counts()
-	if pushC != 1 {
-		t.Fatalf("expected mobile push upon silent 45s Mac lease expiration, got %d", pushC)
-	}
-}
-
-func TestImmediateMobileEscalationOnMacSleepingAndOffline(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		reqID  string
-		status pb.MacPresenceStatus
-	}{
-		{
-			name:   "sleeping",
-			reqID:  "req-sleep",
-			status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING,
-		},
-		{
-			name:   "offline",
-			reqID:  "req-offline-status",
-			status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_OFFLINE,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-
-			code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-				Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-			}, nil)
-			if code != http.StatusNoContent {
-				t.Fatalf("presence online status %d", code)
-			}
-
-			code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-				Id:      tc.reqID,
-				Payload: dummyEnvelope(t, hostKey, tc.reqID, hostID),
-			}, nil)
-			if code != http.StatusCreated {
-				t.Fatalf("create request status %d", code)
-			}
-
-			code = doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-				Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-				ShownRequestIds: []string{tc.reqID},
-			}, nil)
-			if code != http.StatusNoContent {
-				t.Fatalf("presence ack status %d", code)
-			}
-			_, pushC, _ := notif.counts()
-			if pushC != 0 {
-				t.Fatalf("expected no mobile push while unlocked, got %d", pushC)
-			}
-
-			clk.Advance(2 * time.Second)
-			code = doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-				Status: tc.status,
-			}, nil)
-			if code != http.StatusNoContent {
-				t.Fatalf("presence %s status %d", tc.name, code)
-			}
-			_, pushC, _ = notif.counts()
-			if pushC != 1 {
-				t.Fatalf("expected immediate mobile push on %s, got %d", tc.name, pushC)
-			}
-		})
-	}
-}
-
 func TestSnoozeClampedTo24hExpiresAt(t *testing.T) {
 	srv, _, clk, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	reqID := testReqID(50)
 
 	var created pb.AuthRequestRecord
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-snooze-clamp",
-		Payload: dummyEnvelope(t, hostKey, "req-snooze-clamp", hostID),
-	}, &created)
-	if code != http.StatusCreated {
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+	}, &created); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
 
-	// Advance to 10 minutes before 24h expiry.
 	clk.Advance(24*time.Hour - 10*time.Minute)
-
 	var snoozed pb.AuthRequestRecord
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-snooze-clamp/snooze", macToken, &pb.SnoozeRequest{
-		DurationSeconds: 30 * 60, // 30m > 10m remaining
-	}, &snoozed)
-	if code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/snooze", macToken, &pb.SnoozeRequest{
+		DurationSeconds: 30 * 60,
+	}, &snoozed); code != http.StatusOK {
 		t.Fatalf("snooze status %d", code)
 	}
-	if snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
-		t.Fatalf("expected SNOOZED, got %v", snoozed.State)
-	}
-	if snoozed.TriggerAt != created.ExpiresAt {
-		t.Fatalf("expected TriggerAt clamped to ExpiresAt (%d), got %d", created.ExpiresAt, snoozed.TriggerAt)
-	}
-	if snoozed.SnoozeUntil == nil || *snoozed.SnoozeUntil != created.ExpiresAt {
-		t.Fatalf("expected SnoozeUntil clamped to ExpiresAt (%d), got %v", created.ExpiresAt, snoozed.SnoozeUntil)
-	}
-	if snoozed.EscalateAt != created.ExpiresAt {
-		t.Fatalf("expected EscalateAt clamped to ExpiresAt (%d), got %d", created.ExpiresAt, snoozed.EscalateAt)
+	if snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED || snoozed.TriggerAt != created.ExpiresAt || snoozed.GetSnoozeUntil() != created.ExpiresAt {
+		t.Fatalf("expected snooze clamped to expires_at=%d, got %+v", created.ExpiresAt, &snoozed)
 	}
 
-	// Advancing to expires_at expires the request instead of resuming snooze.
 	clk.Advance(10 * time.Minute)
-	srv.StepScheduler(context.Background())
+	srv.FireDueTimers(context.Background())
 	var after pb.AuthRequestRecord
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-snooze-clamp", hostToken, nil, &after)
-	if code != http.StatusOK || after.State != pb.RequestState_REQUEST_STATE_EXPIRED {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &after); code != http.StatusOK || after.State != pb.RequestState_REQUEST_STATE_EXPIRED {
 		t.Fatalf("expected EXPIRED at expires_at, got code=%d state=%v", code, after.State)
 	}
 }
@@ -833,13 +860,12 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 			t.Fatalf("StartHostPairing: %v", err)
 		}
 		var initResp pb.PairingInitResponse
-		code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
 			LookupId:         hp.LookupID,
 			HostEphemeralPub: hp.PublicKey,
 			PubMac:           hp.PubMAC,
 			HostName:         hp.HostName,
-		}, &initResp)
-		if code != http.StatusCreated {
+		}, &initResp); code != http.StatusCreated {
 			t.Fatalf("pairing init status %d", code)
 		}
 		return hp, initResp.PollToken
@@ -855,7 +881,6 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 		return rec.Code
 	}
 
-	// 1. Bad or missing X-Pairing-Poll-Token -> 401.
 	hp1, pollTok1 := startPairing("host-1")
 	if code := pollWithToken(hp1.LookupID, ""); code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for missing X-Pairing-Poll-Token, got %d", code)
@@ -864,7 +889,6 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 		t.Fatalf("expected 401 for bad X-Pairing-Poll-Token, got %d", code)
 	}
 
-	// 2. Double-approve conflict -> 409.
 	var view1 pb.PairingSessionView
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hp1.LookupID, macToken, nil, &view1); code != http.StatusOK {
 		t.Fatalf("pairing get status %d", code)
@@ -891,15 +915,12 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hp1.LookupID+"/approve", macToken, approveReq, nil); code != http.StatusOK {
 		t.Fatalf("first pairing approve status %d", code)
 	}
-	// GET after approve -> 409 Conflict.
 	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hp1.LookupID, macToken, nil, nil); code != http.StatusConflict {
 		t.Fatalf("expected 409 on GET after approve, got %d", code)
 	}
-	// Second approve -> 409 Conflict.
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hp1.LookupID+"/approve", macToken, approveReq, nil); code != http.StatusConflict {
 		t.Fatalf("expected 409 on double approve, got %d", code)
 	}
-	// Valid poll succeeds once, then pairing is consumed (404 on second poll).
 	if code := pollWithToken(hp1.LookupID, pollTok1); code != http.StatusOK {
 		t.Fatalf("expected 200 on valid poll, got %d", code)
 	}
@@ -907,11 +928,9 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 		t.Fatalf("expected 404 after one-time poll consumption, got %d", code)
 	}
 
-	// 3. Pairing expiration on Get, Approve, and Poll -> 410 Gone.
 	hpGet, _ := startPairing("host-exp-get")
 	hpApprove, _ := startPairing("host-exp-approve")
 	hpPoll, pollTokExp := startPairing("host-exp-poll")
-
 	clk.Advance(DefaultConfig().PairingLifetime)
 
 	var errResp pb.ErrorResponse
@@ -927,1023 +946,438 @@ func TestPairingExpirationBadPollTokenAndDoubleApproveConflict(t *testing.T) {
 	}
 }
 
-func TestAppSessionHostOfflineReturns503AndReleasesLock(t *testing.T) {
-	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestDenyAndCompleteRequestValidation(t *testing.T) {
+	srv, _, clk, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
 
-	code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-host-offline",
-		Payload: dummyEnvelope(t, hostKey, "req-host-offline", hostID),
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	var readyResp pb.ReadyResponse
-	code = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-host-offline/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, &readyResp)
-	if code != http.StatusOK || readyResp.Request.Attempt != 1 {
-		t.Fatalf("ready status %d resp=%+v", code, &readyResp)
-	}
-
-	// Host has not connected /v1/sessions/{id}/host -> /app must return 503 and release lock.
-	var errResp pb.ErrorResponse
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/sessions/req-host-offline/app?attempt=1", macToken, nil, &errResp)
-	if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
-		t.Fatalf("expected 503 SERVICE_UNREACHABLE, got code=%d err=%+v", code, &errResp)
-	}
-
-	var cur pb.AuthRequestRecord
-	code = doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-host-offline", hostToken, nil, &cur)
-	if code != http.StatusOK || cur.State != pb.RequestState_REQUEST_STATE_PENDING || cur.ActiveDeviceId != nil {
-		t.Fatalf("expected lock released back to PENDING, got code=%d rec=%+v", code, &cur)
-	}
-
-	srv.hub.mu.Lock()
-	sessionCount := len(srv.hub.sessions)
-	srv.hub.mu.Unlock()
-	if sessionCount != 0 {
-		t.Fatalf("expected 0 hub sessions after 503 host-offline, got %d", sessionCount)
-	}
-}
-
-type spyReleaseStore struct {
-	*MemoryStore
-	releaseCalls atomic.Int32
-}
-
-func (s *spyReleaseStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
-	s.releaseCalls.Add(1)
-	return s.MemoryStore.ReleaseReadyLock(ctx, requestID, attempt, now)
-}
-
-func TestSessionHubCleanupOnCompletedOutcome(t *testing.T) {
-	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
-	memStore := NewMemoryStore()
-	spy := &spyReleaseStore{MemoryStore: memStore}
-	notif := &recordingNotifier{}
-	cfg := DefaultConfig()
-	cfg.EnableDevAuth = true
-	srv := NewServer(spy, clk, notif, nil, cfg)
-
-	// Setup user, device, and paired host against the spy store server.
-	var devResp pb.DevSessionResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
-		UserId:             "user-1",
-		ActiveSubscription: true,
-	}, &devResp); code != http.StatusOK {
-		t.Fatalf("dev session status %d", code)
-	}
-	var macResp pb.RegisterDeviceResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", devResp.SessionToken, &pb.RegisterDeviceRequest{
-		Name:     "Mac",
-		Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
-	}, &macResp); code != http.StatusCreated {
-		t.Fatalf("register mac status %d", code)
-	}
-	macID, macToken := macResp.Device.Id, macResp.DeviceToken
-
-	acctKey, _ := e2ee.GenerateAccountKey()
-	hostPair, _ := e2ee.StartHostPairing("devbox")
-	var initResp pb.PairingInitResponse
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
-		LookupId:         hostPair.LookupID,
-		HostEphemeralPub: hostPair.PublicKey,
-		PubMac:           hostPair.PubMAC,
-		HostName:         hostPair.HostName,
-	}, &initResp)
-	var view pb.PairingSessionView
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPair.LookupID, macToken, nil, &view)
-	hostID := "host-ws"
-	hostKey, _ := e2ee.DeriveHostKey(acctKey, hostID)
-	rawHostToken, hostTokenHash, _ := e2ee.GenerateOpaqueToken()
-	enc, ct, _ := e2ee.SealPairingSecret(hostPair.Code, &view, &pb.PairingSecretPayload{
-		HostId:    hostID,
-		HostKey:   hostKey,
-		HostToken: rawHostToken,
-		UserId:    "user-1",
-	})
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPair.LookupID+"/approve", macToken, &pb.PairingApproveRequest{
-		HostId:         hostID,
-		HpkeEnc:        enc,
-		HpkeCiphertext: ct,
-		HostName:       view.HostName,
-		HostTokenHash:  hostTokenHash,
-	}, nil)
-	pollReq := httptest.NewRequest(http.MethodGet, "/v1/pairings/"+hostPair.LookupID+"/status", nil)
-	pollReq.Header.Set("X-Pairing-Poll-Token", initResp.PollToken)
-	pollRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(pollRec, pollReq)
-	var pollResp pb.PairingPollResponse
-	_ = proto.Unmarshal(pollRec.Body.Bytes(), &pollResp)
-	opened, _ := hostPair.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
-	hostToken := opened.HostToken
-
+	// Deny stores opaque reason and closes active host WS with REQUEST_TERMINAL.
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-
-	// Create request and connect host WS.
+	reqDeny := testReqID(60)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-complete-ws",
-		Payload: dummyEnvelope(t, hostKey, "req-complete-ws", hostID),
+		Id:      reqDeny,
+		Payload: dummyEnvelope(t, hostKey, reqDeny, hostID),
 	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
+		t.Fatalf("create status %d", code)
 	}
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-complete-ws/host", hostToken)
+	hostConn := connectHostWS(t, ts.URL, reqDeny, hostToken, nil)
 	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-complete-ws")
 
-	// Acquire ready lock and connect app WS.
-	var readyResp pb.ReadyResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-complete-ws/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, &readyResp); code != http.StatusOK {
+	denyEnv, err := e2ee.SealDenyReason(hostKey, reqDeny, hostID, &pb.DenyReasonPayload{Reason: "not now"})
+	if err != nil {
+		t.Fatalf("SealDenyReason: %v", err)
+	}
+	var denied pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqDeny+"/deny", macToken, &pb.DenyRequestRequest{
+		DenyReason: denyEnv,
+	}, &denied); code != http.StatusOK || denied.State != pb.RequestState_REQUEST_STATE_DENIED || denied.DenyReason == nil {
+		t.Fatalf("unexpected deny response: code=%d rec=%+v", code, &denied)
+	}
+	openedReason, err := e2ee.OpenDenyReason(hostKey, reqDeny, hostID, denied.DenyReason)
+	if err != nil || openedReason.Reason != "not now" {
+		t.Fatalf("unexpected opened deny reason: %+v err=%v", openedReason, err)
+	}
+	closedFrame, err := readSocketFrame(t, hostConn, 3*time.Second)
+	if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected SocketClosed(REQUEST_TERMINAL) on deny, got frame=%+v err=%v", closedFrame, err)
+	}
+
+	// CompleteRequest rejects expired requests with ErrExpired.
+	reqExp := testReqID(61)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqExp,
+		Payload: dummyEnvelope(t, hostKey, reqExp, hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create status %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqExp+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-complete-ws/app?attempt=1", macToken)
-	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-complete-ws", 1)
-
-	// Send terminal completed frame from host -> app.
-	wfBytes, err := proto.Marshal(&pb.WireFrame{
-		RequestId:       "req-complete-ws",
-		Attempt:         1,
-		Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
-		Envelope:        &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
-		TerminalOutcome: pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED,
-		HostNonce:       randomSessionNonce(t),
-		AppNonce:        randomSessionNonce(t),
-	})
-	if err != nil {
-		t.Fatalf("marshal WireFrame: %v", err)
-	}
-	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelWrite()
-	if err := hostConn.Write(writeCtx, websocket.MessageBinary, wfBytes); err != nil {
-		t.Fatalf("host write: %v", err)
-	}
-
-	// App reads the forwarded frame, then observes clean StatusNormalClosure (NOT CloseCodeAttemptAborted).
-	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelRead()
-	msgType, _, err := appConn.Read(readCtx)
-	if err != nil || msgType != websocket.MessageBinary {
-		t.Fatalf("expected forwarded binary frame on app WS, got type=%v err=%v", msgType, err)
-	}
-	_, _, appCloseErr := appConn.Read(readCtx)
-	if websocket.CloseStatus(appCloseErr) != websocket.StatusNormalClosure {
-		t.Fatalf("expected app WS close StatusNormalClosure, got status=%v err=%v", websocket.CloseStatus(appCloseErr), appCloseErr)
-	}
-
-	// Host WS should also close cleanly.
-	_, _, hostCloseErr := hostConn.Read(readCtx)
-	if websocket.CloseStatus(hostCloseErr) != websocket.StatusNormalClosure {
-		t.Fatalf("expected host WS close StatusNormalClosure, got status=%v err=%v", websocket.CloseStatus(hostCloseErr), hostCloseErr)
-	}
-
-	// Verify sessionHub.sessions entry is removed and no spurious ReleaseReadyLock occurred.
-	waitUntil(t, 2*time.Second, "sessionHub.sessions empty", func() bool {
-		srv.hub.mu.Lock()
-		defer srv.hub.mu.Unlock()
-		return len(srv.hub.sessions) == 0
-	})
-	if calls := spy.releaseCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 ReleaseReadyLock calls on COMMAND_OUTCOME_COMPLETED, got %d", calls)
-	}
-	var final pb.AuthRequestRecord
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-complete-ws", hostToken, nil, &final); code != http.StatusOK || final.State != pb.RequestState_REQUEST_STATE_COMPLETED {
-		t.Fatalf("expected COMPLETED state, got code=%d state=%v", code, final.State)
+	clk.Advance(DefaultConfig().RequestLifetime + time.Second)
+	if _, err := srv.store.CompleteRequest(context.Background(), reqExp, 1, clk.Now()); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expected ErrExpired completing expired request, got %v", err)
 	}
 }
 
-func TestSessionHubCleanupOnHostDisconnect(t *testing.T) {
-	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestTwoPhaseWSJoinConnectStatusCodesAndHostOffline(t *testing.T) {
+	srv, _, _, _, _, macID, macToken, _, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	reqID := testReqID(70)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-disc-ws",
-		Payload: dummyEnvelope(t, hostKey, "req-disc-ws", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-disc-ws/host", hostToken)
-	waitForHostAttached(t, srv, "req-disc-ws")
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-disc-ws/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("ready status %d", code)
-	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-disc-ws/app?attempt=1", macToken)
-	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-disc-ws", 1)
-
-	appErrCh := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _, err := appConn.Read(ctx)
-		appErrCh <- err
-	}()
-
-	// Close host WS abruptly without completion -> app sees CloseCodeAttemptAborted, lock released, hub entry cleaned up.
-	_ = hostConn.Close(websocket.StatusNormalClosure, "bye")
-
-	select {
-	case err := <-appErrCh:
-		if websocket.CloseStatus(err) != CloseCodeAttemptAborted {
-			t.Fatalf("expected app close code CloseCodeAttemptAborted (%d), got %v (err=%v)", CloseCodeAttemptAborted, websocket.CloseStatus(err), err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for app WS close after host disconnect")
-	}
-
-	waitUntil(t, 2*time.Second, "sessionHub.sessions empty after disconnect", func() bool {
-		srv.hub.mu.Lock()
-		defer srv.hub.mu.Unlock()
-		return len(srv.hub.sessions) == 0
-	})
-}
-
-func TestExpiryAfterGetRequestStillRunsSchedulerCleanupAndWaiters(t *testing.T) {
-	srv, store, clk, notif, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ctx := context.Background()
-
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-exp-cleanup",
-		Payload: dummyEnvelope(t, hostKey, "req-exp-cleanup", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	// Connect an open host WebSocket for the request.
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-exp-cleanup/host", hostToken)
-	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-exp-cleanup")
-
-	// Start a long-polling GET waiter on the request.
-	waiterStatus := make(chan int, 1)
-	waiterState := make(chan pb.RequestState, 1)
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests/req-exp-cleanup?wait_seconds=30", nil)
-		req.Header.Set("Authorization", "Bearer "+macToken)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			waiterStatus <- -1
-			return
-		}
-		defer resp.Body.Close()
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		var rec pb.AuthRequestRecord
-		_ = proto.Unmarshal(buf.Bytes(), &rec)
-		waiterStatus <- resp.StatusCode
-		waiterState <- rec.State
-	}()
-
-	waitUntil(t, 2*time.Second, "long-poll waiter registered", func() bool {
-		srv.hub.mu.Lock()
-		defer srv.hub.mu.Unlock()
-		return len(srv.hub.waiters["req-exp-cleanup"]) == 1
-	})
-
-	// Advance clock past 24h expiry, then call GetRequest and store.ListActiveRequests BEFORE Scheduler.Step.
-	clk.Advance(24 * time.Hour)
-	var getResp pb.AuthRequestRecord
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-exp-cleanup", hostToken, nil, &getResp); code != http.StatusOK || getResp.State != pb.RequestState_REQUEST_STATE_EXPIRED {
-		t.Fatalf("expected GetRequest to return EXPIRED view, got code=%d state=%v", code, getResp.State)
-	}
-	activeList, err := store.ListActiveRequests(ctx, "user-1", clk.Now())
-	if err != nil {
-		t.Fatalf("ListActiveRequests: %v", err)
-	}
-	if len(activeList) != 0 {
-		t.Fatalf("expected ListActiveRequests to omit expired record, got len=%d", len(activeList))
-	}
-
-	// Stored record must STILL be non-terminal and ClearNotifications must NOT have fired yet.
-	_, _, clearBefore := notif.counts()
-	if clearBefore != 0 {
-		t.Fatalf("expected 0 ClearNotifications before Scheduler.Step, got %d", clearBefore)
-	}
-	nonTerm, err := store.ListAllNonTerminalRequests(ctx, clk.Now())
-	if err != nil {
-		t.Fatalf("ListAllNonTerminalRequests: %v", err)
-	}
-	if len(nonTerm) != 1 || nonTerm[0].Id != "req-exp-cleanup" {
-		t.Fatalf("expected stored record to remain non-terminal before Scheduler.Step, got %+v", nonTerm)
-	}
-
-	// Start reading host WS so the WebSocket close handshake completes immediately.
-	wsErrCh := make(chan error, 1)
-	go func() {
-		readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancelRead()
-		_, _, err := hostConn.Read(readCtx)
-		wsErrCh <- err
-	}()
-
-	// Run Scheduler.Step -> must call ClearNotifications, close open WS, and wake long-poll waiter.
-	srv.StepScheduler(ctx)
-
-	_, _, clearC := notif.counts()
-	if clearC != 1 {
-		t.Fatalf("expected ClearNotifications count=1 on expiry Step, got %d", clearC)
-	}
-
-	select {
-	case wsErr := <-wsErrCh:
-		if websocket.CloseStatus(wsErr) != CloseCodeRequestTerminal {
-			t.Fatalf("expected host WS closed with CloseCodeRequestTerminal (%d), got %v (err=%v)", CloseCodeRequestTerminal, websocket.CloseStatus(wsErr), wsErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for host WS close")
-	}
-
-	select {
-	case st := <-waiterStatus:
-		if st != http.StatusOK {
-			t.Fatalf("expected waiter status 200, got %d", st)
-		}
-		gotState := <-waiterState
-		if gotState != pb.RequestState_REQUEST_STATE_EXPIRED {
-			t.Fatalf("expected waiter state EXPIRED, got %v", gotState)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for long-poll waiter to wake on Scheduler.Step expiry")
-	}
-
-	srv.hub.mu.Lock()
-	remaining := len(srv.hub.sessions)
-	srv.hub.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("expected 0 hub sessions after expiry cleanup, got %d", remaining)
-	}
-}
-
-func TestDenyRequestStoresAndReturnsOpaqueDenyReason(t *testing.T) {
-	srv, _, _, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	const id = "req-deny"
-	const path = "/v1/requests/" + id
-	create := &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, create, nil); code != http.StatusCreated {
 		t.Fatalf("create status %d", code)
 	}
 
-	bad := &pb.DenyRequestRequest{DenyReason: &pb.SealedEnvelope{}}
-	var failure pb.ErrorResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, path+"/deny", macToken, bad, &failure); code != http.StatusBadRequest || failure.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
-		t.Fatalf("malformed reason: status %d, %v", code, &failure)
-	}
-
-	// The rejected attempt leaves the request open. The relay only validates the envelope.
-	req := &pb.DenyRequestRequest{DenyReason: dummyEnvelope(t, hostKey, id, hostID)}
-	var denied, fetched pb.AuthRequestRecord
-	if code := doProto(t, srv.Handler(), http.MethodPost, path+"/deny", macToken, req, &denied); code != http.StatusOK {
-		t.Fatalf("deny status %d", code)
-	}
-	if code := doProto(t, srv.Handler(), http.MethodGet, path, hostToken, nil, &fetched); code != http.StatusOK {
-		t.Fatalf("get status %d", code)
-	}
-	for _, rec := range []*pb.AuthRequestRecord{&denied, &fetched} {
-		if rec.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(rec.DenyReason, req.DenyReason) {
-			t.Fatalf("expected unchanged deny reason on denied record, got %v", rec)
-		}
-	}
-}
-
-func TestMutatingEndpointsOnExpiredRequestCloseWSAndNotifyWaiters(t *testing.T) {
+	// Connect status codes table.
 	for _, tc := range []struct {
-		name string
-		call func(t *testing.T, srv *Server, reqID, macID, macToken, hostToken string) int
+		name   string
+		query  string
+		bearer string
+		extra  http.Header
+		want   int
 	}{
-		{
-			name: "ready",
-			call: func(t *testing.T, srv *Server, reqID, macID, macToken, _ string) int {
-				return doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil)
-			},
-		},
-		{
-			name: "snooze",
-			call: func(t *testing.T, srv *Server, reqID, _, macToken, _ string) int {
-				return doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/snooze", macToken, &pb.SnoozeRequest{DurationSeconds: 60}, nil)
-			},
-		},
-		{
-			name: "deny",
-			call: func(t *testing.T, srv *Server, reqID, _, macToken, _ string) int {
-				return doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/deny", macToken, nil, nil)
-			},
-		},
-		{
-			name: "cancel",
-			call: func(t *testing.T, srv *Server, reqID, _, _, hostToken string) int {
-				return doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/cancel", hostToken, nil, nil)
-			},
-		},
+		{name: "missing_auth", query: "role=mac", bearer: "", want: http.StatusUnauthorized},
+		{name: "cross_origin", query: "role=host&request_id=" + reqID, bearer: hostToken, extra: http.Header{"Origin": {"https://evil.example"}}, want: http.StatusForbidden},
+		{name: "bad_role", query: "role=bogus", bearer: macToken, want: http.StatusBadRequest},
+		{name: "bad_req_id", query: "role=host&request_id=req-bad", bearer: hostToken, want: http.StatusBadRequest},
+		{name: "host_on_mac_role", query: "role=mac", bearer: hostToken, want: http.StatusForbidden},
+		{name: "ios_on_mac_role", query: "role=mac", bearer: iosToken, want: http.StatusForbidden},
+		{name: "missing_request", query: "role=host&request_id=" + testReqID(999), bearer: hostToken, want: http.StatusNotFound},
+		{name: "app_before_ready", query: "role=app&request_id=" + reqID + "&attempt=1", bearer: macToken, want: http.StatusConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-			ts := httptest.NewServer(srv.Handler())
-			defer ts.Close()
-
-			reqID := "req-mut-exp-" + tc.name
-			if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-				Id:      reqID,
-				Payload: dummyEnvelope(t, hostKey, reqID, hostID),
-			}, nil); code != http.StatusCreated {
-				t.Fatalf("create request status %d", code)
+			conn, resp, err := dialServerlessWS(t, ts.URL, tc.query, tc.bearer, tc.extra)
+			if err == nil {
+				_ = conn.CloseNow()
+				t.Fatalf("expected dial failure with %d, succeeded", tc.want)
 			}
-
-			hostConn := dialTestWS(t, ts.URL, "/v1/sessions/"+reqID+"/host", hostToken)
-			defer hostConn.CloseNow()
-			waitForHostAttached(t, srv, reqID)
-
-			waiterDone := make(chan pb.RequestState, 1)
-			go func() {
-				req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests/"+reqID+"?wait_seconds=30", nil)
-				req.Header.Set("Authorization", "Bearer "+macToken)
-				resp, err := ts.Client().Do(req)
-				if err != nil {
-					return
-				}
-				defer resp.Body.Close()
-				var buf bytes.Buffer
-				_, _ = buf.ReadFrom(resp.Body)
-				var rec pb.AuthRequestRecord
-				_ = proto.Unmarshal(buf.Bytes(), &rec)
-				waiterDone <- rec.State
-			}()
-
-			waitUntil(t, 2*time.Second, "waiter registered", func() bool {
-				srv.hub.mu.Lock()
-				defer srv.hub.mu.Unlock()
-				return len(srv.hub.waiters[reqID]) == 1
-			})
-
-			wsErrCh := make(chan error, 1)
-			go func() {
-				readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancelRead()
-				_, _, err := hostConn.Read(readCtx)
-				wsErrCh <- err
-			}()
-
-			clk.Advance(24 * time.Hour)
-			code := tc.call(t, srv, reqID, macID, macToken, hostToken)
-			if code != http.StatusGone {
-				t.Fatalf("expected 410 Gone on %s after expiry, got %d", tc.name, code)
-			}
-
-			_, _, clearC := notif.counts()
-			if clearC != 1 {
-				t.Fatalf("expected ClearNotifications count=1 on %s ErrExpired, got %d", tc.name, clearC)
-			}
-
-			select {
-			case wsErr := <-wsErrCh:
-				if websocket.CloseStatus(wsErr) != CloseCodeRequestTerminal {
-					t.Fatalf("expected host WS closed with CloseCodeRequestTerminal, got %v (err=%v)", websocket.CloseStatus(wsErr), wsErr)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for host WS close on ErrExpired")
-			}
-
-			select {
-			case st := <-waiterDone:
-				if st != pb.RequestState_REQUEST_STATE_EXPIRED {
-					t.Fatalf("expected waiter state EXPIRED, got %v", st)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for long-poll waiter on ErrExpired")
+			if resp == nil || resp.StatusCode != tc.want {
+				t.Fatalf("expected HTTP %d, got resp=%+v err=%v", tc.want, resp, err)
 			}
 		})
 	}
-}
 
-func TestUnattachedReadyClaimLeaseReleasesAfter30s(t *testing.T) {
-	srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ctx := context.Background()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	// Create two requests: one unattached, one with an attached app WS.
-	for _, id := range []string{"req-unattached", "req-attached"} {
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      id,
-			Payload: dummyEnvelope(t, hostKey, id, hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create %s status %d", id, code)
-		}
+	// App joins while host is offline -> receives ATTEMPT_ABORTED and releases lock back to PENDING!
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
+		t.Fatalf("ready status %d", code)
 	}
-
-	// Connect host WS for req-attached so app WS can attach.
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-attached/host", hostToken)
-	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-attached")
-
-	// Claim both requests.
-	for _, id := range []string{"req-unattached", "req-attached"} {
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+id+"/ready", macToken, &pb.ReadyRequest{
-			DeviceId: macID,
-		}, nil); code != http.StatusOK {
-			t.Fatalf("ready %s status %d", id, code)
-		}
+	appConn, _, err := dialServerlessWS(t, ts.URL, "role=app&request_id="+reqID+"&attempt=1", macToken, nil)
+	if err != nil {
+		t.Fatalf("dial app WS: %v", err)
 	}
-
-	// Attach app WS ONLY to req-attached.
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-attached/app?attempt=1", macToken)
 	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-attached", 1)
-
-	// Start a waiter on req-unattached to verify it wakes on lease expiry.
-	waiterState := make(chan pb.RequestState, 1)
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests/req-unattached?wait_seconds=30", nil)
-		req.Header.Set("Authorization", "Bearer "+hostToken)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			return
-		}
-		defer resp.Body.Close()
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		var rec pb.AuthRequestRecord
-		_ = proto.Unmarshal(buf.Bytes(), &rec)
-		waiterState <- rec.State
-	}()
-	waitUntil(t, 2*time.Second, "waiter registered for unattached request", func() bool {
-		srv.hub.mu.Lock()
-		defer srv.hub.mu.Unlock()
-		return len(srv.hub.waiters["req-unattached"]) == 1
-	})
-
-	_, pushBefore, _ := notif.counts()
-
-	// Advance 29s: neither should be released.
-	clk.Advance(29 * time.Second)
-	srv.StepScheduler(ctx)
-
-	var curUnattached pb.AuthRequestRecord
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-unattached", hostToken, nil, &curUnattached)
-	if curUnattached.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		t.Fatalf("expected req-unattached still IN_PROGRESS at 29s, got %v", curUnattached.State)
+	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_AppSessionJoin{AppSessionJoin: &pb.AppSessionJoin{}}})
+	closedFrame, err := readSocketFrame(t, appConn, 3*time.Second)
+	if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || closedFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED, attempt=1) when host offline, got frame=%+v err=%v", closedFrame, err)
 	}
-
-	// Advance 1s (30s total): unattached claim MUST release back to PENDING and notify; attached stays IN_PROGRESS!
-	clk.Advance(1 * time.Second)
-	srv.StepScheduler(ctx)
-
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-unattached", hostToken, nil, &curUnattached)
-	if curUnattached.State != pb.RequestState_REQUEST_STATE_PENDING || curUnattached.ActiveDeviceId != nil {
-		t.Fatalf("expected req-unattached released to PENDING at 30s, got state=%v active=%v", curUnattached.State, curUnattached.ActiveDeviceId)
-	}
-	select {
-	case st := <-waiterState:
-		if st != pb.RequestState_REQUEST_STATE_PENDING {
-			t.Fatalf("expected waiter woken with PENDING, got %v", st)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for waiter on stale ready lease release")
-	}
-
-	// Re-evaluation should have triggered mobile escalation (since ack wasn't sent and 30s >= 10s, and no Mac lease is online).
-	_, pushAfter, _ := notif.counts()
-	if pushAfter <= pushBefore {
-		t.Fatalf("expected notification re-evaluation after lease release (pushBefore=%d pushAfter=%d)", pushBefore, pushAfter)
-	}
-
-	// Advance another 60s: req-attached MUST remain IN_PROGRESS because app WS is attached.
-	clk.Advance(60 * time.Second)
-	srv.StepScheduler(ctx)
-	var curAttached pb.AuthRequestRecord
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-attached", hostToken, nil, &curAttached)
-	if curAttached.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		t.Fatalf("expected req-attached to stay IN_PROGRESS while app WS is attached, got %v", curAttached.State)
+	var rec pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected lock released back to PENDING, got code=%d state=%v", code, rec.State)
 	}
 }
 
-func TestSecondAppWebSocketForSameAttemptRejected409(t *testing.T) {
+func TestCommitBeforeForwardAndLateFrameDrain(t *testing.T) {
 	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	reqID := testReqID(80)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-dup-app",
-		Payload: dummyEnvelope(t, hostKey, "req-dup-app", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
+		t.Fatalf("create status %d", code)
 	}
 
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dup-app/host", hostToken)
+	hostNonce := randomSessionNonce(t)
+	hostConn := connectHostWS(t, ts.URL, reqID, hostToken, hostNonce)
 	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-dup-app")
 
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-dup-app/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-
-	// First app WS succeeds.
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dup-app/app?attempt=1", macToken)
+	appConn, gotHostNonce := connectAppWS(t, ts.URL, reqID, 1, macToken)
 	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-dup-app", 1)
+	if !bytes.Equal(gotHostNonce, hostNonce) {
+		t.Fatalf("host_nonce mismatch")
+	}
 
-	// Second app WS for the same attempt must be rejected with 409 Conflict (ERROR_CODE_ALREADY_IN_PROGRESS).
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/sessions/req-dup-app/app?attempt=1"
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{
-			"Authorization": []string{"Bearer " + macToken},
-		},
-	})
-	if err == nil {
-		t.Fatal("expected second app WS dial for same attempt to fail")
+	appNonce := randomSessionNonce(t)
+
+	// Host sends CommandExited(COMPLETED) -> relay commits terminal state BEFORE forwarding AND keeps bindings alive for drain!
+	exitFrame := &pb.WireFrame{
+		RequestId:       reqID,
+		Attempt:         1,
+		Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:        &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 2, Ciphertext: make([]byte, 16)},
+		HostNonce:       hostNonce,
+		AppNonce:        appNonce,
+		TerminalOutcome: pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED,
 	}
-	if resp == nil || resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict for duplicate app WS attempt, got resp=%+v err=%v", resp, err)
+	sendSocketFrame(t, hostConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: exitFrame}})
+
+	gotExit, err := readSocketFrame(t, appConn, 3*time.Second)
+	if err != nil || gotExit.GetWireFrame() == nil || gotExit.GetWireFrame().GetEnvelope().GetSeq() != 2 {
+		t.Fatalf("expected forwarded CommandExited frame, got %+v err=%v", gotExit, err)
 	}
-	var errResp pb.ErrorResponse
-	var body bytes.Buffer
-	_, _ = body.ReadFrom(resp.Body)
-	_ = resp.Body.Close()
-	if err := proto.Unmarshal(body.Bytes(), &errResp); err != nil {
-		t.Fatalf("unmarshal 409 body: %v", err)
+
+	// Request is already COMPLETED in store.
+	var rec pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_COMPLETED {
+		t.Fatalf("expected COMPLETED persisted before forward, got code=%d state=%v", code, rec.State)
 	}
-	if errResp.Code != pb.ErrorCode_ERROR_CODE_ALREADY_IN_PROGRESS {
-		t.Fatalf("expected ERROR_CODE_ALREADY_IN_PROGRESS, got %v", errResp.Code)
+
+	// Late in-flight frame (e.g., seq 1 delivered out of order after seq 2) STILL drains through preserved bindings!
+	lateFrame := &pb.WireFrame{
+		RequestId: reqID,
+		Attempt:   1,
+		Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
+		HostNonce: hostNonce,
+		AppNonce:  appNonce,
+	}
+	sendSocketFrame(t, hostConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: lateFrame}})
+	gotLate, err := readSocketFrame(t, appConn, 3*time.Second)
+	if err != nil || gotLate.GetWireFrame() == nil || gotLate.GetWireFrame().GetEnvelope().GetSeq() != 1 {
+		t.Fatalf("expected late in-flight frame seq=1 to drain post-COMPLETED, got %+v err=%v", gotLate, err)
+	}
+
+	// Next SocketPing from app closes cleanly with REQUEST_TERMINAL.
+	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}})
+	closedFrame, err := readSocketFrame(t, appConn, 3*time.Second)
+	if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected SocketClosed(REQUEST_TERMINAL) on post-terminal ping, got %+v err=%v", closedFrame, err)
 	}
 }
 
-func TestRevokeHostAndDeviceImmediatelyCloseLiveWebSockets(t *testing.T) {
-	t.Run("revoke_host", func(t *testing.T) {
-		srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-		ts := httptest.NewServer(srv.Handler())
-		defer ts.Close()
+func TestRollingAttemptLeaseAndDroppedDisconnectRecovery(t *testing.T) {
+	srv, _, clk, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ctx := context.Background()
 
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-rev-host",
-			Payload: dummyEnvelope(t, hostKey, "req-rev-host", hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create request status %d", code)
-		}
-		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-host/host", hostToken)
-		defer hostConn.CloseNow()
-		waitForHostAttached(t, srv, "req-rev-host")
+	reqID := testReqID(90)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create status %d", code)
+	}
 
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-rev-host/ready", macToken, &pb.ReadyRequest{
-			DeviceId: macID,
-		}, nil); code != http.StatusOK {
-			t.Fatalf("ready status %d", code)
-		}
-		appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-host/app?attempt=1", macToken)
-		defer appConn.CloseNow()
-		waitForAppAttached(t, srv, "req-rev-host", 1)
+	hostConn := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+	defer hostConn.CloseNow()
 
-		hostClosed := make(chan error, 1)
-		appClosed := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _, err := hostConn.Read(ctx)
-			hostClosed <- err
-		}()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _, err := appConn.Read(ctx)
-			appClosed <- err
-		}()
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
+		t.Fatalf("ready status %d", code)
+	}
+	appConn, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
+	defer appConn.CloseNow()
 
-		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+hostID, macToken, nil, nil); code != http.StatusNoContent {
-			t.Fatalf("revoke host status %d", code)
-		}
+	// App pings at +30s -> renews rolling 45s lease to +75s.
+	clk.Advance(30 * time.Second)
+	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}})
+	if f, err := readSocketFrame(t, appConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+		t.Fatalf("expected SocketPong, got %+v err=%v", f, err)
+	}
 
-		select {
-		case err := <-hostClosed:
-			if err == nil {
-				t.Fatal("expected host WS closed on host revocation")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for host WS close on host revocation")
-		}
-		select {
-		case err := <-appClosed:
-			if err == nil {
-				t.Fatal("expected app WS closed on host revocation")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for app WS close on host revocation")
-		}
+	// At +60s (past original 45s lease, before renewed +75s), request is STILL IN_PROGRESS!
+	clk.Advance(30 * time.Second)
+	srv.FireDueTimers(ctx)
+	var rec pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		t.Fatalf("expected IN_PROGRESS while lease renewed, got code=%d state=%v", code, rec.State)
+	}
 
-		waitUntil(t, 2*time.Second, "hub sessions cleaned after host revocation", func() bool {
-			srv.hub.mu.Lock()
-			defer srv.hub.mu.Unlock()
-			return len(srv.hub.sessions) == 0
-		})
-	})
+	// Simulate dropped $disconnect on app WS (API GW best-effort $disconnect drop).
+	meta, err := srv.store.GetRequestMeta(ctx, reqID)
+	if err != nil || meta.AppConnID == "" {
+		t.Fatalf("expected app_conn_id bound, got meta=%+v err=%v", meta, err)
+	}
+	srv.LocalGateway().SetDropDisconnect(meta.AppConnID, true)
+	_ = appConn.CloseNow()
 
-	t.Run("revoke_device", func(t *testing.T) {
-		srv, _, _, _, userToken, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-		ts := httptest.NewServer(srv.Handler())
-		defer ts.Close()
+	// Advance past renewed 45s lease -> timer fires, releases lock back to PENDING, and sends ATTEMPT_ABORTED to host!
+	clk.Advance(16 * time.Second)
+	srv.FireDueTimers(ctx)
 
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-rev-dev",
-			Payload: dummyEnvelope(t, hostKey, "req-rev-dev", hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create request status %d", code)
-		}
-		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-dev/host", hostToken)
-		defer hostConn.CloseNow()
-		waitForHostAttached(t, srv, "req-rev-dev")
-
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-rev-dev/ready", macToken, &pb.ReadyRequest{
-			DeviceId: macID,
-		}, nil); code != http.StatusOK {
-			t.Fatalf("ready status %d", code)
-		}
-		appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-rev-dev/app?attempt=1", macToken)
-		defer appConn.CloseNow()
-		waitForAppAttached(t, srv, "req-rev-dev", 1)
-
-		hostClosed := make(chan error, 1)
-		appClosed := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _, err := hostConn.Read(ctx)
-			hostClosed <- err
-		}()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _, err := appConn.Read(ctx)
-			appClosed <- err
-		}()
-
-		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+macID, userToken, nil, nil); code != http.StatusNoContent {
-			t.Fatalf("revoke device status %d", code)
-		}
-
-		select {
-		case err := <-appClosed:
-			if err == nil {
-				t.Fatal("expected app WS closed on device revocation")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for app WS close on device revocation")
-		}
-		select {
-		case err := <-hostClosed:
-			if websocket.CloseStatus(err) != CloseCodeAttemptAborted {
-				t.Fatalf("expected host WS closed with CloseCodeAttemptAborted, got %v (%v)", websocket.CloseStatus(err), err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for host WS abort on device revocation")
-		}
-
-		// Lock should be released back to PENDING.
-		var cur pb.AuthRequestRecord
-		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-rev-dev", hostToken, nil, &cur); code != http.StatusOK || cur.State != pb.RequestState_REQUEST_STATE_PENDING {
-			t.Fatalf("expected PENDING after device revocation, got code=%d state=%v", code, cur.State)
-		}
-		waitUntil(t, 2*time.Second, "hub sessions cleaned after device revocation", func() bool {
-			srv.hub.mu.Lock()
-			defer srv.hub.mu.Unlock()
-			return len(srv.hub.sessions) == 0
-		})
-	})
+	abortedFrame, err := readSocketFrame(t, hostConn, 3*time.Second)
+	if err != nil || abortedFrame.GetSocketClosed() == nil || abortedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || abortedFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected SocketClosed(ATTEMPT_ABORTED, attempt=1) on lease expiry, got %+v err=%v", abortedFrame, err)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqID, hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
+		t.Fatalf("expected PENDING after lease expiry, got code=%d state=%v", code, rec.State)
+	}
 }
 
-func TestDeleteAccountImmediatelyClosesLiveWebSockets(t *testing.T) {
-	srv, _, _, _, userToken, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestHostReplacementAndLocalGatewayFaultInjection(t *testing.T) {
+	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	reqID := testReqID(100)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-del-ws",
-		Payload: dummyEnvelope(t, hostKey, "req-del-ws", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
+		t.Fatalf("create status %d", code)
 	}
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/host", hostToken)
+
+	hostConn1 := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+	defer hostConn1.CloseNow()
+
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
+		t.Fatalf("ready status %d", code)
+	}
+	appConn1, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
+	defer appConn1.CloseNow()
+
+	// Host reconnects while IN_PROGRESS -> old host gets REPLACED, active app gets ATTEMPT_ABORTED, lock releases to PENDING.
+	hostNonce2 := randomSessionNonce(t)
+	hostConn2 := connectHostWS(t, ts.URL, reqID, hostToken, hostNonce2)
+	defer hostConn2.CloseNow()
+
+	oldHostFrame, err := readSocketFrame(t, hostConn1, 3*time.Second)
+	if err != nil || oldHostFrame.GetSocketClosed() == nil || oldHostFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REPLACED {
+		t.Fatalf("expected REPLACED on old host, got %+v err=%v", oldHostFrame, err)
+	}
+	oldAppFrame, err := readSocketFrame(t, appConn1, 3*time.Second)
+	if err != nil || oldAppFrame.GetSocketClosed() == nil || oldAppFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || oldAppFrame.GetSocketClosed().Attempt != 1 {
+		t.Fatalf("expected ATTEMPT_ABORTED(attempt=1) on active app when host reconnected, got %+v err=%v", oldAppFrame, err)
+	}
+
+	// LocalGateway enforces API Gateway constraints: binary frames rejected with 1003, >32 KiB rejected with 1009.
+	binConn, _, err := dialServerlessWS(t, ts.URL, "role=mac", macToken, nil)
+	if err != nil {
+		t.Fatalf("dial mac for binary test: %v", err)
+	}
+	defer binConn.CloseNow()
+	wCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = binConn.Write(wCtx, websocket.MessageBinary, []byte("binary"))
+	if _, _, rErr := binConn.Read(wCtx); websocket.CloseStatus(rErr) != websocket.StatusUnsupportedData {
+		t.Fatalf("expected StatusUnsupportedData (1003) on binary frame, got %v (err=%v)", websocket.CloseStatus(rErr), rErr)
+	}
+
+	bigConn, _, err := dialServerlessWS(t, ts.URL, "role=mac", macToken, nil)
+	if err != nil {
+		t.Fatalf("dial mac for oversize test: %v", err)
+	}
+	defer bigConn.CloseNow()
+	_ = bigConn.Write(wCtx, websocket.MessageText, bytes.Repeat([]byte("A"), protocol.MaxWebSocketFrameBytes+128))
+	if _, _, rErr := bigConn.Read(wCtx); websocket.CloseStatus(rErr) != websocket.StatusMessageTooBig {
+		t.Fatalf("expected StatusMessageTooBig (1009) on >32KiB frame, got %v (err=%v)", websocket.CloseStatus(rErr), rErr)
+	}
+
+	// LocalGateway InjectRawText delivers non-protocol API GW JSON frame without breaking the socket.
+	meta, err := srv.store.GetRequestMeta(context.Background(), reqID)
+	if err != nil || meta.HostConnID == "" {
+		t.Fatalf("expected active hostConn2 bound, got meta=%+v err=%v", meta, err)
+	}
+	if err := srv.LocalGateway().InjectRawText(wCtx, meta.HostConnID, `{"message":"Internal server error","connectionId":"abc"}`); err != nil {
+		t.Fatalf("InjectRawText: %v", err)
+	}
+	msgType, rawJSON, err := hostConn2.Read(wCtx)
+	if err != nil || msgType != websocket.MessageText || !strings.Contains(string(rawJSON), "Internal server error") {
+		t.Fatalf("expected injected JSON text frame, got type=%v body=%q err=%v", msgType, string(rawJSON), err)
+	}
+}
+
+func TestSessionBlobSideChannel(t *testing.T) {
+	srv, _, _, _, _, macID, macToken, _, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Create second user to verify cross-user 403.
+	var user2 pb.DevSessionResponse
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
+		UserId:             "user-other",
+		ActiveSubscription: true,
+	}, &user2); code != http.StatusOK {
+		t.Fatalf("user-other session status %d", code)
+	}
+
+	reqID := testReqID(110)
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create status %d", code)
+	}
+
+	hostNonce := randomSessionNonce(t)
+	appNonce := randomSessionNonce(t)
+	hostConn := connectHostWS(t, ts.URL, reqID, hostToken, hostNonce)
 	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-del-ws")
 
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-del-ws/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/app?attempt=1", macToken)
+	appConn, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
 	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-del-ws", 1)
 
-	hostClosed := make(chan error, 1)
-	appClosed := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _, err := hostConn.Read(ctx)
-		hostClosed <- err
-	}()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _, err := appConn.Read(ctx)
-		appClosed <- err
-	}()
+	blobPathHost := fmt.Sprintf("/v1/sessions/%s/blobs/1/host_to_app/7", reqID)
+	blobPathApp := fmt.Sprintf("/v1/sessions/%s/blobs/1/app_to_host/3", reqID)
 
-	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/account", userToken, nil, nil); code != http.StatusNoContent {
-		t.Fatalf("delete account status %d", code)
+	validHostFrame := &pb.WireFrame{
+		RequestId: reqID,
+		Attempt:   1,
+		Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 7, Ciphertext: bytes.Repeat([]byte{0x42}, 30*1024)},
+		HostNonce: hostNonce,
+		AppNonce:  appNonce,
 	}
 
-	for name, ch := range map[string]chan error{"host": hostClosed, "app": appClosed} {
-		select {
-		case err := <-ch:
-			if websocket.CloseStatus(err) != CloseCodeRequestTerminal {
-				t.Fatalf("expected %s WS closed with CloseCodeRequestTerminal, got %v (%v)", name, websocket.CloseStatus(err), err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for %s WS close on account deletion", name)
-		}
+	// Host cannot PUT app_to_host (403); app cannot PUT host_to_app (403); other user gets 403.
+	if code := doProto(t, srv.Handler(), http.MethodPut, blobPathApp, hostToken, validHostFrame, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for host PUT app_to_host, got %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPut, blobPathHost, macToken, validHostFrame, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for app PUT host_to_app, got %d", code)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodPut, blobPathHost, user2.SessionToken, validHostFrame, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for other user PUT, got %d", code)
 	}
 
-	srv.hub.mu.Lock()
-	remainingSessions := len(srv.hub.sessions)
-	srv.hub.mu.Unlock()
-	if remainingSessions != 0 {
-		t.Fatalf("expected 0 hub sessions after account deletion, got %d", remainingSessions)
+	// CommandExited outcome frames are forbidden in blob uploads (must travel inline).
+	outcomeFrame := &pb.WireFrame{
+		RequestId:       reqID,
+		Attempt:         1,
+		Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:        &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 7, Ciphertext: make([]byte, 32)},
+		HostNonce:       hostNonce,
+		AppNonce:        appNonce,
+		TerminalOutcome: pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED,
 	}
-	srv.scheduler.mu.Lock()
-	remainingLeases := len(srv.scheduler.leases)
-	remainingDelivery := len(srv.scheduler.delivery)
-	srv.scheduler.mu.Unlock()
-	if remainingLeases != 0 || remainingDelivery != 0 {
-		t.Fatalf("expected scheduler state cleared for deleted user, got leases=%d delivery=%d", remainingLeases, remainingDelivery)
-	}
-}
-
-func TestCompleteRequestRejectsExpiredRequests(t *testing.T) {
-	srv, store, clk, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ctx := context.Background()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-comp-exp",
-		Payload: dummyEnvelope(t, hostKey, "req-comp-exp", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-comp-exp/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("ready status %d", code)
+	if code := doProto(t, srv.Handler(), http.MethodPut, blobPathHost, hostToken, outcomeFrame, nil); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting outcome blob upload, got %d", code)
 	}
 
-	// Advance past 24h expiry.
-	clk.Advance(24 * time.Hour)
-
-	if _, err := store.CompleteRequest(ctx, "req-comp-exp", 1, clk.Now()); !errors.Is(err, ErrExpired) {
-		t.Fatalf("expected ErrExpired from CompleteRequest on expired request, got %v", err)
-	}
-	rec, err := store.GetRequest(ctx, "req-comp-exp", clk.Now())
-	if err != nil || rec.State != pb.RequestState_REQUEST_STATE_EXPIRED {
-		t.Fatalf("expected EXPIRED state after CompleteRequest expiry, got rec=%+v err=%v", rec, err)
-	}
-}
-
-type snoozeRaceStore struct {
-	*MemoryStore
-	onGetRequest func(reqID string)
-}
-
-func (s *snoozeRaceStore) GetRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
-	if s.onGetRequest != nil {
-		s.onGetRequest(requestID)
-	}
-	return s.MemoryStore.GetRequest(ctx, requestID, now)
-}
-
-func TestSchedulerSnoozeRaceDoesNotNotifyOrOverwriteSnooze(t *testing.T) {
-	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
-	memStore := NewMemoryStore()
-	raceStore := &snoozeRaceStore{MemoryStore: memStore}
-	notif := &recordingNotifier{}
-	cfg := DefaultConfig()
-	cfg.EnableDevAuth = true
-	srv := NewServer(raceStore, clk, notif, nil, cfg)
-
-	var devResp pb.DevSessionResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
-		UserId:             "user-1",
-		ActiveSubscription: true,
-	}, &devResp); code != http.StatusOK {
-		t.Fatalf("dev session status %d", code)
-	}
-	var iosResp pb.RegisterDeviceResponse
-	apns := "apns-tok"
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", devResp.SessionToken, &pb.RegisterDeviceRequest{
-		Name:      "iPhone",
-		Platform:  pb.DevicePlatform_DEVICE_PLATFORM_IOS,
-		ApnsToken: &apns,
-	}, &iosResp); code != http.StatusCreated {
-		t.Fatalf("register ios status %d", code)
-	}
-	now := clk.Now()
-	if err := memStore.CreateRequest(context.Background(), &pb.AuthRequestRecord{
-		Id:         "req-snooze-race",
-		UserId:     "user-1",
-		HostId:     "host-1",
-		State:      pb.RequestState_REQUEST_STATE_PENDING,
-		CreatedAt:  now.Unix(),
-		TriggerAt:  now.Unix(),
-		EscalateAt: now.Add(5 * time.Minute).Unix(),
-		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
-		Payload:    &pb.SealedEnvelope{Version: protocol.EnvelopeVersionV1, Salt: make([]byte, protocol.KeySize), Ciphertext: make([]byte, 16)},
-	}); err != nil {
-		t.Fatalf("CreateRequest: %v", err)
+	// Over 2.5 MiB payload rejected with 413.
+	oversizeReq := httptest.NewRequest(http.MethodPut, blobPathHost, bytes.NewReader(make([]byte, protocol.MaxBlobBytes+1)))
+	oversizeReq.Header.Set("Authorization", "Bearer "+hostToken)
+	oversizeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(oversizeRec, oversizeReq)
+	if oversizeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >2.5MiB blob, got %d", oversizeRec.Code)
 	}
 
-	// Simulate a concurrent Snooze + ClearDelivery occurring right during Step's
-	// pre-notify GetRequest re-check (after ListAllNonTerminalRequests returned PENDING).
-	var triggered atomic.Bool
-	raceStore.onGetRequest = func(reqID string) {
-		if reqID == "req-snooze-race" && triggered.CompareAndSwap(false, true) {
-			trig := clk.Now().Add(15 * time.Minute)
-			_, _ = memStore.SnoozeRequest(context.Background(), "user-1", reqID, trig, trig.Add(5*time.Minute), clk.Now())
-			srv.scheduler.ClearDelivery("user-1", reqID)
-		}
+	// Host PUTs valid host_to_app blob -> 204 No Content.
+	if code := doProto(t, srv.Handler(), http.MethodPut, blobPathHost, hostToken, validHostFrame, nil); code != http.StatusNoContent {
+		t.Fatalf("expected 204 for valid host blob PUT, got %d", code)
 	}
 
-	srv.StepScheduler(context.Background())
-
-	macC, pushC, _ := notif.counts()
-	if macC != 0 || pushC != 0 {
-		t.Fatalf("expected 0 notifications when request concurrently snoozed, got mac=%d push=%d", macC, pushC)
+	// Host cannot GET its own host_to_app blob (403); user-owned app (mac or ios) CAN GET it; other user gets 403.
+	if code := doProto(t, srv.Handler(), http.MethodGet, blobPathHost, hostToken, nil, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for host GET host_to_app, got %d", code)
 	}
-	srv.scheduler.mu.Lock()
-	_, stillTracked := srv.scheduler.delivery["req-snooze-race"]
-	srv.scheduler.mu.Unlock()
-	if stillTracked {
-		t.Fatal("expected delivery map entry not to persist after concurrent snooze")
-	}
-}
-
-func TestPresenceAckAuthorizationIgnoresOtherUserRequest(t *testing.T) {
-	srv, _, clk, notif, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ctx := context.Background()
-
-	// Create user-2 with their own macOS device.
-	var devResp2 pb.DevSessionResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
-		UserId:             "user-2",
-		ActiveSubscription: true,
-	}, &devResp2); code != http.StatusOK {
-		t.Fatalf("user-2 dev session status %d", code)
-	}
-	var mac2Resp pb.RegisterDeviceResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", devResp2.SessionToken, &pb.RegisterDeviceRequest{
-		Name:     "User2 Mac",
-		Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
-	}, &mac2Resp); code != http.StatusCreated {
-		t.Fatalf("register mac2 status %d", code)
+	if code := doProto(t, srv.Handler(), http.MethodGet, blobPathHost, user2.SessionToken, nil, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for other user GET, got %d", code)
 	}
 
-	// user-1's Mac comes online unlocked and receives notification for req-authz.
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, &pb.UpdatePresenceRequest{
-		Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-	}, nil); code != http.StatusNoContent {
-		t.Fatalf("presence status %d", code)
+	// Complete the request via CommandExited frame first, then verify app STILL fetches the blob post-COMPLETED!
+	exitFrame := &pb.WireFrame{
+		RequestId:       reqID,
+		Attempt:         1,
+		Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+		Envelope:        &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 8, Ciphertext: make([]byte, 16)},
+		HostNonce:       hostNonce,
+		AppNonce:        appNonce,
+		TerminalOutcome: pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED,
 	}
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-authz",
-		Payload: dummyEnvelope(t, hostKey, "req-authz", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
+	sendSocketFrame(t, hostConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: exitFrame}})
+	if _, err := readSocketFrame(t, appConn, 3*time.Second); err != nil {
+		t.Fatalf("expected forwarded CommandExited frame: %v", err)
 	}
-
-	// user-2's Mac attempts to ack user-1's request ID.
-	clk.Advance(5 * time.Second)
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+mac2Resp.Device.Id+"/presence", mac2Resp.DeviceToken, &pb.UpdatePresenceRequest{
-		Status:          pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
-		ShownRequestIds: []string{"req-authz"},
-	}, nil); code != http.StatusNoContent {
-		t.Fatalf("user-2 presence status %d", code)
+	var gotBlob pb.WireFrame
+	if code := doProto(t, srv.Handler(), http.MethodGet, blobPathHost, iosToken, nil, &gotBlob); code != http.StatusOK {
+		t.Fatalf("expected 200 fetching blob post-COMPLETED, got %d", code)
 	}
-
-	// Advance past 10s MacAckTimeout: because user-2 cannot ack user-1's request, mobile escalation MUST fire!
-	clk.Advance(6 * time.Second)
-	srv.StepScheduler(ctx)
-	_, pushC, _ := notif.counts()
-	if pushC != 1 {
-		t.Fatalf("expected mobile push escalation because cross-user ack must be ignored, got push=%d", pushC)
+	if gotBlob.GetEnvelope().GetSeq() != 7 || len(gotBlob.GetEnvelope().GetCiphertext()) != 30*1024 {
+		t.Fatalf("fetched blob payload mismatch: seq=%d len=%d", gotBlob.GetEnvelope().GetSeq(), len(gotBlob.GetEnvelope().GetCiphertext()))
 	}
 }
 
@@ -1971,13 +1405,11 @@ func TestMemoryStoreRejectsTokenCollisionsAndBadPollTokenLength(t *testing.T) {
 	if err := store.CreateDevice(ctx, &StoredDevice{ID: "dev-col", UserID: "user-2", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS}, sharedHash); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on duplicate device token hash, got %v", err)
 	}
-	// Verify original principal wasn't overwritten.
 	p, err := store.LookupToken(ctx, sharedHash)
 	if err != nil || p.UserID != "user-1" || p.Kind != PrincipalUser {
 		t.Fatalf("expected user-1 principal preserved, got %+v err=%v", p, err)
 	}
 
-	// Pairing poll rejects wrong-length or mismatched poll token hashes.
 	validPollHash := sha256.Sum256([]byte("secret-poll-token"))
 	if err := store.CreatePairingSession(ctx, &PairingSession{
 		LookupID:      "pair-ct",
@@ -1998,131 +1430,6 @@ func TestMemoryStoreRejectsTokenCollisionsAndBadPollTokenLength(t *testing.T) {
 	}
 }
 
-func TestWebSocketRejectsCrossOrigin(t *testing.T) {
-	srv, _, _, _, _, _, _, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-origin",
-		Payload: dummyEnvelope(t, hostKey, "req-origin", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/sessions/req-origin/host"
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{
-			"Authorization":          []string{"Bearer " + hostToken},
-			"Origin":                 []string{"https://evil.example"},
-			protocol.HostNonceHeader: []string{base64.RawURLEncoding.EncodeToString(randomSessionNonce(t))},
-		},
-	})
-	if err == nil {
-		t.Fatal("expected cross-origin WebSocket dial to be rejected")
-	}
-	if resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden for cross-origin WebSocket, got resp=%+v err=%v", resp, err)
-	}
-}
-
-func TestHostNonceHandshakeValidationAndRelay(t *testing.T) {
-	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-nonce-ws",
-		Payload: dummyEnvelope(t, hostKey, "req-nonce-ws", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-
-	// Missing, malformed, padded, or wrong-length X-Host-Nonce must return 400 INVALID_REQUEST.
-	for _, tc := range []struct {
-		name   string
-		header string
-	}{
-		{name: "missing", header: ""},
-		{name: "bad_base64", header: "not!valid!base64"},
-		{name: "padded_base64", header: base64.URLEncoding.EncodeToString(make([]byte, protocol.SessionNonceSize))},
-		{name: "short_16", header: base64.RawURLEncoding.EncodeToString(make([]byte, 16))},
-		{name: "long_33", header: base64.RawURLEncoding.EncodeToString(make([]byte, 33))},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/v1/sessions/req-nonce-ws/host", nil)
-			req.Header.Set("Authorization", "Bearer "+hostToken)
-			if tc.header != "" {
-				req.Header.Set(protocol.HostNonceHeader, tc.header)
-			}
-			rec := httptest.NewRecorder()
-			srv.Handler().ServeHTTP(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("expected 400 for %s X-Host-Nonce, got %d", tc.name, rec.Code)
-			}
-			var errResp pb.ErrorResponse
-			if err := proto.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
-				t.Fatalf("unmarshal error response: %v", err)
-			}
-			if errResp.Code != pb.ErrorCode_ERROR_CODE_INVALID_REQUEST {
-				t.Fatalf("expected ERROR_CODE_INVALID_REQUEST, got %v", errResp.Code)
-			}
-		})
-	}
-
-	// Valid 32-byte X-Host-Nonce succeeds and is forwarded in /app upgrade response header.
-	hostNonce := randomSessionNonce(t)
-	encodedHostNonce := base64.RawURLEncoding.EncodeToString(hostNonce)
-	hostConn, _ := dialTestWSWithHeader(t, ts.URL, "/v1/sessions/req-nonce-ws/host", hostToken, http.Header{
-		protocol.HostNonceHeader: []string{encodedHostNonce},
-	})
-	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-nonce-ws")
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-nonce-ws/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("ready status %d", code)
-	}
-	appConn, appResp := dialTestWSWithHeader(t, ts.URL, "/v1/sessions/req-nonce-ws/app?attempt=1", macToken, nil)
-	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-nonce-ws", 1)
-
-	if got := appResp.Header.Get(protocol.HostNonceHeader); got != encodedHostNonce {
-		t.Fatalf("expected app upgrade %s=%q, got %q", protocol.HostNonceHeader, encodedHostNonce, got)
-	}
-
-	// If an online host session somehow lacks a valid hostNonce, /app must return 503 and release lock.
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-missing-host-nonce",
-		Payload: dummyEnvelope(t, hostKey, "req-missing-host-nonce", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create req-missing-host-nonce status %d", code)
-	}
-	hostConn2 := dialTestWS(t, ts.URL, "/v1/sessions/req-missing-host-nonce/host", hostToken)
-	defer hostConn2.CloseNow()
-	waitForHostAttached(t, srv, "req-missing-host-nonce")
-	srv.hub.mu.Lock()
-	sess2 := srv.hub.sessions["req-missing-host-nonce"]
-	srv.hub.mu.Unlock()
-	sess2.mu.Lock()
-	sess2.hostNonce = nil
-	sess2.mu.Unlock()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-missing-host-nonce/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("ready status %d", code)
-	}
-	var errResp pb.ErrorResponse
-	code := doProto(t, srv.Handler(), http.MethodGet, "/v1/sessions/req-missing-host-nonce/app?attempt=1", macToken, nil, &errResp)
-	if code != http.StatusServiceUnavailable || errResp.Code != pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE {
-		t.Fatalf("expected 503 SERVICE_UNREACHABLE when hostNonce empty, got code=%d err=%+v", code, &errResp)
-	}
-}
-
 func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
@@ -2133,7 +1440,6 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Create User A and User B sessions.
 	var userASess, userBSess pb.DevSessionResponse
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
 		UserId:             "user-a",
@@ -2149,66 +1455,8 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 	}
 
 	const sharedID = "shared-id"
-
-	// User A pairs host "shared-id".
-	acctKeyA, _ := e2ee.GenerateAccountKey()
-	hostPairA, _ := e2ee.StartHostPairing("host-a")
-	var initA pb.PairingInitResponse
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
-		LookupId:         hostPairA.LookupID,
-		HostEphemeralPub: hostPairA.PublicKey,
-		PubMac:           hostPairA.PubMAC,
-		HostName:         hostPairA.HostName,
-	}, &initA)
-	var viewA pb.PairingSessionView
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPairA.LookupID, userASess.SessionToken, nil, &viewA)
-	hostKeyA, _ := e2ee.DeriveHostKey(acctKeyA, sharedID)
-	rawHostTokenA, hashHostTokenA, _ := e2ee.GenerateOpaqueToken()
-	encA, ctA, _ := e2ee.SealPairingSecret(hostPairA.Code, &viewA, &pb.PairingSecretPayload{
-		HostId:    sharedID,
-		HostKey:   hostKeyA,
-		HostToken: rawHostTokenA,
-		UserId:    "user-a",
-	})
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPairA.LookupID+"/approve", userASess.SessionToken, &pb.PairingApproveRequest{
-		HostId:         sharedID,
-		HpkeEnc:        encA,
-		HpkeCiphertext: ctA,
-		HostName:       viewA.HostName,
-		HostTokenHash:  hashHostTokenA,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve host A status %d", code)
-	}
-
-	// User B pairs host "host-b" and registers device "shared-id".
-	acctKeyB, _ := e2ee.GenerateAccountKey()
-	hostPairB, _ := e2ee.StartHostPairing("host-b")
-	var initB pb.PairingInitResponse
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
-		LookupId:         hostPairB.LookupID,
-		HostEphemeralPub: hostPairB.PublicKey,
-		PubMac:           hostPairB.PubMAC,
-		HostName:         hostPairB.HostName,
-	}, &initB)
-	var viewB pb.PairingSessionView
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPairB.LookupID, userBSess.SessionToken, nil, &viewB)
-	hostKeyB, _ := e2ee.DeriveHostKey(acctKeyB, "host-b")
-	rawHostTokenB, hashHostTokenB, _ := e2ee.GenerateOpaqueToken()
-	encB, ctB, _ := e2ee.SealPairingSecret(hostPairB.Code, &viewB, &pb.PairingSecretPayload{
-		HostId:    "host-b",
-		HostKey:   hostKeyB,
-		HostToken: rawHostTokenB,
-		UserId:    "user-b",
-	})
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPairB.LookupID+"/approve", userBSess.SessionToken, &pb.PairingApproveRequest{
-		HostId:         "host-b",
-		HpkeEnc:        encB,
-		HpkeCiphertext: ctB,
-		HostName:       viewB.HostName,
-		HostTokenHash:  hashHostTokenB,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve host B status %d", code)
-	}
+	rawHostTokenA, hostKeyA := pairTestHost(t, srv, userASess.SessionToken, "user-a", sharedID, "host-a")
+	rawHostTokenB, hostKeyB := pairTestHost(t, srv, userBSess.SessionToken, "user-b", "host-b", "host-b")
 
 	devTokenB, devHashB, _ := e2ee.GenerateOpaqueToken()
 	if err := store.CreateDevice(ctx, &StoredDevice{
@@ -2221,383 +1469,63 @@ func TestScopedRevocationDoesNotAffectOtherUserWithSameID(t *testing.T) {
 		t.Fatalf("CreateDevice user-b shared-id: %v", err)
 	}
 
-	// Start active sessions for both User A (host="shared-id") and User B (host="host-b", device="shared-id").
+	reqA := testReqID(120)
+	reqB := testReqID(121)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", rawHostTokenA, &pb.CreateRequestRequest{
-		Id:      "req-a",
-		Payload: dummyEnvelope(t, hostKeyA, "req-a", sharedID),
+		Id:      reqA,
+		Payload: dummyEnvelope(t, hostKeyA, reqA, sharedID),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create req-a status %d", code)
 	}
-	hostConnA := dialTestWS(t, ts.URL, "/v1/sessions/req-a/host", rawHostTokenA)
+	hostConnA := connectHostWS(t, ts.URL, reqA, rawHostTokenA, nil)
 	defer hostConnA.CloseNow()
-	waitForHostAttached(t, srv, "req-a")
 
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", rawHostTokenB, &pb.CreateRequestRequest{
-		Id:      "req-b",
-		Payload: dummyEnvelope(t, hostKeyB, "req-b", "host-b"),
+		Id:      reqB,
+		Payload: dummyEnvelope(t, hostKeyB, reqB, "host-b"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create req-b status %d", code)
 	}
-	hostConnB := dialTestWS(t, ts.URL, "/v1/sessions/req-b/host", rawHostTokenB)
+	hostNonceB := randomSessionNonce(t)
+	hostConnB := connectHostWS(t, ts.URL, reqB, rawHostTokenB, hostNonceB)
 	defer hostConnB.CloseNow()
-	waitForHostAttached(t, srv, "req-b")
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-b/ready", devTokenB, &pb.ReadyRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqB+"/ready", devTokenB, &pb.ReadyRequest{
 		DeviceId: sharedID,
 	}, nil); code != http.StatusOK {
 		t.Fatalf("ready req-b status %d", code)
 	}
-	appConnB := dialTestWS(t, ts.URL, "/v1/sessions/req-b/app?attempt=1", devTokenB)
+	appConnB, _ := connectAppWS(t, ts.URL, reqB, 1, devTokenB)
 	defer appConnB.CloseNow()
-	waitForAppAttached(t, srv, "req-b", 1)
-
-	hostAClosed := make(chan error, 1)
-	go func() {
-		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		_, _, err := hostConnA.Read(readCtx)
-		hostAClosed <- err
-	}()
 
 	// User A revokes "shared-id".
 	if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+sharedID, userASess.SessionToken, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("user-a revoke shared-id status %d", code)
 	}
 
-	// User A's host WS must be closed and host token revoked.
-	select {
-	case err := <-hostAClosed:
-		if websocket.CloseStatus(err) != CloseCodeRequestTerminal {
-			t.Fatalf("expected user-a host WS closed with CloseCodeRequestTerminal, got %v (err=%v)", websocket.CloseStatus(err), err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for user-a host WS close")
+	closedA, err := readSocketFrame(t, hostConnA, 3*time.Second)
+	if err != nil || closedA.GetSocketClosed() == nil || closedA.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected user-a host WS closed with REQUEST_TERMINAL, got %+v err=%v", closedA, err)
 	}
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-a", rawHostTokenA, nil, nil); code != http.StatusUnauthorized {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqA, rawHostTokenA, nil, nil); code != http.StatusUnauthorized {
 		t.Fatalf("expected user-a host token 401 after revocation, got %d", code)
 	}
 
 	// User B's device token and active WS session MUST remain completely untouched!
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-b", devTokenB, nil, nil); code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqB, devTokenB, nil, nil); code != http.StatusOK {
 		t.Fatalf("expected user-b device token still valid (200), got %d", code)
 	}
-	wfBytes, err := proto.Marshal(&pb.WireFrame{
-		RequestId: "req-b",
+	wf := &pb.WireFrame{
+		RequestId: reqB,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
 		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
-		HostNonce: randomSessionNonce(t),
+		HostNonce: hostNonceB,
 		AppNonce:  randomSessionNonce(t),
-	})
-	if err != nil {
-		t.Fatalf("marshal WireFrame: %v", err)
 	}
-	ioCtx, cancelIO := context.WithTimeout(ctx, 2*time.Second)
-	defer cancelIO()
-	if err := appConnB.Write(ioCtx, websocket.MessageBinary, wfBytes); err != nil {
-		t.Fatalf("expected user-b appConnB write to succeed after user-a revocation, got %v", err)
-	}
-	if msgType, gotBytes, err := hostConnB.Read(ioCtx); err != nil || msgType != websocket.MessageBinary || !bytes.Equal(gotBytes, wfBytes) {
-		t.Fatalf("expected user-b hostConnB to receive forwarded frame, got type=%v err=%v", msgType, err)
-	}
-}
-
-type revokeRaceStore struct {
-	*MemoryStore
-	onIsHostActive   func(ctx context.Context, userID, hostID string, active bool)
-	onIsDeviceActive func(ctx context.Context, userID, deviceID string, active bool)
-}
-
-func (s *revokeRaceStore) IsHostActive(ctx context.Context, userID, hostID string) (bool, error) {
-	active, err := s.MemoryStore.IsHostActive(ctx, userID, hostID)
-	if err == nil && s.onIsHostActive != nil {
-		s.onIsHostActive(ctx, userID, hostID, active)
-	}
-	return active, err
-}
-
-func (s *revokeRaceStore) IsDeviceActive(ctx context.Context, userID, deviceID string) (bool, error) {
-	active, err := s.MemoryStore.IsDeviceActive(ctx, userID, deviceID)
-	if err == nil && s.onIsDeviceActive != nil {
-		s.onIsDeviceActive(ctx, userID, deviceID, active)
-	}
-	return active, err
-}
-
-func setupEnvWithStore(t *testing.T, customStore Store) (srv *Server, userToken, macID, macToken, hostID, hostToken string, hostKey []byte) {
-	t.Helper()
-	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
-	cfg := DefaultConfig()
-	cfg.EnableDevAuth = true
-	srv = NewServer(customStore, clk, &recordingNotifier{}, nil, cfg)
-
-	var devResp pb.DevSessionResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/dev/session", "", &pb.DevSessionRequest{
-		UserId:             "user-1",
-		ActiveSubscription: true,
-	}, &devResp); code != http.StatusOK {
-		t.Fatalf("dev session status %d", code)
-	}
-	userToken = devResp.SessionToken
-
-	var macResp pb.RegisterDeviceResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", userToken, &pb.RegisterDeviceRequest{
-		Name:     "Nick Mac",
-		Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
-	}, &macResp); code != http.StatusCreated {
-		t.Fatalf("register mac status %d", code)
-	}
-	macID, macToken = macResp.Device.Id, macResp.DeviceToken
-
-	acctKey, _ := e2ee.GenerateAccountKey()
-	hostPair, _ := e2ee.StartHostPairing("devbox")
-	var initResp pb.PairingInitResponse
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings", "", &pb.PairingInitRequest{
-		LookupId:         hostPair.LookupID,
-		HostEphemeralPub: hostPair.PublicKey,
-		PubMac:           hostPair.PubMAC,
-		HostName:         hostPair.HostName,
-	}, &initResp)
-	var view pb.PairingSessionView
-	doProto(t, srv.Handler(), http.MethodGet, "/v1/pairings/"+hostPair.LookupID, macToken, nil, &view)
-	hostID = "host-race"
-	hostKey, _ = e2ee.DeriveHostKey(acctKey, hostID)
-	rawHostToken, hostTokenHash, _ := e2ee.GenerateOpaqueToken()
-	enc, ct, _ := e2ee.SealPairingSecret(hostPair.Code, &view, &pb.PairingSecretPayload{
-		HostId:    hostID,
-		HostKey:   hostKey,
-		HostToken: rawHostToken,
-		UserId:    "user-1",
-	})
-	doProto(t, srv.Handler(), http.MethodPost, "/v1/pairings/"+hostPair.LookupID+"/approve", macToken, &pb.PairingApproveRequest{
-		HostId:         hostID,
-		HpkeEnc:        enc,
-		HpkeCiphertext: ct,
-		HostName:       view.HostName,
-		HostTokenHash:  hostTokenHash,
-	}, nil)
-	hostToken = rawHostToken
-	return
-}
-
-func TestInFlightRevocationDuringWebSocketUpgradePreventsAttachment(t *testing.T) {
-	t.Run("host_revoked_during_upgrade", func(t *testing.T) {
-		memStore := NewMemoryStore()
-		raceStore := &revokeRaceStore{MemoryStore: memStore}
-		srv, userToken, _, _, hostID, hostToken, hostKey := setupEnvWithStore(t, raceStore)
-		ts := httptest.NewServer(srv.Handler())
-		defer ts.Close()
-
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-host-race",
-			Payload: dummyEnvelope(t, hostKey, "req-host-race", hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create request status %d", code)
-		}
-
-		// Trigger revocation right after the post-upgrade IsHostActive returns true
-		// (while the reservation is registered in sessionHub and before attachHost).
-		var calls atomic.Int32
-		raceStore.onIsHostActive = func(_ context.Context, _ string, targetHostID string, active bool) {
-			if targetHostID == hostID && active && calls.Add(1) == 2 {
-				if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+hostID, userToken, nil, nil); code != http.StatusNoContent {
-					t.Errorf("concurrent host revoke status %d", code)
-				}
-			}
-		}
-
-		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-host-race/host", hostToken)
-		defer hostConn.CloseNow()
-
-		readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _, err := hostConn.Read(readCtx)
-		if websocket.CloseStatus(err) != CloseCodeRequestTerminal {
-			t.Fatalf("expected accepted host WS closed with CloseCodeRequestTerminal after in-flight revocation, got %v (err=%v)", websocket.CloseStatus(err), err)
-		}
-
-		if srv.hub.hasOnlineHost("req-host-race") {
-			t.Fatal("expected host NOT to be attached after in-flight revocation")
-		}
-		srv.hub.mu.Lock()
-		sessionsLen := len(srv.hub.sessions)
-		reservationsLen := len(srv.hub.reservations)
-		srv.hub.mu.Unlock()
-		if sessionsLen != 0 || reservationsLen != 0 {
-			t.Fatalf("expected clean hub after aborted host attach, got sessions=%d reservations=%d", sessionsLen, reservationsLen)
-		}
-	})
-
-	t.Run("device_revoked_during_upgrade", func(t *testing.T) {
-		memStore := NewMemoryStore()
-		raceStore := &revokeRaceStore{MemoryStore: memStore}
-		srv, userToken, macID, macToken, hostID, hostToken, hostKey := setupEnvWithStore(t, raceStore)
-		ts := httptest.NewServer(srv.Handler())
-		defer ts.Close()
-
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-dev-race",
-			Payload: dummyEnvelope(t, hostKey, "req-dev-race", hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create request status %d", code)
-		}
-		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dev-race/host", hostToken)
-		defer hostConn.CloseNow()
-		waitForHostAttached(t, srv, "req-dev-race")
-
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-dev-race/ready", macToken, &pb.ReadyRequest{
-			DeviceId: macID,
-		}, nil); code != http.StatusOK {
-			t.Fatalf("ready status %d", code)
-		}
-
-		// Trigger device revocation right after the post-upgrade IsDeviceActive returns true
-		// (while the app reservation is in-flight and before completeAppAttach).
-		var calls atomic.Int32
-		raceStore.onIsDeviceActive = func(_ context.Context, _ string, targetDevID string, active bool) {
-			if targetDevID == macID && active && calls.Add(1) == 2 {
-				if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+macID, userToken, nil, nil); code != http.StatusNoContent {
-					t.Errorf("concurrent device revoke status %d", code)
-				}
-			}
-		}
-
-		appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-dev-race/app?attempt=1", macToken)
-		defer appConn.CloseNow()
-
-		readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _, err := appConn.Read(readCtx)
-		if websocket.CloseStatus(err) != CloseCodeAttemptAborted {
-			t.Fatalf("expected accepted app WS closed with CloseCodeAttemptAborted after in-flight revocation, got %v (err=%v)", websocket.CloseStatus(err), err)
-		}
-
-		srv.hub.mu.Lock()
-		sess := srv.hub.sessions["req-dev-race"]
-		reservationsLen := len(srv.hub.reservations)
-		srv.hub.mu.Unlock()
-		if sess == nil {
-			t.Fatal("expected host session to remain online after device revocation before attach")
-		}
-		sess.mu.Lock()
-		appAttached := sess.app != nil
-		reserving := sess.appReservingAttempt
-		sess.mu.Unlock()
-		if appAttached || reserving != 0 || reservationsLen != 0 {
-			t.Fatalf("expected no app attached and reservations cleared, got appAttached=%v reserving=%d reservations=%d", appAttached, reserving, reservationsLen)
-		}
-
-		var cur pb.AuthRequestRecord
-		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-dev-race", hostToken, nil, &cur); code != http.StatusOK || cur.State != pb.RequestState_REQUEST_STATE_PENDING {
-			t.Fatalf("expected request returned to PENDING after revoked app attach aborted, got code=%d state=%v", code, cur.State)
-		}
-	})
-}
-
-func TestTryReleaseStaleAttemptMutualExclusionAndForwardingGuards(t *testing.T) {
-	srv, _, clk, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-lease-mutex",
-		Payload: dummyEnvelope(t, hostKey, "req-lease-mutex", hostID),
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("create request status %d", code)
-	}
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-lease-mutex/host", hostToken)
-	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-lease-mutex")
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-lease-mutex/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("ready status %d", code)
-	}
-
-	// 1. While app handshake reservation is in-flight, TryReleaseStaleAttempt MUST refuse to release.
-	sess, res, _, hostOnline, ok := srv.hub.reserveAppAttempt("req-lease-mutex", "user-1", macID, 1)
-	if !hostOnline || !ok {
-		t.Fatalf("expected reserveAppAttempt to succeed, got hostOnline=%v ok=%v", hostOnline, ok)
-	}
-	var releaseCalled atomic.Int32
-	if srv.hub.TryReleaseStaleAttempt("req-lease-mutex", 1, func() error {
-		releaseCalled.Add(1)
-		return nil
-	}) {
-		t.Fatal("expected TryReleaseStaleAttempt to refuse release while app handshake is reserving")
-	}
-	if releaseCalled.Load() != 0 {
-		t.Fatalf("expected releaseFn not called while reserving, got %d", releaseCalled.Load())
-	}
-
-	// Advance 30s and run Scheduler.Step while reserving -> still must NOT release!
-	clk.Advance(30 * time.Second)
-	srv.StepScheduler(context.Background())
-	var cur pb.AuthRequestRecord
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-lease-mutex", hostToken, nil, &cur); code != http.StatusOK || cur.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		t.Fatalf("expected IN_PROGRESS while app reserving, got code=%d state=%v", code, cur.State)
-	}
-
-	// Roll back reservation (simulating aborted upgrade), then Scheduler.Step releases via TryReleaseStaleAttempt.
-	srv.hub.rollbackAppAttempt("req-lease-mutex", sess, 1, res)
-	srv.StepScheduler(context.Background())
-
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-lease-mutex", hostToken, nil, &cur); code != http.StatusOK || cur.State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected PENDING after stale release, got code=%d state=%v", code, cur.State)
-	}
-
-	// 2. Late attach for attempt 1 MUST be blocked by sess.attachedAttempt == 1.
-	_, _, _, hostOnline, ok = srv.hub.reserveAppAttempt("req-lease-mutex", "user-1", macID, 1)
-	if !hostOnline || ok {
-		t.Fatalf("expected late reserveAppAttempt(attempt=1) to be rejected after release, got hostOnline=%v ok=%v", hostOnline, ok)
-	}
-
-	// 3. Re-acquire ready (attempt 2), attach real app WS, and verify TryReleaseStaleAttempt refuses while attached.
-	var ready2 pb.ReadyResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-lease-mutex/ready", macToken, &pb.ReadyRequest{
-		DeviceId: macID,
-	}, &ready2); code != http.StatusOK || ready2.Request.Attempt != 2 {
-		t.Fatalf("ready2 status %d resp=%+v", code, &ready2)
-	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-lease-mutex/app?attempt=2", macToken)
-	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-lease-mutex", 2)
-
-	if srv.hub.TryReleaseStaleAttempt("req-lease-mutex", 2, func() error {
-		releaseCalled.Add(1)
-		return nil
-	}) {
-		t.Fatal("expected TryReleaseStaleAttempt to refuse release while app WS is attached")
-	}
-	if releaseCalled.Load() != 0 {
-		t.Fatalf("expected releaseFn not called while attached, got %d", releaseCalled.Load())
-	}
-
-	// 4. Forwarding guard: if sess.attempt advances (or sess.app is no longer this socket),
-	// sending a frame on the stale app WS closes it with CloseCodeAttemptAborted instead of forwarding to host.
-	sess.mu.Lock()
-	sess.attempt = 3
-	sess.mu.Unlock()
-
-	wfBytes, err := proto.Marshal(&pb.WireFrame{
-		RequestId: "req-lease-mutex",
-		Attempt:   2,
-		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
-		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
-		HostNonce: randomSessionNonce(t),
-		AppNonce:  randomSessionNonce(t),
-	})
-	if err != nil {
-		t.Fatalf("marshal WireFrame: %v", err)
-	}
-	ioCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := appConn.Write(ioCtx, websocket.MessageBinary, wfBytes); err != nil {
-		t.Fatalf("appConn write: %v", err)
-	}
-	_, _, readErr := appConn.Read(ioCtx)
-	if websocket.CloseStatus(readErr) != CloseCodeAttemptAborted {
-		t.Fatalf("expected CloseCodeAttemptAborted on stale attempt forward, got %v (err=%v)", websocket.CloseStatus(readErr), readErr)
+	sendSocketFrame(t, appConnB, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf}})
+	gotB, err := readSocketFrame(t, hostConnB, 3*time.Second)
+	if err != nil || gotB.GetWireFrame() == nil || gotB.GetWireFrame().GetEnvelope().GetSeq() != 1 {
+		t.Fatalf("expected user-b hostConnB to receive forwarded frame, got %+v err=%v", gotB, err)
 	}
 }
 
@@ -3119,15 +2047,15 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 		opened, _ := hostPair.OpenPairingSecret(pollResp.HostId, pollResp.HpkeEnc, pollResp.HpkeCiphertext)
 		hostToken := opened.HostToken
 
+		reqDelWS := testReqID(200)
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-del-ws",
-			Payload: dummyEnvelope(t, hostKey, "req-del-ws", hostID),
+			Id:      reqDelWS,
+			Payload: dummyEnvelope(t, hostKey, reqDelWS, hostID),
 		}, nil); code != http.StatusCreated {
 			t.Fatalf("create request status %d", code)
 		}
-		hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-del-ws/host", hostToken)
+		hostConn := connectHostWS(t, ts.URL, reqDelWS, hostToken, nil)
 		defer hostConn.CloseNow()
-		waitForHostAttached(t, srv, "req-del-ws")
 
 		// 1. Revocation failure -> must fail loudly and preserve account + tokens + WS!
 		var errResp pb.ErrorResponse
@@ -3143,18 +2071,10 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 			t.Fatalf("expected token still valid after failed revocation, got %d", code)
 		}
 
-		// 2. Revocation succeeds -> revokes code, deletes account, closes live WS, clears scheduler!
+		// 2. Revocation succeeds -> revokes code, deletes account, closes live WS!
 		verifier.mu.Lock()
 		verifier.revokeErr = nil
 		verifier.mu.Unlock()
-
-		wsClosed := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _, err := hostConn.Read(ctx)
-			wsClosed <- err
-		}()
 
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/account/delete", authResp.DeviceToken, &pb.DeleteAccountRequest{
 			AuthorizationCode: "auth-code-ok",
@@ -3169,13 +2089,9 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 			t.Fatalf("expected RevokeAuthorizationCode called with expectedSubject=apple-sub-del code=auth-code-ok, got %+v", revoked)
 		}
 
-		select {
-		case err := <-wsClosed:
-			if websocket.CloseStatus(err) != CloseCodeRequestTerminal {
-				t.Fatalf("expected host WS closed with CloseCodeRequestTerminal, got %v (err=%v)", websocket.CloseStatus(err), err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for live WebSocket close on account deletion")
+		closedFrame, err := readSocketFrame(t, hostConn, 2*time.Second)
+		if err != nil || closedFrame.GetSocketClosed() == nil || closedFrame.GetSocketClosed().Reason != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+			t.Fatalf("expected host WS closed with REQUEST_TERMINAL, got frame=%+v err=%v", closedFrame, err)
 		}
 
 		if _, err := store.GetAccount(context.Background(), authResp.UserId); !errors.Is(err, ErrNotFound) {
@@ -3225,106 +2141,44 @@ func TestPostAccountDeleteRevocationFailureAndSuccess(t *testing.T) {
 	})
 }
 
-func TestListRequestsLongPollWakesOnCreateAndStateChange(t *testing.T) {
-	srv, _, _, _, _, _, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
+func TestParkedMacWSRequestsChangedPokeOnCreateAndDeny(t *testing.T) {
+	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Invalid wait_seconds returns 400.
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests?wait_seconds=-1", macToken, nil, nil); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for negative wait_seconds, got %d", code)
+	// Legacy HTTP presence endpoint is removed (404).
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices/"+macID+"/presence", macToken, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed presence endpoint, got %d", code)
 	}
 
-	// 1. Long-poll with 0 existing requests wakes immediately upon CreateRequest.
-	type listResult struct {
-		status int
-		resp   *pb.ListRequestsResponse
-		err    error
-	}
-	resCh := make(chan listResult, 1)
-	start := time.Now()
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=5", nil)
-		req.Header.Set("Authorization", "Bearer "+macToken)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			resCh <- listResult{err: err}
-			return
-		}
-		defer resp.Body.Close()
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		out := &pb.ListRequestsResponse{}
-		_ = proto.Unmarshal(buf.Bytes(), out)
-		resCh <- listResult{status: resp.StatusCode, resp: out}
-	}()
+	macConn := connectMacWS(t, ts.URL, macToken, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+	defer macConn.CloseNow()
 
-	waitUntil(t, 2*time.Second, "user long-poll waiter registered", func() bool {
-		srv.userWaitersMu.Lock()
-		defer srv.userWaitersMu.Unlock()
-		return len(srv.userWaiters["user-1"]) == 1
-	})
-
+	reqID := testReqID(201)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-longpoll-1",
-		Payload: dummyEnvelope(t, hostKey, "req-longpoll-1", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
-
-	select {
-	case res := <-resCh:
-		if res.err != nil {
-			t.Fatalf("long-poll request error: %v", res.err)
-		}
-		if res.status != http.StatusOK || len(res.resp.Requests) != 1 || res.resp.Requests[0].Id != "req-longpoll-1" {
-			t.Fatalf("unexpected long-poll response: status=%d requests=%+v", res.status, res.resp.Requests)
-		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("expected immediate wakeup (<2s), took %v", elapsed)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for GET /v1/requests?wait_seconds=5 to wake on CreateRequest")
+	if poke, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || poke.GetRequestsChanged() == nil {
+		t.Fatalf("expected RequestsChanged poke on CreateRequest, got %+v err=%v", poke, err)
 	}
 
-	// 2. Long-poll with 1 existing request blocks until state change (Deny) and wakes immediately.
-	resCh2 := make(chan listResult, 1)
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=5", nil)
-		req.Header.Set("Authorization", "Bearer "+macToken)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			resCh2 <- listResult{err: err}
-			return
-		}
-		defer resp.Body.Close()
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		out := &pb.ListRequestsResponse{}
-		_ = proto.Unmarshal(buf.Bytes(), out)
-		resCh2 <- listResult{status: resp.StatusCode, resp: out}
-	}()
+	var list pb.ListRequestsResponse
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", macToken, nil, &list); code != http.StatusOK || len(list.Requests) != 1 || list.Requests[0].Id != reqID {
+		t.Fatalf("unexpected GET /v1/requests: code=%d resp=%+v", code, &list)
+	}
 
-	waitUntil(t, 2*time.Second, "second user long-poll waiter registered", func() bool {
-		srv.userWaitersMu.Lock()
-		defer srv.userWaitersMu.Unlock()
-		return len(srv.userWaiters["user-1"]) == 1
-	})
-
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-longpoll-1/deny", macToken, nil, nil); code != http.StatusOK {
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/deny", macToken, nil, nil); code != http.StatusOK {
 		t.Fatalf("deny request status %d", code)
 	}
-
-	select {
-	case res := <-resCh2:
-		if res.err != nil {
-			t.Fatalf("second long-poll error: %v", res.err)
-		}
-		if res.status != http.StatusOK || len(res.resp.Requests) != 0 {
-			t.Fatalf("expected empty active requests after deny, got status=%d requests=%+v", res.status, res.resp.Requests)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for GET /v1/requests?wait_seconds=5 to wake on DenyRequest")
+	if poke, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || poke.GetRequestsChanged() == nil {
+		t.Fatalf("expected RequestsChanged poke on DenyRequest, got %+v err=%v", poke, err)
+	}
+	list.Reset()
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", macToken, nil, &list); code != http.StatusOK || len(list.Requests) != 0 {
+		t.Fatalf("expected empty active list after deny, got code=%d resp=%+v", code, &list)
 	}
 }
 
@@ -3536,8 +2390,8 @@ func TestAppleNotificationWebhookV2(t *testing.T) {
 			t.Fatalf("expected active until grace %d, got %+v", graceExpiry.Unix(), &statusAfterGrace)
 		}
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-during-grace",
-			Payload: dummyEnvelope(t, hostKey, "req-during-grace", "host-notif"),
+			Id:      testReqID(301),
+			Payload: dummyEnvelope(t, hostKey, testReqID(301), "host-notif"),
 		}, nil); code != http.StatusCreated {
 			t.Fatalf("expected request allowed during grace period, got %d", code)
 		}
@@ -3568,8 +2422,8 @@ func TestAppleNotificationWebhookV2(t *testing.T) {
 		}
 		var errResp pb.ErrorResponse
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-after-refund",
-			Payload: dummyEnvelope(t, hostKey, "req-after-refund", "host-notif"),
+			Id:      testReqID(302),
+			Payload: dummyEnvelope(t, hostKey, testReqID(302), "host-notif"),
 		}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
 			t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE after REFUND, got code=%d err=%+v", code, &errResp)
 		}
@@ -3725,8 +2579,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 		t.Fatalf("billing status while active: %d", code)
 	}
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-before-expiry",
-		Payload: dummyEnvelope(t, hostKey, "req-before-expiry", "host-req"),
+		Id:      testReqID(303),
+		Payload: dummyEnvelope(t, hostKey, testReqID(303), "host-req"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request before expiry: %d", code)
 	}
@@ -3750,8 +2604,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 
 	// CreateRequest triggers exactly 1 Apple re-query, refreshes entitlement to T2, and succeeds (201)!
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-after-t1-renewed",
-		Payload: dummyEnvelope(t, hostKey, "req-after-t1-renewed", "host-req"),
+		Id:      testReqID(304),
+		Payload: dummyEnvelope(t, hostKey, testReqID(304), "host-req"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("expected 201 after Apple re-query renewal, got %d", code)
 	}
@@ -3773,8 +2627,8 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 	clk.Advance(16*24*time.Hour + time.Minute)
 	var errResp pb.ErrorResponse
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-after-t2-expired-1",
-		Payload: dummyEnvelope(t, hostKey, "req-after-t2-expired-1", "host-req"),
+		Id:      testReqID(305),
+		Payload: dummyEnvelope(t, hostKey, testReqID(305), "host-req"),
 	}, &errResp); code != http.StatusPaymentRequired || errResp.Code != pb.ErrorCode_ERROR_CODE_SUBSCRIPTION_INACTIVE {
 		t.Fatalf("expected 402 SUBSCRIPTION_INACTIVE after T2 expiry, got code=%d err=%+v", code, &errResp)
 	}
@@ -3785,7 +2639,7 @@ func TestOneTimeEntitlementRequeryOnExpiry(t *testing.T) {
 	// 3. Subsequent CreateRequest and GET /v1/billing/status polls MUST stay 402 / inactive WITHOUT calling Apple again!
 	for i := 0; i < 5; i++ {
 		errResp.Reset()
-		reqID := "req-poll-" + formatInt64(int64(i))
+		reqID := testReqID(310 + i)
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
 			Id:      reqID,
 			Payload: dummyEnvelope(t, hostKey, reqID, "host-req"),
@@ -4121,8 +2975,8 @@ func TestConcurrentExpiryRequerySingleflightAndTransientBackoff(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		createCode = doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      "req-sf-1",
-			Payload: dummyEnvelope(t, hostKey, "req-sf-1", "host-sf"),
+			Id:      testReqID(320),
+			Payload: dummyEnvelope(t, hostKey, testReqID(320), "host-sf"),
 		}, nil)
 	}()
 
@@ -4357,12 +3211,11 @@ func TestAppleVerifyErrorLoggingAndUpstream503Mapping(t *testing.T) {
 	}
 }
 
-func TestWebSocketKeepalivePingLoop(t *testing.T) {
+func TestServerlessSocketPingAndBidirectionalForwarding(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	store := NewMemoryStore()
 	cfg := DefaultConfig()
 	cfg.EnableDevAuth = true
-	cfg.WSKeepaliveInterval = 20 * time.Millisecond
 	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -4382,86 +3235,65 @@ func TestWebSocketKeepalivePingLoop(t *testing.T) {
 		t.Fatalf("verify status %d", code)
 	}
 	hostToken, hostKey := pairTestHost(t, srv, authResp.DeviceToken, authResp.UserId, "host-ws-ping", "ping-box")
+	reqID := testReqID(401)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-ws-ping",
-		Payload: dummyEnvelope(t, hostKey, "req-ws-ping", "host-ws-ping"),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, "host-ws-ping"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
 
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/host", hostToken)
+	hostNonce := randomSessionNonce(t)
+	hostConn := connectHostWS(t, ts.URL, reqID, hostToken, hostNonce)
 	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-ws-ping")
 
 	var readyResp pb.ReadyResponse
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-ws-ping/ready", authResp.DeviceToken, &pb.ReadyRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", authResp.DeviceToken, &pb.ReadyRequest{
 		DeviceId: authResp.Device.Id,
 	}, &readyResp); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-ws-ping/app?attempt=1", authResp.DeviceToken)
+	appConn, gotHostNonce := connectAppWS(t, ts.URL, reqID, 1, authResp.DeviceToken)
 	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-ws-ping", 1)
-
-	// Pump reads on both clients while multiple 20ms keepalive Ping cycles run,
-	// then send a real frame in each direction to prove both WebSockets stayed
-	// alive and usable without racing Read context cancellation against Pong writes.
-	sessionCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	type readResult struct {
-		data []byte
-		err  error
+	if !bytes.Equal(gotHostNonce, hostNonce) {
+		t.Fatalf("host_nonce mismatch")
 	}
-	hostGot := make(chan readResult, 1)
-	appGot := make(chan readResult, 1)
-	go func() {
-		_, data, err := hostConn.Read(sessionCtx)
-		hostGot <- readResult{data: data, err: err}
-	}()
-	go func() {
-		_, data, err := appConn.Read(sessionCtx)
-		appGot <- readResult{data: data, err: err}
-	}()
 
-	time.Sleep(120 * time.Millisecond)
+	// Both sides round-trip SocketPing -> SocketPong cleanly.
+	sendSocketFrame(t, hostConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}})
+	if f, err := readSocketFrame(t, hostConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+		t.Fatalf("expected host SocketPong, got %+v err=%v", f, err)
+	}
+	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}}})
+	if f, err := readSocketFrame(t, appConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+		t.Fatalf("expected app SocketPong, got %+v err=%v", f, err)
+	}
 
-	hostNonce := randomSessionNonce(t)
 	appNonce := randomSessionNonce(t)
-	appToHost, err := proto.Marshal(&pb.WireFrame{
-		RequestId: "req-ws-ping",
+	appToHost := &pb.WireFrame{
+		RequestId: reqID,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
 		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
 		HostNonce: hostNonce,
 		AppNonce:  appNonce,
-	})
-	if err != nil {
-		t.Fatalf("marshal appToHost: %v", err)
 	}
-	hostToApp, err := proto.Marshal(&pb.WireFrame{
-		RequestId: "req-ws-ping",
+	hostToApp := &pb.WireFrame{
+		RequestId: reqID,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
 		Envelope:  &pb.EncryptedEnvelope{Version: protocol.EnvelopeVersionV1, Seq: 1, Ciphertext: make([]byte, 16)},
 		HostNonce: hostNonce,
 		AppNonce:  appNonce,
-	})
-	if err != nil {
-		t.Fatalf("marshal hostToApp: %v", err)
 	}
-	if err := appConn.Write(sessionCtx, websocket.MessageBinary, appToHost); err != nil {
-		t.Fatalf("app write after keepalive pings failed: %v", err)
-	}
-	if err := hostConn.Write(sessionCtx, websocket.MessageBinary, hostToApp); err != nil {
-		t.Fatalf("host write after keepalive pings failed: %v", err)
-	}
+	sendSocketFrame(t, appConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: appToHost}})
+	sendSocketFrame(t, hostConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: hostToApp}})
 
-	if res := <-hostGot; res.err != nil || !bytes.Equal(res.data, appToHost) {
-		t.Fatalf("expected host to receive frame after keepalive pings, got len=%d err=%v", len(res.data), res.err)
+	if f, err := readSocketFrame(t, hostConn, 3*time.Second); err != nil || !proto.Equal(f.GetWireFrame(), appToHost) {
+		t.Fatalf("expected host to receive appToHost, got %+v err=%v", f, err)
 	}
-	if res := <-appGot; res.err != nil || !bytes.Equal(res.data, hostToApp) {
-		t.Fatalf("expected app to receive frame after keepalive pings, got len=%d err=%v", len(res.data), res.err)
+	if f, err := readSocketFrame(t, appConn, 3*time.Second); err != nil || !proto.Equal(f.GetWireFrame(), hostToApp) {
+		t.Fatalf("expected app to receive hostToApp, got %+v err=%v", f, err)
 	}
 }
 
@@ -4742,116 +3574,54 @@ func TestMultiChainExpiryRequeryLeaderCancelAndStoreSaveRelease(t *testing.T) {
 	}
 }
 
-func TestServerGracefulShutdownDrainsHealthzLongPollAndWebSockets(t *testing.T) {
+func TestServerGracefulShutdownDrainsHealthzAndLocalGateway(t *testing.T) {
 	srv, _, _, _, _, macID, macToken, _, _, hostID, hostToken, hostKey := setupTestEnv(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	reqID := testReqID(402)
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-		Id:      "req-shutdown-drain",
-		Payload: dummyEnvelope(t, hostKey, "req-shutdown-drain", hostID),
+		Id:      reqID,
+		Payload: dummyEnvelope(t, hostKey, reqID, hostID),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
 	}
 
-	hostConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/host", hostToken)
+	hostConn := connectHostWS(t, ts.URL, reqID, hostToken, nil)
 	defer hostConn.CloseNow()
-	waitForHostAttached(t, srv, "req-shutdown-drain")
 
-	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/req-shutdown-drain/ready", macToken, &pb.ReadyRequest{
+	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{
 		DeviceId: macID,
 	}, nil); code != http.StatusOK {
 		t.Fatalf("ready status %d", code)
 	}
-	appConn := dialTestWS(t, ts.URL, "/v1/sessions/req-shutdown-drain/app?attempt=1", macToken)
+	appConn, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
 	defer appConn.CloseNow()
-	waitForAppAttached(t, srv, "req-shutdown-drain", 1)
 
-	// Start a 25s long-poll on GET /v1/requests; Shutdown must wake it immediately with 200.
-	longPollDone := make(chan int, 1)
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/requests?wait_seconds=25", nil)
-		req.Header.Set("Authorization", "Bearer "+macToken)
-		req.Header.Set("Accept", protocol.ContentTypeProtobuf)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			longPollDone <- -1
-			return
-		}
-		_ = resp.Body.Close()
-		longPollDone <- resp.StatusCode
-	}()
-
-	hostClosed := make(chan error, 1)
-	go func() {
-		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _, err := hostConn.Read(readCtx)
-		hostClosed <- err
-	}()
-	appClosed := make(chan error, 1)
-	go func() {
-		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _, err := appConn.Read(readCtx)
-		appClosed <- err
-	}()
-
-	time.Sleep(40 * time.Millisecond)
-
-	// /healthz returns 200 before shutdown.
 	healthBefore, err := ts.Client().Get(ts.URL + "/healthz")
 	if err != nil || healthBefore.StatusCode != http.StatusOK {
 		t.Fatalf("expected /healthz 200 before shutdown, got resp=%+v err=%v", healthBefore, err)
 	}
 	_ = healthBefore.Body.Close()
 
-	// Initiate graceful drain.
 	srv.Shutdown()
 
-	// 1. /healthz immediately flips to 503 Service Unavailable.
 	healthAfter, err := ts.Client().Get(ts.URL + "/healthz")
 	if err != nil || healthAfter.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected /healthz 503 after shutdown, got resp=%+v err=%v", healthAfter, err)
 	}
 	_ = healthAfter.Body.Close()
 
-	// 2. Active long-poll returns 200 promptly.
-	select {
-	case code := <-longPollDone:
-		if code != http.StatusOK {
-			t.Fatalf("expected long-poll to return 200 on drain, got %d", code)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for long-poll to drain on Shutdown")
-	}
-
-	// 3. Active host and app WebSockets receive 1001 Going Away.
-	for name, ch := range map[string]chan error{"host": hostClosed, "app": appClosed} {
-		select {
-		case err := <-ch:
-			if websocket.CloseStatus(err) != websocket.StatusGoingAway {
-				t.Fatalf("expected %s WS closed with StatusGoingAway (1001), got %v (%v)", name, websocket.CloseStatus(err), err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for %s WS close on Shutdown", name)
+	// Both active LocalGateway WebSockets are closed on shutdown.
+	for name, conn := range map[string]*websocket.Conn{"host": hostConn, "app": appConn} {
+		if _, err := readSocketFrame(t, conn, 2*time.Second); err == nil {
+			t.Fatalf("expected %s WS closed on shutdown", name)
 		}
 	}
 
-	// 4. Ready lock was released back to PENDING so another relay instance can resume it.
-	var rec pb.AuthRequestRecord
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/req-shutdown-drain", hostToken, nil, &rec); code != http.StatusOK || rec.State != pb.RequestState_REQUEST_STATE_PENDING {
-		t.Fatalf("expected request returned to PENDING after Shutdown drain, got code=%d state=%v", code, rec.State)
-	}
-
-	// 5. New WebSocket upgrades are rejected with 503 during drain.
-	wsReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/req-shutdown-drain/host", nil)
-	wsReq.Header.Set("Authorization", "Bearer "+hostToken)
-	wsReq.Header.Set(protocol.HostNonceHeader, base64.RawURLEncoding.EncodeToString(randomSessionNonce(t)))
-	wsRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(wsRec, wsReq)
-	if wsRec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 for new host WS during drain, got %d", wsRec.Code)
+	// New WS connects return 503 during shutdown.
+	if _, resp, err := dialServerlessWS(t, ts.URL, "role=host&request_id="+reqID, hostToken, nil); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for new host WS during drain, got resp=%+v err=%v", resp, err)
 	}
 }
 
@@ -4962,99 +3732,6 @@ func TestServerUnmatched404SuppressedAtInfoLevel(t *testing.T) {
 	}
 }
 
-func TestWSKeepaliveToleratesMissedPingsBeforeClosing(t *testing.T) {
-	var logBuf bytes.Buffer
-	var logMu sync.Mutex
-	logger := slog.New(slog.NewJSONHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
-
-	// Raw WebSocket peer that completes handshake, ignores Ping frames (0x9),
-	// and closes TCP as soon as it sees a Close frame (0x8) so closeHandshake returns immediately.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get("Sec-WebSocket-Key")
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			return
-		}
-		rawConn, rw, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		defer rawConn.Close()
-		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-		accept := base64.StdEncoding.EncodeToString(sum[:])
-		_, _ = rw.WriteString(
-			"HTTP/1.1 101 Switching Protocols\r\n" +
-				"Upgrade: websocket\r\n" +
-				"Connection: Upgrade\r\n" +
-				"Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
-		)
-		_ = rw.Flush()
-
-		buf := make([]byte, 512)
-		for {
-			_ = rawConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			n, err := rawConn.Read(buf)
-			if err != nil || n == 0 {
-				return
-			}
-			// WebSocket Close frame has opcode 0x8.
-			if buf[0]&0x0f == 0x8 {
-				return
-			}
-		}
-	}))
-	defer ts.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	clientConn, _, err := websocket.Dial(ctx, wsURL, nil)
-	if err != nil {
-		t.Fatalf("websocket.Dial: %v", err)
-	}
-	defer clientConn.CloseNow()
-
-	readDone := make(chan error, 1)
-	go func() {
-		_, _, rErr := clientConn.Read(ctx)
-		readDone <- rErr
-	}()
-
-	stop := startWSKeepalive(ctx, clientConn, 25*time.Millisecond, 30*time.Millisecond, 2, logger, "app", "req-keepalive", 1)
-	defer stop()
-
-	select {
-	case rErr := <-readDone:
-		if rErr == nil {
-			t.Fatal("expected read error after missed keepalive pings")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for keepalive close")
-	}
-
-	stop()
-	logMu.Lock()
-	logs := logBuf.String()
-	logMu.Unlock()
-	if !strings.Contains(logs, `"event":"ws_keepalive_timeout"`) || !strings.Contains(logs, `"missed_pings":1`) {
-		t.Fatalf("expected first missed ping logged as ws_keepalive_timeout, got:\n%s", logs)
-	}
-	if !strings.Contains(logs, `"event":"ws_keepalive_failed"`) || !strings.Contains(logs, `"missed_pings":2`) {
-		t.Fatalf("expected second missed ping logged as ws_keepalive_failed, got:\n%s", logs)
-	}
-}
-
-type lockedWriter struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
-}
-
-func (w *lockedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
-}
-
 func TestRequestReaderUpgrade(t *testing.T) {
 	srv, _, _, _, _, _, mac, _, _, _, host, _ := setupTestEnv(t)
 	srv.cfg.RequireSealedReader = true
@@ -5070,8 +3747,522 @@ func TestRequestReaderUpgrade(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("current reader: %d", rec.Code)
 	}
-	create := &pb.CreateRequestRequest{Id: "example", Payload: &pb.SealedEnvelope{Version: 1, Ciphertext: make([]byte, 32)}}
+	create := &pb.CreateRequestRequest{Id: testReqID(900), Payload: &pb.SealedEnvelope{Version: 1, Ciphertext: make([]byte, 32)}}
 	if code := doProto(t, srv.Handler(), "POST", "/v1/requests", host, create, nil); code != 400 {
 		t.Fatalf("unsalted write without released version: %d", code)
 	}
+}
+
+type hookedRelayStore struct {
+	*MemoryStore
+	onGetRequestMeta func() error
+	onComplete       func() error
+	onReleaseReady   func() error
+	onSetMacGrace    func() error
+	onListWSMacs     func() ([]*WSMacRecord, error, bool)
+}
+
+func (h *hookedRelayStore) GetRequestMeta(ctx context.Context, requestID string) (*RequestMeta, error) {
+	if h.onGetRequestMeta != nil {
+		if err := h.onGetRequestMeta(); err != nil {
+			return nil, err
+		}
+	}
+	return h.MemoryStore.GetRequestMeta(ctx, requestID)
+}
+
+func (h *hookedRelayStore) CompleteRequest(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
+	if h.onComplete != nil {
+		if err := h.onComplete(); err != nil {
+			return nil, err
+		}
+	}
+	return h.MemoryStore.CompleteRequest(ctx, requestID, attempt, now)
+}
+
+func (h *hookedRelayStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
+	if h.onReleaseReady != nil {
+		if err := h.onReleaseReady(); err != nil {
+			return nil, false, err
+		}
+	}
+	return h.MemoryStore.ReleaseReadyLock(ctx, requestID, attempt, now)
+}
+
+func (h *hookedRelayStore) SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error) {
+	if h.onSetMacGrace != nil {
+		if err := h.onSetMacGrace(); err != nil {
+			return false, err
+		}
+	}
+	return h.MemoryStore.SetRequestMacGrace(ctx, userID, requestID, graceUntil, nowSec)
+}
+
+func (h *hookedRelayStore) ListWSMacs(ctx context.Context, userID string, now time.Time) ([]*WSMacRecord, error) {
+	if h.onListWSMacs != nil {
+		if macs, err, override := h.onListWSMacs(); override {
+			return macs, err
+		}
+	}
+	return h.MemoryStore.ListWSMacs(ctx, userID, now)
+}
+
+type failingTimerScheduler struct {
+	err error
+}
+
+func (f *failingTimerScheduler) Schedule(context.Context, string, time.Time) error {
+	return f.err
+}
+
+type capturingGateway struct {
+	mu     sync.Mutex
+	frames map[string][]*pb.RelaySocketFrame
+}
+
+func newCapturingGateway() *capturingGateway {
+	return &capturingGateway{frames: make(map[string][]*pb.RelaySocketFrame)}
+}
+
+func (g *capturingGateway) PostToConnection(_ context.Context, connID string, payload []byte) error {
+	frame, err := protocol.DecodeRelaySocketFrame(payload)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.frames[connID] = append(g.frames[connID], frame)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *capturingGateway) DeleteConnection(context.Context, string) error { return nil }
+
+func (g *capturingGateway) count(connID string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.frames[connID])
+}
+
+func (g *capturingGateway) last(connID string) *pb.RelaySocketFrame {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	list := g.frames[connID]
+	if len(list) == 0 {
+		return nil
+	}
+	return list[len(list)-1]
+}
+
+func TestCommandExitedCommitBeforeForwardErrorAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	setupBound := func(t *testing.T, reqID string) (*Server, *hookedRelayStore, *capturingGateway, *fakeClock) {
+		t.Helper()
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, &recordingNotifier{}, nil, cfg)
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if _, err := hs.BindHostSession(ctx, reqID, "h1", "conn-host", bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hs.TryAcquireReadyLock(ctx, "u1", reqID, "dev-1", now.Add(45*time.Second), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hs.BindAppSession(ctx, reqID, "u1", "dev-1", "conn-app", 1, now.Add(45*time.Second), now); err != nil {
+			t.Fatal(err)
+		}
+		return srv, hs, gw, clk
+	}
+
+	makeExitFrame := func(reqID string, outcome pb.CommandOutcome) []byte {
+		raw, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_WireFrame{
+				WireFrame: &pb.WireFrame{
+					RequestId:       reqID,
+					Attempt:         1,
+					Direction:       pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
+					HostNonce:       bytes.Repeat([]byte{0x11}, protocol.SessionNonceSize),
+					AppNonce:        bytes.Repeat([]byte{0x22}, protocol.SessionNonceSize),
+					TerminalOutcome: outcome,
+					Envelope: &pb.EncryptedEnvelope{
+						Version:    1,
+						Seq:        2,
+						Ciphertext: bytes.Repeat([]byte{0xaa}, protocol.AESGCMTagSize+4),
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// 1. CompleteRequest store error -> returns 500 and MUST NOT forward CommandExited(COMPLETED).
+	req1 := testReqID(911)
+	srv1, hs1, gw1, _ := setupBound(t, req1)
+	hs1.onComplete = func() error { return errors.New("ddb unavailable") }
+	if status := srv1.HandleWSMessage(ctx, "conn-host", makeExitFrame(req1, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)); status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on CompleteRequest store error, got %d", status)
+	}
+	if gw1.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames on CompleteRequest error, got %d", gw1.count("conn-app"))
+	}
+
+	// 2. Concurrent cancellation before CommandExited(COMPLETED) -> MUST NOT forward COMPLETED.
+	req2 := testReqID(912)
+	srv2, hs2, gw2, _ := setupBound(t, req2)
+	if _, err := hs2.CancelRequest(ctx, "u1", "h1", req2, now); err != nil {
+		t.Fatal(err)
+	}
+	if status := srv2.HandleWSMessage(ctx, "conn-host", makeExitFrame(req2, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)); status != http.StatusOK {
+		t.Fatalf("expected 200 on cancelled CompleteRequest, got %d", status)
+	}
+	if gw2.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames after cancellation, got %d", gw2.count("conn-app"))
+	}
+
+	// 3. Expired before CommandExited(COMPLETED) -> triggers NotifyRequestTerminal(REQUEST_TERMINAL), NOT COMPLETED.
+	req3 := testReqID(913)
+	srv3, _, gw3, clk3 := setupBound(t, req3)
+	clk3.Advance(2 * time.Hour)
+	srv3.HandleWSMessage(ctx, "conn-host", makeExitFrame(req3, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED))
+	last3 := gw3.last("conn-app")
+	if last3 == nil || last3.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected REQUEST_TERMINAL close on expired CommandExited, got %+v", last3)
+	}
+
+	// 4. Successful COMPLETED + idempotent duplicate COMPLETED both forward cleanly.
+	req4 := testReqID(914)
+	srv4, _, gw4, _ := setupBound(t, req4)
+	exitCompleted := makeExitFrame(req4, pb.CommandOutcome_COMMAND_OUTCOME_COMPLETED)
+	if status := srv4.HandleWSMessage(ctx, "conn-host", exitCompleted); status != http.StatusOK {
+		t.Fatalf("first COMPLETED status %d", status)
+	}
+	if status := srv4.HandleWSMessage(ctx, "conn-host", exitCompleted); status != http.StatusOK {
+		t.Fatalf("duplicate COMPLETED status %d", status)
+	}
+	if gw4.count("conn-app") != 2 {
+		t.Fatalf("expected 2 forwarded COMPLETED frames (initial + idempotent duplicate), got %d", gw4.count("conn-app"))
+	}
+
+	// 5. ReleaseReadyLock store error on FAILED -> returns 500 and MUST NOT forward.
+	req5 := testReqID(915)
+	srv5, hs5, gw5, _ := setupBound(t, req5)
+	hs5.onReleaseReady = func() error { return errors.New("ddb write error") }
+	if status := srv5.HandleWSMessage(ctx, "conn-host", makeExitFrame(req5, pb.CommandOutcome_COMMAND_OUTCOME_FAILED)); status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on ReleaseReadyLock error, got %d", status)
+	}
+	if gw5.count("conn-app") != 0 {
+		t.Fatalf("expected 0 forwarded frames on ReleaseReadyLock error, got %d", gw5.count("conn-app"))
+	}
+
+	// 6. Expired before CommandExited(FAILED) -> runs NotifyRequestTerminal(REQUEST_TERMINAL), NOT FAILED.
+	req6 := testReqID(916)
+	srv6, _, gw6, clk6 := setupBound(t, req6)
+	clk6.Advance(2 * time.Hour)
+	srv6.HandleWSMessage(ctx, "conn-host", makeExitFrame(req6, pb.CommandOutcome_COMMAND_OUTCOME_FAILED))
+	last6 := gw6.last("conn-app")
+	if last6 == nil || last6.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_REQUEST_TERMINAL {
+		t.Fatalf("expected REQUEST_TERMINAL on expired FAILED exit, got %+v", last6)
+	}
+}
+
+func TestEvaluateRequestErrorPropagationAndMacGraceRaceOrdering(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("propagates_store_and_scheduler_errors_while_missing_and_terminal_are_nil", func(t *testing.T) {
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		cfg := DefaultConfig()
+		cfg.TimerScheduler = &failingTimerScheduler{err: errors.New("sfn throttled")}
+		srv := NewServer(hs, clk, &recordingNotifier{}, nil, cfg)
+
+		// Missing request -> idempotent nil.
+		if err := srv.EvaluateRequest(ctx, testReqID(920), now); err != nil {
+			t.Fatalf("expected nil for missing request, got %v", err)
+		}
+
+		// Store read error -> non-nil operational error.
+		hs.onGetRequestMeta = func() error { return errors.New("ddb transient read failure") }
+		if err := srv.EvaluateRequest(ctx, testReqID(921), now); err == nil {
+			t.Fatal("expected error from EvaluateRequest on transient GetRequestMeta failure")
+		}
+		hs.onGetRequestMeta = nil
+
+		// Scheduler failure -> non-nil operational error.
+		reqID := testReqID(922)
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_SNOOZED,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Add(5 * time.Minute).Unix(),
+			EscalateAt: now.Add(10 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if err := srv.EvaluateRequest(ctx, reqID, now); err == nil {
+			t.Fatal("expected error from EvaluateRequest on TimerScheduler.Schedule failure")
+		}
+	})
+
+	t.Run("rechecks_grace_after_observing_no_macs_and_retains_wsmac_on_grace_error_and_explicit_lock_clears_grace", func(t *testing.T) {
+		clk := newFakeClock(now)
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		notif := &recordingNotifier{}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, notif, nil, cfg)
+
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_, dHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-mac", UserID: "u1", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, CreatedAt: now,
+		}, dHash)
+		_, iHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-ios", UserID: "u1", Name: "iPhone", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS, APNSToken: "tok-ios", CreatedAt: now,
+		}, iHash)
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac-1",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(time.Hour),
+		})
+
+		reqID := testReqID(923)
+		_ = hs.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id:         reqID,
+			UserId:     "u1",
+			HostId:     "h1",
+			State:      pb.RequestState_REQUEST_STATE_PENDING,
+			CreatedAt:  now.Unix(),
+			TriggerAt:  now.Unix(),
+			EscalateAt: now.Add(5 * time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		})
+		if err := srv.EvaluateRequest(ctx, reqID, now); err != nil {
+			t.Fatalf("initial EvaluateRequest: %v", err)
+		}
+		_, _ = hs.MarkRequestMacAcked(ctx, "u1", reqID)
+
+		// Sub-case A: Failed SetRequestMacGrace during handleMacGone must NOT delete WSMAC.
+		hs.onSetMacGrace = func() error { return errors.New("ddb grace write failed") }
+		srv.handleMacGone(ctx, "u1", "dev-mac", "conn-mac-1", now.Add(5*time.Second), "")
+		hs.onSetMacGrace = nil
+		macsAfterErr, _ := hs.ListWSMacs(ctx, "u1", now.Add(5*time.Second))
+		if len(macsAfterErr) != 1 {
+			t.Fatalf("expected WSMAC retained when SetRequestMacGrace fails, got %d", len(macsAfterErr))
+		}
+
+		// Sub-case B: Race where EvaluateRequest reads MacGraceUntil==0, then handleMacGone writes
+		// grace and deletes WSMAC BEFORE ListWSMacs returns 0 Macs. Recheck must prevent immediate APNs!
+		raceInjected := false
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			if !raceInjected {
+				raceInjected = true
+				srv.handleMacGone(ctx, "u1", "dev-mac", "conn-mac-1", now.Add(5*time.Second), reqID)
+			}
+			return nil, nil, false
+		}
+		if err := srv.EvaluateRequest(ctx, reqID, now.Add(5*time.Second)); err != nil {
+			t.Fatalf("race EvaluateRequest: %v", err)
+		}
+		hs.onListWSMacs = nil
+		if pushes, _ := notif.counts(); pushes != 0 {
+			t.Fatalf("expected 0 APNs pushes during 45s disconnect grace despite stale initial meta, got %d", pushes)
+		}
+
+		// Sub-case C: Mac reconnects during the 45s grace window, then user explicitly sends LOCKED.
+		// Explicit LOCKED must clear the leftover future mac_grace_until and escalate immediately!
+		_ = hs.PutWSConn(ctx, &WSConnRecord{
+			ConnID: "conn-mac-2", Role: WSRoleMac, UserID: "u1", DeviceID: "dev-mac", ExpiresAt: now.Add(time.Hour),
+		})
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac-2",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(time.Hour),
+		})
+		clk.Advance(10 * time.Second) // still 40s left in old disconnect grace!
+		lockBytes, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+				MacPresenceUpdate: &pb.MacPresenceUpdate{
+					Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.HandleWSMessage(ctx, "conn-mac-2", lockBytes)
+		if pushes, _ := notif.counts(); pushes != 1 {
+			t.Fatalf("expected explicit LOCKED after reconnect to override old grace and escalate immediately, got %d pushes", pushes)
+		}
+	})
+
+	t.Run("mac_ping_never_overwrites_lock_or_resurrects_disconnected_wsmac", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 5, 1, 15, 0, 0, 0, time.UTC))
+		now := clk.Now()
+		hs := &hookedRelayStore{MemoryStore: NewMemoryStore()}
+		gw := newCapturingGateway()
+		cfg := DefaultConfig()
+		cfg.Gateway = gw
+		srv := NewServer(hs, clk, nil, nil, cfg)
+
+		_ = hs.EnsureAccount(ctx, "u1", now.Add(time.Hour), now)
+		_, dHash, _ := e2ee.GenerateOpaqueToken()
+		_ = hs.CreateDevice(ctx, &StoredDevice{
+			ID: "dev-mac", UserID: "u1", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, CreatedAt: now,
+		}, dHash)
+		_ = hs.PutWSConn(ctx, &WSConnRecord{
+			ConnID: "conn-mac", Role: WSRoleMac, UserID: "u1", DeviceID: "dev-mac", ExpiresAt: now.Add(wsConnTTL),
+		})
+		_ = hs.PutWSMac(ctx, &WSMacRecord{
+			UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac",
+			Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, ExpiresAt: now.Add(wsConnTTL),
+		})
+
+		pingBytes, err := protocol.EncodeRelaySocketFrame(&pb.RelaySocketFrame{
+			Kind: &pb.RelaySocketFrame_SocketPing{SocketPing: &pb.SocketPing{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case A: Concurrent LOCKED update lands right as ping's ListWSMacs returns the older ONLINE_UNLOCKED snapshot.
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			snapshot, listErr := hs.MemoryStore.ListWSMacs(ctx, "u1", clk.Now())
+			// Simulate concurrent Lambda updating status to LOCKED before ping finishes.
+			_ = hs.MemoryStore.PutWSMac(ctx, &WSMacRecord{
+				UserID: "u1", DeviceID: "dev-mac", ConnID: "conn-mac",
+				Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, ExpiresAt: now.Add(wsConnTTL),
+			})
+			return snapshot, listErr, true
+		}
+		srv.HandleWSMessage(ctx, "conn-mac", pingBytes)
+		hs.onListWSMacs = nil
+
+		macs, _ := hs.ListWSMacs(ctx, "u1", now)
+		if len(macs) != 1 || macs[0].Status != pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED {
+			t.Fatalf("expected concurrent LOCKED status preserved across Mac ping, got %+v", macs)
+		}
+		if len(gw.frames["conn-mac"]) == 0 || gw.frames["conn-mac"][len(gw.frames["conn-mac"])-1].GetSocketPong() == nil {
+			t.Fatalf("expected SocketPong reply on Mac ping, got %+v", gw.frames["conn-mac"])
+		}
+
+		// Case B: Concurrent $disconnect deletes WSMAC right as ping's ListWSMacs returns the stale snapshot.
+		hs.onListWSMacs = func() ([]*WSMacRecord, error, bool) {
+			snapshot, listErr := hs.MemoryStore.ListWSMacs(ctx, "u1", clk.Now())
+			_ = hs.MemoryStore.DeleteWSMac(ctx, "u1", "dev-mac", "conn-mac")
+			return snapshot, listErr, true
+		}
+		srv.HandleWSMessage(ctx, "conn-mac", pingBytes)
+		hs.onListWSMacs = nil
+
+		macsAfterDisconnect, _ := hs.ListWSMacs(ctx, "u1", now)
+		if len(macsAfterDisconnect) != 0 {
+			t.Fatalf("expected Mac ping not to resurrect disconnected WSMAC, got %+v", macsAfterDisconnect)
+		}
+	})
+
+	t.Run("app_disconnect_and_device_revocation_emit_scoped_attempt_aborted", func(t *testing.T) {
+		srv, _, _, _, _, macID, macToken, iosID, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		reqID := testReqID(924)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+			Id:      reqID,
+			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+		}, nil); code != http.StatusCreated {
+			t.Fatalf("create status %d", code)
+		}
+		hostConn := connectHostWS(t, ts.URL, reqID, hostToken, nil)
+		defer hostConn.CloseNow()
+
+		// Attempt 1: app disconnects -> host receives ATTEMPT_ABORTED with Attempt == 1.
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", macToken, &pb.ReadyRequest{DeviceId: macID}, nil); code != http.StatusOK {
+			t.Fatalf("ready 1 status %d", code)
+		}
+		appConn1, _ := connectAppWS(t, ts.URL, reqID, 1, macToken)
+		_ = appConn1.Close(websocket.StatusNormalClosure, "gone")
+		abort1, err := readSocketFrame(t, hostConn, 3*time.Second)
+		if err != nil || abort1.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || abort1.GetSocketClosed().GetAttempt() != 1 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=1) on app disconnect, got %+v err=%v", abort1, err)
+		}
+
+		// Attempt 2: active device revoked -> both app and host receive ATTEMPT_ABORTED with Attempt == 2.
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqID+"/ready", iosToken, &pb.ReadyRequest{DeviceId: iosID}, nil); code != http.StatusOK {
+			t.Fatalf("ready 2 status %d", code)
+		}
+		appConn2, _ := connectAppWS(t, ts.URL, reqID, 2, iosToken)
+		defer appConn2.CloseNow()
+		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, macToken, nil, nil); code != http.StatusNoContent {
+			t.Fatalf("revoke device status %d", code)
+		}
+		appAbort2, err := readSocketFrame(t, appConn2, 3*time.Second)
+		if err != nil || appAbort2.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || appAbort2.GetSocketClosed().GetAttempt() != 2 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on revoked app, got %+v err=%v", appAbort2, err)
+		}
+		hostAbort2, err := readSocketFrame(t, hostConn, 3*time.Second)
+		if err != nil || hostAbort2.GetSocketClosed().GetReason() != pb.SocketCloseReason_SOCKET_CLOSE_REASON_ATTEMPT_ABORTED || hostAbort2.GetSocketClosed().GetAttempt() != 2 {
+			t.Fatalf("expected ATTEMPT_ABORTED(attempt=2) on host after device revocation, got %+v err=%v", hostAbort2, err)
+		}
+	})
+
+	t.Run("memory_blob_store_overwrites_remain_evictable_within_byte_cap", func(t *testing.T) {
+		bs := NewMemoryBlobStore()
+		oneMiB := bytes.Repeat([]byte{0x11}, 1024*1024)
+		twoHalfMiB := bytes.Repeat([]byte{0x22}, protocol.MaxBlobBytes)
+
+		// Fill to the 64 MiB cap with 64 x 1 MiB blobs.
+		for i := 0; i < 64; i++ {
+			if err := bs.Put(ctx, fmt.Sprintf("k-%02d", i), oneMiB); err != nil {
+				t.Fatalf("initial put %d: %v", i, err)
+			}
+		}
+		// Repeatedly overwrite older keys with larger 2.5 MiB blobs: previously skipping
+		// evict==key dropped overwritten keys from m.order and blew past maxMemoryBlobBytes.
+		for i := 0; i < 32; i++ {
+			key := fmt.Sprintf("k-%02d", i)
+			if err := bs.Put(ctx, key, twoHalfMiB); err != nil {
+				t.Fatalf("overwrite put %d: %v", i, err)
+			}
+			bs.mu.Lock()
+			total := bs.totalBytes
+			blobCount := len(bs.blobs)
+			orderCount := len(bs.order)
+			bs.mu.Unlock()
+			if total > maxMemoryBlobBytes {
+				t.Fatalf("after overwrite %d: totalBytes %d exceeded cap %d", i, total, maxMemoryBlobBytes)
+			}
+			if blobCount != orderCount {
+				t.Fatalf("after overwrite %d: blobs (%d) != eviction queue (%d)", i, blobCount, orderCount)
+			}
+		}
+		// Earliest overwritten keys must have been evicted by later 2.5 MiB overwrites.
+		if _, err := bs.Get(ctx, "k-00"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected earliest overwritten key k-00 to be evicted, got err=%v", err)
+		}
+		// Most recently overwritten key must still be present with its new payload.
+		got, err := bs.Get(ctx, "k-31")
+		if err != nil || len(got) != len(twoHalfMiB) {
+			t.Fatalf("expected latest overwritten key k-31 intact, len=%d err=%v", len(got), err)
+		}
+	})
 }

@@ -34,8 +34,10 @@ type MemoryStore struct {
 	hosts             map[string]*StoredHost
 	hostTokenHashes   map[string][]byte // hostID -> current sha256(token)
 	pairings          map[string]*PairingSession
-	requests          map[string]*pb.AuthRequestRecord
-	readyAt           map[string]time.Time // requestID -> timestamp when current IN_PROGRESS attempt started
+	requests          map[string]*RequestMeta
+	wsConns           map[string]*WSConnRecord
+	wsMacs            map[string]map[string]*WSMacRecord // userID -> (deviceID+"#"+connID) -> record
+	apnsJWT           *APNsJWTRecord
 }
 
 const entitlementRequeryRetryBackoff = 10 * time.Second
@@ -53,8 +55,9 @@ func NewMemoryStore() *MemoryStore {
 		hosts:             make(map[string]*StoredHost),
 		hostTokenHashes:   make(map[string][]byte),
 		pairings:          make(map[string]*PairingSession),
-		requests:          make(map[string]*pb.AuthRequestRecord),
-		readyAt:           make(map[string]time.Time),
+		requests:          make(map[string]*RequestMeta),
+		wsConns:           make(map[string]*WSConnRecord),
+		wsMacs:            make(map[string]map[string]*WSMacRecord),
 	}
 }
 
@@ -91,6 +94,48 @@ func cloneRecord(r *pb.AuthRequestRecord) *pb.AuthRequestRecord {
 		return nil
 	}
 	return proto.Clone(r).(*pb.AuthRequestRecord)
+}
+
+func cloneRequestMeta(m *RequestMeta) *RequestMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.Record = cloneRecord(m.Record)
+	cp.HostNonce = bytes.Clone(m.HostNonce)
+	return &cp
+}
+
+func cloneWSConn(c *WSConnRecord) *WSConnRecord {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+func cloneWSMac(m *WSMacRecord) *WSMacRecord {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+// Keep both socket bindings so already-sent frames can drain.
+func (m *RequestMeta) releaseAttempt() {
+	m.Record.State = pb.RequestState_REQUEST_STATE_PENDING
+	m.Record.ActiveDeviceId = nil
+	m.AttemptLeaseUntil = 0
+	resetDeliveryFields(m)
+}
+
+func resetDeliveryFields(m *RequestMeta) {
+	m.MacNotifiedAt = 0
+	m.MacAcked = false
+	m.MobileEscalated = false
+	m.MacGraceUntil = 0
+	m.APNsRetryAt = 0
 }
 
 func cloneDevice(d *StoredDevice) *StoredDevice {
@@ -248,10 +293,15 @@ func (s *MemoryStore) DeleteAccount(_ context.Context, userID string) error {
 			delete(s.hostTokenHashes, id)
 		}
 	}
-	for id, r := range s.requests {
-		if r.UserId == userID {
+	for id, m := range s.requests {
+		if m.Record.UserId == userID {
 			delete(s.requests, id)
-			delete(s.readyAt, id)
+		}
+	}
+	delete(s.wsMacs, userID)
+	for cid, c := range s.wsConns {
+		if c.UserID == userID {
+			delete(s.wsConns, cid)
 		}
 	}
 	return nil
@@ -923,31 +973,43 @@ func (s *MemoryStore) CreateRequest(_ context.Context, rec *pb.AuthRequestRecord
 	if _, exists := s.requests[rec.Id]; exists {
 		return ErrConflict
 	}
-	s.requests[rec.Id] = cloneRecord(rec)
+	s.requests[rec.Id] = &RequestMeta{
+		Record: cloneRecord(rec),
+	}
 	return nil
 }
 
 func (s *MemoryStore) GetRequest(_ context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	r, ok := s.requests[requestID]
+	m, ok := s.requests[requestID]
 	if !ok {
 		return nil, ErrNotFound
 	}
-	cp := cloneRecord(r)
+	cp := cloneRecord(m.Record)
 	applyExpiryInPlace(cp, now)
 	return cp, nil
+}
+
+func (s *MemoryStore) GetRequestMeta(_ context.Context, requestID string) (*RequestMeta, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneRequestMeta(m), nil
 }
 
 func (s *MemoryStore) ListActiveRequests(_ context.Context, userID string, now time.Time) ([]*pb.AuthRequestRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []*pb.AuthRequestRecord
-	for _, r := range s.requests {
-		if r.UserId != userID {
+	for _, m := range s.requests {
+		if m.Record.UserId != userID {
 			continue
 		}
-		cp := cloneRecord(r)
+		cp := cloneRecord(m.Record)
 		applyExpiryInPlace(cp, now)
 		if !protocol.IsTerminalState(cp.State) {
 			out = append(out, cp)
@@ -962,27 +1024,35 @@ func (s *MemoryStore) ListActiveRequests(_ context.Context, userID string, now t
 	return out, nil
 }
 
-func (s *MemoryStore) ListAllNonTerminalRequests(_ context.Context, now time.Time) ([]*pb.AuthRequestRecord, error) {
+func (s *MemoryStore) ListActiveRequestMetas(_ context.Context, userID string) ([]*RequestMeta, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var out []*pb.AuthRequestRecord
-	for _, r := range s.requests {
-		if !protocol.IsTerminalState(r.State) {
-			out = append(out, cloneRecord(r))
+	var out []*RequestMeta
+	for _, m := range s.requests {
+		if m.Record.UserId != userID || protocol.IsTerminalState(m.Record.State) {
+			continue
 		}
+		out = append(out, cloneRequestMeta(m))
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Record.CreatedAt == out[j].Record.CreatedAt {
+			return out[i].Record.Id < out[j].Record.Id
+		}
+		return out[i].Record.CreatedAt < out[j].Record.CreatedAt
+	})
 	return out, nil
 }
 
-func (s *MemoryStore) TryAcquireReadyLock(_ context.Context, userID, requestID, deviceID string, now time.Time) (*pb.AuthRequestRecord, error) {
+func (s *MemoryStore) TryAcquireReadyLock(_ context.Context, userID, requestID, deviceID string, leaseUntil, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
-	if !ok || r.UserId != userID {
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
+		m.AttemptLeaseUntil = 0
 		return nil, ErrExpired
 	}
 	switch r.State {
@@ -994,49 +1064,67 @@ func (s *MemoryStore) TryAcquireReadyLock(_ context.Context, userID, requestID, 
 		r.ActiveDeviceId = &dev
 		r.SnoozeUntil = nil
 		r.Attempt++
-		s.readyAt[requestID] = now
+		if !leaseUntil.IsZero() {
+			m.AttemptLeaseUntil = leaseUntil.Unix()
+		} else {
+			m.AttemptLeaseUntil = 0
+		}
 		return cloneRecord(r), nil
 	default:
 		return nil, ErrInvalidState
 	}
 }
 
-func (s *MemoryStore) ReleaseReadyLock(_ context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
+func (s *MemoryStore) ReleaseReadyLock(_ context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
+	m, ok := s.requests[requestID]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, false, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
-		return cloneRecord(r), nil
+		m.AttemptLeaseUntil = 0
+		return nil, false, ErrExpired
 	}
 	if r.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || r.Attempt != attempt {
-		return cloneRecord(r), nil
+		return cloneRecord(r), false, nil
 	}
-	r.State = pb.RequestState_REQUEST_STATE_PENDING
-	r.ActiveDeviceId = nil
-	delete(s.readyAt, requestID)
-	return cloneRecord(r), nil
+	m.releaseAttempt()
+	return cloneRecord(r), true, nil
 }
 
-func (s *MemoryStore) ReadyAt(_ context.Context, requestID string) (time.Time, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	at, ok := s.readyAt[requestID]
-	return at, ok, nil
+func (s *MemoryStore) ReleaseExpiredAttemptLease(_ context.Context, requestID string, attempt uint32, evalTime time.Time) (*RequestMeta, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return nil, false, ErrNotFound
+	}
+	r := m.Record
+	if r.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || r.Attempt != attempt {
+		return cloneRequestMeta(m), false, nil
+	}
+	if m.AttemptLeaseUntil <= 0 || evalTime.Unix() < m.AttemptLeaseUntil {
+		return cloneRequestMeta(m), false, nil
+	}
+	if evalTime.Unix() >= r.ExpiresAt {
+		return cloneRequestMeta(m), false, nil
+	}
+	m.releaseAttempt()
+	return cloneRequestMeta(m), true, nil
 }
 
 func (s *MemoryStore) CompleteRequest(_ context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
+	m, ok := s.requests[requestID]
 	if !ok {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
+		m.AttemptLeaseUntil = 0
 		return nil, ErrExpired
 	}
 	if r.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || r.Attempt != attempt {
@@ -1045,24 +1133,26 @@ func (s *MemoryStore) CompleteRequest(_ context.Context, requestID string, attem
 	r.State = pb.RequestState_REQUEST_STATE_COMPLETED
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
-	delete(s.readyAt, requestID)
+	m.AttemptLeaseUntil = 0
 	return cloneRecord(r), nil
 }
 
-func (s *MemoryStore) SnoozeRequest(_ context.Context, userID, requestID string, triggerAt, escalateAt, now time.Time) (*pb.AuthRequestRecord, error) {
+func (s *MemoryStore) SnoozeRequest(_ context.Context, userID, requestID string, triggerAt, escalateAt, now time.Time) (*pb.AuthRequestRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
-	if !ok || r.UserId != userID {
-		return nil, ErrNotFound
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID {
+		return nil, false, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
-		return nil, ErrExpired
+		m.AttemptLeaseUntil = 0
+		return nil, false, ErrExpired
 	}
 	if r.State != pb.RequestState_REQUEST_STATE_PENDING && r.State != pb.RequestState_REQUEST_STATE_SNOOZED {
-		return nil, ErrInvalidState
+		return nil, false, ErrInvalidState
 	}
+	wasMobileEscalated := m.MobileEscalated
 	trigUnix := triggerAt.Unix()
 	if trigUnix >= r.ExpiresAt {
 		trigUnix = r.ExpiresAt
@@ -1076,19 +1166,21 @@ func (s *MemoryStore) SnoozeRequest(_ context.Context, userID, requestID string,
 	r.EscalateAt = escUnix
 	r.SnoozeUntil = &trigUnix
 	r.ActiveDeviceId = nil
-	delete(s.readyAt, requestID)
-	return cloneRecord(r), nil
+	m.AttemptLeaseUntil = 0
+	resetDeliveryFields(m)
+	return cloneRecord(r), wasMobileEscalated, nil
 }
 
 func (s *MemoryStore) ResumeSnoozedRequest(_ context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
+	m, ok := s.requests[requestID]
 	if !ok {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
+		m.AttemptLeaseUntil = 0
 		return cloneRecord(r), nil
 	}
 	if r.State != pb.RequestState_REQUEST_STATE_SNOOZED || now.Unix() < r.TriggerAt {
@@ -1096,18 +1188,20 @@ func (s *MemoryStore) ResumeSnoozedRequest(_ context.Context, requestID string, 
 	}
 	r.State = pb.RequestState_REQUEST_STATE_PENDING
 	r.SnoozeUntil = nil
+	resetDeliveryFields(m)
 	return cloneRecord(r), nil
 }
 
 func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, denyReason *pb.SealedEnvelope, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
-	if !ok || r.UserId != userID {
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
+		m.AttemptLeaseUntil = 0
 		return nil, ErrExpired
 	}
 	if protocol.IsTerminalState(r.State) {
@@ -1120,19 +1214,20 @@ func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, d
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
 	r.DenyReason = proto.CloneOf(denyReason)
-	delete(s.readyAt, requestID)
+	m.AttemptLeaseUntil = 0
 	return cloneRecord(r), nil
 }
 
 func (s *MemoryStore) CancelRequest(_ context.Context, userID, hostID, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
-	if !ok || r.UserId != userID || r.HostId != hostID {
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID || m.Record.HostId != hostID {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if applyExpiryInPlace(r, now) {
-		delete(s.readyAt, requestID)
+		m.AttemptLeaseUntil = 0
 		return nil, ErrExpired
 	}
 	if protocol.IsTerminalState(r.State) {
@@ -1141,22 +1236,348 @@ func (s *MemoryStore) CancelRequest(_ context.Context, userID, hostID, requestID
 	r.State = pb.RequestState_REQUEST_STATE_CANCELLED
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
-	delete(s.readyAt, requestID)
+	m.AttemptLeaseUntil = 0
 	return cloneRecord(r), nil
 }
 
 func (s *MemoryStore) ExpireRequest(_ context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.requests[requestID]
+	m, ok := s.requests[requestID]
 	if !ok {
 		return nil, ErrNotFound
 	}
+	r := m.Record
 	if !applyExpiryInPlace(r, now) {
 		return nil, ErrInvalidState
 	}
-	delete(s.readyAt, requestID)
+	m.AttemptLeaseUntil = 0
 	return cloneRecord(r), nil
+}
+
+func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if m.Record.HostId != hostID {
+		return nil, ErrUnauthorized
+	}
+	if protocol.IsTerminalState(m.Record.State) || now.Unix() >= m.Record.ExpiresAt {
+		return &BindHostResult{Meta: cloneRequestMeta(m), WasTerminal: true}, nil
+	}
+	if m.HostConnID == connID {
+		return &BindHostResult{Meta: cloneRequestMeta(m)}, nil
+	}
+	res := &BindHostResult{
+		OldHostConnID: m.HostConnID,
+	}
+	m.HostConnID = connID
+	m.HostNonce = bytes.Clone(hostNonce)
+	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		res.ReleasedAttempt = m.Record.Attempt
+		m.releaseAttempt()
+	}
+	res.Meta = cloneRequestMeta(m)
+	return res, nil
+}
+
+func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID string, _ time.Time) (*UnbindResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return &UnbindResult{}, nil
+	}
+	if protocol.IsTerminalState(m.Record.State) || m.HostConnID != deadConnID {
+		return &UnbindResult{Meta: cloneRequestMeta(m)}, nil
+	}
+	res := &UnbindResult{Unbound: true}
+	m.HostConnID = ""
+	m.HostNonce = nil
+	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		res.ReleasedAttempt = m.Record.Attempt
+		m.releaseAttempt()
+	}
+	res.Meta = cloneRequestMeta(m)
+	return res, nil
+}
+
+func (s *MemoryStore) BindAppSession(_ context.Context, requestID, userID, deviceID, connID string, attempt uint32, leaseUntil, now time.Time) (*BindAppResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID {
+		return nil, ErrNotFound
+	}
+	if protocol.IsTerminalState(m.Record.State) {
+		return nil, ErrInvalidState
+	}
+	if now.Unix() >= m.Record.ExpiresAt {
+		return nil, ErrExpired
+	}
+	if m.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS ||
+		m.Record.GetActiveDeviceId() != deviceID ||
+		m.Record.Attempt != attempt {
+		return nil, ErrConflict
+	}
+	if m.HostConnID == "" || len(m.HostNonce) != protocol.SessionNonceSize {
+		return nil, ErrHostOffline
+	}
+	oldAppConnID := ""
+	if m.AppConnID != "" && m.AppConnID != connID && m.AppAttempt == attempt {
+		oldAppConnID = m.AppConnID
+	}
+	m.AppConnID = connID
+	m.AppAttempt = attempt
+	m.AttemptLeaseUntil = leaseUntil.Unix()
+	return &BindAppResult{
+		HostNonce:    bytes.Clone(m.HostNonce),
+		HostConnID:   m.HostConnID,
+		OldAppConnID: oldAppConnID,
+	}, nil
+}
+
+func (s *MemoryStore) RenewAppLease(_ context.Context, requestID, connID string, attempt uint32, leaseUntil, now time.Time) (*RequestMeta, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return nil, false, ErrNotFound
+	}
+	if m.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS ||
+		m.Record.Attempt != attempt ||
+		m.AppConnID != connID ||
+		m.AppAttempt != attempt ||
+		m.HostConnID == "" ||
+		now.Unix() >= m.Record.ExpiresAt {
+		return cloneRequestMeta(m), false, nil
+	}
+	m.AttemptLeaseUntil = leaseUntil.Unix()
+	return cloneRequestMeta(m), true, nil
+}
+
+func (s *MemoryStore) UnbindAppSession(_ context.Context, requestID, deadConnID string, deadAttempt uint32, _ time.Time) (*UnbindResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok {
+		return &UnbindResult{}, nil
+	}
+	if m.AppConnID != deadConnID || m.AppAttempt != deadAttempt {
+		return &UnbindResult{Meta: cloneRequestMeta(m)}, nil
+	}
+	res := &UnbindResult{Unbound: true}
+	m.AppConnID = ""
+	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS && m.Record.Attempt == deadAttempt {
+		res.ReleasedAttempt = deadAttempt
+		m.releaseAttempt()
+	}
+	res.Meta = cloneRequestMeta(m)
+	return res, nil
+}
+
+func (s *MemoryStore) MarkRequestMacNotified(_ context.Context, requestID string, notifiedAt int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MacNotifiedAt != 0 {
+		return false, nil
+	}
+	m.MacNotifiedAt = notifiedAt
+	m.MacGraceUntil = 0
+	return true, nil
+}
+
+func (s *MemoryStore) MarkRequestMacAcked(_ context.Context, userID, requestID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
+		return false, nil
+	}
+	m.MacAcked = true
+	return true, nil
+}
+
+func (s *MemoryStore) SetRequestMacGrace(_ context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+		return false, nil
+	}
+	if m.MacGraceUntil >= nowSec {
+		return false, nil
+	}
+	m.MacGraceUntil = graceUntil
+	return true, nil
+}
+
+func (s *MemoryStore) ClearRequestMacGrace(_ context.Context, userID, requestID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.UserId != userID || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+		return false, nil
+	}
+	m.MacGraceUntil = 0
+	return true, nil
+}
+
+func (s *MemoryStore) MarkRequestMobileEscalated(_ context.Context, requestID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+		return false, nil
+	}
+	m.MobileEscalated = true
+	m.APNsRetryAt = 0
+	return true, nil
+}
+
+func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string, retryAt int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+		return false, nil
+	}
+	m.APNsRetryAt = retryAt
+	return true, nil
+}
+
+func (s *MemoryStore) UpdateRequestScheduledFireAt(_ context.Context, requestID string, fireAt, evalTime int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || protocol.IsTerminalState(m.Record.State) {
+		return nil
+	}
+	if m.ScheduledFireAt == 0 || fireAt < m.ScheduledFireAt || m.ScheduledFireAt <= evalTime {
+		m.ScheduledFireAt = fireAt
+	}
+	return nil
+}
+
+func (s *MemoryStore) PutWSConn(_ context.Context, conn *WSConnRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wsConns[conn.ConnID] = cloneWSConn(conn)
+	return nil
+}
+
+func (s *MemoryStore) GetWSConn(_ context.Context, connID string) (*WSConnRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.wsConns[connID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneWSConn(c), nil
+}
+
+func (s *MemoryStore) DeleteWSConn(_ context.Context, connID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.wsConns, connID)
+	return nil
+}
+
+func wsMacMapKey(deviceID, connID string) string {
+	return deviceID + "#" + connID
+}
+
+func (s *MemoryStore) PutWSMac(_ context.Context, mac *WSMacRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wsMacs[mac.UserID] == nil {
+		s.wsMacs[mac.UserID] = make(map[string]*WSMacRecord)
+	}
+	s.wsMacs[mac.UserID][wsMacMapKey(mac.DeviceID, mac.ConnID)] = cloneWSMac(mac)
+	return nil
+}
+
+func (s *MemoryStore) ListWSMacs(_ context.Context, userID string, now time.Time) ([]*WSMacRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	nowSec := now.Unix()
+	var out []*WSMacRecord
+	for _, m := range s.wsMacs[userID] {
+		if m.ExpiresAt.Unix() > nowSec {
+			out = append(out, cloneWSMac(m))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DeviceID != out[j].DeviceID {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].ConnID < out[j].ConnID
+	})
+	return out, nil
+}
+
+func (s *MemoryStore) DeleteWSMac(_ context.Context, userID, deviceID, connID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if byUser := s.wsMacs[userID]; byUser != nil {
+		delete(byUser, wsMacMapKey(deviceID, connID))
+		if len(byUser) == 0 {
+			delete(s.wsMacs, userID)
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) DeleteWSMacsByDevice(_ context.Context, userID, deviceID string) ([]*WSMacRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byUser := s.wsMacs[userID]
+	if byUser == nil {
+		return nil, nil
+	}
+	var deleted []*WSMacRecord
+	for k, m := range byUser {
+		if m.DeviceID == deviceID {
+			deleted = append(deleted, cloneWSMac(m))
+			delete(byUser, k)
+		}
+	}
+	if len(byUser) == 0 {
+		delete(s.wsMacs, userID)
+	}
+	sort.Slice(deleted, func(i, j int) bool { return deleted[i].ConnID < deleted[j].ConnID })
+	return deleted, nil
+}
+
+func (s *MemoryStore) GetAPNsJWT(_ context.Context) (*APNsJWTRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.apnsJWT == nil {
+		return nil, ErrNotFound
+	}
+	cp := *s.apnsJWT
+	return &cp, nil
+}
+
+func (s *MemoryStore) PutAPNsJWT(_ context.Context, prevIssuedAt time.Time, rec *APNsJWTRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prevIssuedAt.IsZero() {
+		if s.apnsJWT != nil {
+			return false, nil
+		}
+	} else {
+		if s.apnsJWT != nil && s.apnsJWT.IssuedAt.UnixNano() != prevIssuedAt.UnixNano() {
+			return false, nil
+		}
+	}
+	cp := *rec
+	s.apnsJWT = &cp
+	return true, nil
 }
 
 // RawSnapshotForTesting returns a copy of all stored records and pairings for
@@ -1164,8 +1585,8 @@ func (s *MemoryStore) ExpireRequest(_ context.Context, requestID string, now tim
 func (s *MemoryStore) RawSnapshotForTesting() (requests []*pb.AuthRequestRecord, pairings []*PairingSession) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, r := range s.requests {
-		requests = append(requests, cloneRecord(r))
+	for _, m := range s.requests {
+		requests = append(requests, cloneRecord(m.Record))
 	}
 	for _, p := range s.pairings {
 		pairings = append(pairings, clonePairing(p))

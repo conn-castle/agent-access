@@ -16,6 +16,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const (
+	testE2EEReqID1 = "req_0123456789abcdef0123456789abcdef"
+	testE2EEReqID2 = "req_fedcba9876543210fedcba9876543210"
+	testE2EEReqID3 = "req_11111111222222223333333344444444"
+)
+
 func testSessionNonces(seed byte) ([]byte, []byte) {
 	return bytes.Repeat([]byte{seed}, KeySize), bytes.Repeat([]byte{seed + 0x10}, KeySize)
 }
@@ -276,11 +282,11 @@ func TestSessionCipherMonotonicNoncesDirectionsAndAttempts(t *testing.T) {
 	hostKey, _ := DeriveHostKey(acctKey, "host-1")
 	hostNonce, appNonce := testSessionNonces(0x11)
 
-	appCipher, err := NewSessionCipher(hostKey, "req-1", 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+	appCipher, err := NewSessionCipher(hostKey, testE2EEReqID1, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher app: %v", err)
 	}
-	hostCipher, err := NewSessionCipher(hostKey, "req-1", 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
+	hostCipher, err := NewSessionCipher(hostKey, testE2EEReqID1, 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher host: %v", err)
 	}
@@ -340,7 +346,7 @@ func TestSessionCipherMonotonicNoncesDirectionsAndAttempts(t *testing.T) {
 	}
 
 	// Cross-attempt replay (replaying attempt 1 StartCommand into attempt 2) rejected!
-	hostAttempt2, err := NewSessionCipher(hostKey, "req-1", 2, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
+	hostAttempt2, err := NewSessionCipher(hostKey, testE2EEReqID1, 2, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher attempt 2: %v", err)
 	}
@@ -363,18 +369,18 @@ func TestSessionCipherNonceBindingAndStartCommandChecks(t *testing.T) {
 	otherAppNonce := bytes.Repeat([]byte{0x88}, KeySize)
 
 	// Invalid nonce lengths rejected by NewSessionCipher.
-	if _, err := NewSessionCipher(hostKey, "req-n", 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, []byte{1}, appNonce); err == nil {
+	if _, err := NewSessionCipher(hostKey, testE2EEReqID2, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, []byte{1}, appNonce); err == nil {
 		t.Fatal("expected short host_nonce to fail")
 	}
-	if _, err := NewSessionCipher(hostKey, "req-n", 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, []byte{1}); err == nil {
+	if _, err := NewSessionCipher(hostKey, testE2EEReqID2, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, []byte{1}); err == nil {
 		t.Fatal("expected short app_nonce to fail")
 	}
 
-	appCipher, err := NewSessionCipher(hostKey, "req-n", 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+	appCipher, err := NewSessionCipher(hostKey, testE2EEReqID2, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher app: %v", err)
 	}
-	hostCipher, err := NewSessionCipher(hostKey, "req-n", 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
+	hostCipher, err := NewSessionCipher(hostKey, testE2EEReqID2, 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher host: %v", err)
 	}
@@ -430,7 +436,7 @@ func TestSessionCipherNonceBindingAndStartCommandChecks(t *testing.T) {
 	}
 
 	// Different session nonces cannot decrypt wfStart even with matching requestID/attempt.
-	otherSessionHost, err := NewSessionCipher(hostKey, "req-n", 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, otherHostNonce, appNonce)
+	otherSessionHost, err := NewSessionCipher(hostKey, testE2EEReqID2, 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, otherHostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher otherSessionHost: %v", err)
 	}
@@ -450,7 +456,7 @@ func TestSessionCipherNonceBindingAndStartCommandChecks(t *testing.T) {
 
 	// Even if a compromised sender seals a StartCommand with wrong inner nonces under valid outer AAD/subkey,
 	// Open rejects the inner StartCommand nonce mismatch!
-	sendKey, _ := hkdf.Key(sha256.New, hostKey, nil, fmt.Sprintf("agent-access/v1/session/req-n/1/app_to_host/%x/%x", hostNonce, appNonce), KeySize)
+	sendKey, _ := hkdf.Key(sha256.New, hostKey, nil, fmt.Sprintf("agent-access/v1/session/%s/1/app_to_host/%x/%x", testE2EEReqID2, hostNonce, appNonce), KeySize)
 	aead, _ := newAESGCM(sendKey)
 	badStartPlain, _ := proto.Marshal(&pb.SessionFrame{
 		Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{
@@ -460,9 +466,9 @@ func TestSessionCipherNonceBindingAndStartCommandChecks(t *testing.T) {
 			AppNonce:  appNonce,
 		}},
 	})
-	badStartCT := aead.Seal(nil, counterNonce(2), badStartPlain, frameAAD("req-n", 1, "app_to_host", 2, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED, hostNonce, appNonce))
+	badStartCT := aead.Seal(nil, counterNonce(2), badStartPlain, frameAAD(testE2EEReqID2, 1, "app_to_host", 2, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED, hostNonce, appNonce))
 	badStartWF := &pb.WireFrame{
-		RequestId: "req-n",
+		RequestId: testE2EEReqID2,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST,
 		Envelope: &pb.EncryptedEnvelope{
@@ -483,11 +489,11 @@ func TestSessionCipherTerminalOutcomeBinding(t *testing.T) {
 	hostKey, _ := DeriveHostKey(acctKey, "host-1")
 	hostNonce, appNonce := testSessionNonces(0x51)
 
-	hostCipher, err := NewSessionCipher(hostKey, "req-outcome", 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
+	hostCipher, err := NewSessionCipher(hostKey, testE2EEReqID3, 1, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher host: %v", err)
 	}
-	appCipher, err := NewSessionCipher(hostKey, "req-outcome", 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+	appCipher, err := NewSessionCipher(hostKey, testE2EEReqID3, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
 	if err != nil {
 		t.Fatalf("NewSessionCipher app: %v", err)
 	}
@@ -567,15 +573,15 @@ func TestSessionCipherTerminalOutcomeBinding(t *testing.T) {
 
 	// Even if a compromised sender seals mismatched ExitCode/outcome directly with valid AAD,
 	// Open rejects the invariant mismatch.
-	sendKey, _ := hkdf.Key(sha256.New, hostKey, nil, fmt.Sprintf("agent-access/v1/session/req-outcome/1/host_to_app/%x/%x", hostNonce, appNonce), KeySize)
+	sendKey, _ := hkdf.Key(sha256.New, hostKey, nil, fmt.Sprintf("agent-access/v1/session/%s/1/host_to_app/%x/%x", testE2EEReqID3, hostNonce, appNonce), KeySize)
 	aead, _ := newAESGCM(sendKey)
 	mismatchPlain, _ := proto.Marshal(&pb.SessionFrame{
 		Payload: &pb.SessionFrame_CommandExited{CommandExited: &pb.CommandExited{ExitCode: 0}},
 	})
 	mismatchOutcome := pb.CommandOutcome_COMMAND_OUTCOME_FAILED
-	mismatchCT := aead.Seal(nil, counterNonce(3), mismatchPlain, frameAAD("req-outcome", 1, "host_to_app", 3, mismatchOutcome, hostNonce, appNonce))
+	mismatchCT := aead.Seal(nil, counterNonce(3), mismatchPlain, frameAAD(testE2EEReqID3, 1, "host_to_app", 3, mismatchOutcome, hostNonce, appNonce))
 	mismatchWF := &pb.WireFrame{
-		RequestId: "req-outcome",
+		RequestId: testE2EEReqID3,
 		Attempt:   1,
 		Direction: pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP,
 		Envelope: &pb.EncryptedEnvelope{
