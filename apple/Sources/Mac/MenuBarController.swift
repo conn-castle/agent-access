@@ -34,6 +34,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public private(set) var currentBadgeCount: Int = 0
     public private(set) var isPopoverShown: Bool = false
 
+    private var menuStartClickCount: UInt32 = 0
     private let coordinator: AppCoordinator
     private let onPopoverVisibilityChanged: (@MainActor (Bool) -> Void)?
 
@@ -119,13 +120,49 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     // MARK: - NSPopoverDelegate
 
     public func popoverDidShow(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(menuDidBeginTracking), name: NSMenu.didBeginTrackingNotification, object: nil
+        )
         isPopoverShown = true
         onPopoverVisibilityChanged?(true)
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
         isPopoverShown = false
         onPopoverVisibilityChanged?(false)
+    }
+
+    // Menu tracking can consume the outside click before the transient popover sees it.
+    // Count new presses so Escape still dismisses just the menu, even with the pointer outside.
+    private var clickCount: UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+            &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
+            &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
+    }
+
+    @objc private func menuDidBeginTracking(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu,
+              let window = popover.contentViewController?.view.window,
+              NSApp.currentEvent?.window === window else { return }
+
+        menuStartClickCount = clickCount
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(menuDidEndTracking), name: NSMenu.didEndTrackingNotification, object: menu
+        )
+    }
+
+    @objc private func menuDidEndTracking(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: notification.object)
+        guard clickCount != menuStartClickCount,
+              let window = popover.contentViewController?.view.window,
+              !window.frame.contains(NSEvent.mouseLocation) else { return }
+
+        // Let AppKit finish dispatching any selected menu action before closing its host.
+        DispatchQueue.main.async { [weak self] in
+            self?.closePopover()
+        }
     }
 
     // MARK: - Setup
