@@ -34,7 +34,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public private(set) var currentBadgeCount: Int = 0
     public private(set) var isPopoverShown: Bool = false
 
-    private var menuStartClickCount: UInt32 = 0
+    private var pendingMenuDismissal: (menu: NSMenu, startClickCount: UInt32)?
     private let coordinator: AppCoordinator
     private let onPopoverVisibilityChanged: (@MainActor (Bool) -> Void)?
 
@@ -123,6 +123,9 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(menuDidBeginTracking), name: NSMenu.didBeginTrackingNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(menuWillSendAction), name: NSMenu.willSendActionNotification, object: nil
+        )
         isPopoverShown = true
         onPopoverVisibilityChanged?(true)
     }
@@ -130,6 +133,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public func popoverDidClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSMenu.willSendActionNotification, object: nil)
+        pendingMenuDismissal = nil
         isPopoverShown = false
         onPopoverVisibilityChanged?(false)
     }
@@ -147,21 +152,42 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
               let window = popover.contentViewController?.view.window,
               NSApp.currentEvent?.window === window else { return }
 
-        menuStartClickCount = clickCount
+        pendingMenuDismissal = (menu, clickCount)
         NotificationCenter.default.addObserver(
             self, selector: #selector(menuDidEndTracking), name: NSMenu.didEndTrackingNotification, object: menu
         )
     }
 
-    @objc private func menuDidEndTracking(_ notification: Notification) {
-        NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: notification.object)
-        guard clickCount != menuStartClickCount,
-              let window = popover.contentViewController?.view.window,
-              !window.frame.contains(NSEvent.mouseLocation) else { return }
+    @objc private func menuWillSendAction(_ notification: Notification) {
+        // A selection (including one in a submenu) can be outside the popover too.
+        var menu = notification.object as? NSMenu
+        while let current = menu {
+            if current === pendingMenuDismissal?.menu {
+                pendingMenuDismissal = nil
+                return
+            }
+            menu = current.supermenu
+        }
+    }
 
-        // Let AppKit finish dispatching any selected menu action before closing its host.
+    @objc private func menuDidEndTracking(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu else { return }
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: menu)
+        guard let window = popover.contentViewController?.view.window else { return }
+        if clickCount == pendingMenuDismissal?.startClickCount || window.frame.contains(NSEvent.mouseLocation) {
+            pendingMenuDismissal = nil
+        }
+
+        // Let AppKit dispatch the selection and restore focus before handling cancellation.
         DispatchQueue.main.async { [weak self] in
-            self?.closePopover()
+            guard let self, self.popover.isShown,
+                  self.popover.contentViewController?.view.window === window else { return }
+            if self.pendingMenuDismissal?.menu === menu {
+                self.pendingMenuDismissal = nil
+                self.closePopover()
+            } else if NSApp.isActive, NSApp.keyWindow == nil {
+                window.makeKey()
+            }
         }
     }
 
