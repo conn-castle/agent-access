@@ -34,7 +34,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public private(set) var currentBadgeCount: Int = 0
     public private(set) var isPopoverShown: Bool = false
 
-    private var pendingMenuDismissal: (menu: NSMenu, startClickCount: UInt32)?
+    private var pendingMenuDismissal: (menu: NSMenu, startedAt: TimeInterval)?
     private let coordinator: AppCoordinator
     private let onPopoverVisibilityChanged: (@MainActor (Bool) -> Void)?
 
@@ -139,12 +139,17 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         onPopoverVisibilityChanged?(false)
     }
 
-    // Menu tracking can consume the outside click before the transient popover sees it.
-    // Count new presses so Escape still dismisses just the menu, even with the pointer outside.
-    private var clickCount: UInt32 {
-        CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
-            &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
-            &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
+    // Menu tracking can consume the click without making it NSApp.currentEvent.
+    // A later key press (e.g. Escape after clicking a separator) supersedes that click.
+    private func menuEndedWithOutsideClick(since start: TimeInterval, window: NSWindow) -> Bool {
+        func age(of type: CGEventType) -> TimeInterval {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+        }
+
+        let trackingDuration = ProcessInfo.processInfo.systemUptime - start
+        let lastPressAge = min(age(of: .leftMouseDown), age(of: .rightMouseDown), age(of: .otherMouseDown))
+        return lastPressAge < trackingDuration && lastPressAge < age(of: .keyDown)
+            && !window.frame.contains(NSEvent.mouseLocation)
     }
 
     @objc private func menuDidBeginTracking(_ notification: Notification) {
@@ -152,7 +157,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
               let window = popover.contentViewController?.view.window,
               NSApp.currentEvent?.window === window else { return }
 
-        pendingMenuDismissal = (menu, clickCount)
+        pendingMenuDismissal = (menu, ProcessInfo.processInfo.systemUptime)
         NotificationCenter.default.addObserver(
             self, selector: #selector(menuDidEndTracking), name: NSMenu.didEndTrackingNotification, object: menu
         )
@@ -174,7 +179,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         guard let menu = notification.object as? NSMenu else { return }
         NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: menu)
         guard let window = popover.contentViewController?.view.window else { return }
-        if clickCount == pendingMenuDismissal?.startClickCount || window.frame.contains(NSEvent.mouseLocation) {
+        if let pending = pendingMenuDismissal, pending.menu === menu,
+           !menuEndedWithOutsideClick(since: pending.startedAt, window: window) {
             pendingMenuDismissal = nil
         }
 
