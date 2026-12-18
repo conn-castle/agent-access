@@ -3441,6 +3441,30 @@ func (s *DynamoDBStore) updateSession(ctx context.Context, requestID, updateExpr
 	return unmarshalRequestMetaOutput(out.Attributes)
 }
 
+// Pin both attempts so a concurrent app bind forces the host update to
+// retry. Only an app bound to this attempt has the old host nonce.
+func guardHostSessionChange(cur *ddbRequestItem, cond *string, vals map[string]types.AttributeValue) uint32 {
+	if pb.RequestState(cur.State) != pb.RequestState_REQUEST_STATE_IN_PROGRESS {
+		return 0
+	}
+	*cond += " AND attempt = :obsAttempt"
+	vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
+	if cur.AppAttempt == 0 {
+		*cond += " AND (attribute_not_exists(app_attempt) OR app_attempt = :zero)"
+		vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	} else {
+		*cond += " AND app_attempt = :obsAppAttempt"
+		vals[":obsAppAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.AppAttempt), 10)}
+	}
+	if cur.Attempt == 0 || cur.AppAttempt != cur.Attempt {
+		return 0
+	}
+	vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
+	return cur.Attempt
+}
+
 func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
 	nowSec := now.Unix()
 	for retry := 0; retry < 5; retry++ {
@@ -3477,12 +3501,8 @@ func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, 
 		}
 
 		updateExpr := "SET host_conn_id = :connID, host_nonce = :nonce"
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			cond += " AND attempt = :obsAttempt"
-			vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
-			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
-			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
-			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
+		released := guardHostSessionChange(cur, &cond, vals)
+		if released != 0 {
 			updateExpr += ", " + releaseAttemptUpdate
 		}
 
@@ -3493,11 +3513,7 @@ func (s *DynamoDBStore) BindHostSession(ctx context.Context, requestID, hostID, 
 		if err != nil {
 			return nil, err
 		}
-		res := &BindHostResult{Meta: meta, OldHostConnID: cur.HostConnID}
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			res.ReleasedAttempt = meta.Record.Attempt
-		}
-		return res, nil
+		return &BindHostResult{Meta: meta, OldHostConnID: cur.HostConnID, ReleasedAttempt: released}, nil
 	}
 	return nil, ErrConflict
 }
@@ -3523,12 +3539,8 @@ func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadCo
 		}
 		cond := "attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :obsState AND host_conn_id = :obsHostConn"
 		updateExpr := "REMOVE host_conn_id, host_nonce"
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			cond += " AND attempt = :obsAttempt"
-			vals[":obsAttempt"] = &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(cur.Attempt), 10)}
-			vals[":pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(int(pb.RequestState_REQUEST_STATE_PENDING))}
-			vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
-			vals[":false"] = &types.AttributeValueMemberBOOL{Value: false}
+		released := guardHostSessionChange(cur, &cond, vals)
+		if released != 0 {
 			updateExpr = "SET " + releaseAttemptUpdate + ", host_conn_id, host_nonce"
 		}
 
@@ -3539,11 +3551,7 @@ func (s *DynamoDBStore) UnbindHostSession(ctx context.Context, requestID, deadCo
 		if err != nil {
 			return nil, err
 		}
-		res := &UnbindResult{Meta: meta, Unbound: true}
-		if curState == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-			res.ReleasedAttempt = meta.Record.Attempt
-		}
-		return res, nil
+		return &UnbindResult{Meta: meta, Unbound: true, ReleasedAttempt: released}, nil
 	}
 	return nil, ErrConflict
 }

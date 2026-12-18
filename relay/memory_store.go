@@ -1255,6 +1255,15 @@ func (s *MemoryStore) ExpireRequest(_ context.Context, requestID string, now tim
 	return cloneRecord(r), nil
 }
 
+// A Ready lock survives host changes until an app binds and receives the host nonce.
+func (m *RequestMeta) releaseBoundAttempt() uint32 {
+	if m.Record.State != pb.RequestState_REQUEST_STATE_IN_PROGRESS || m.AppAttempt == 0 || m.AppAttempt != m.Record.Attempt {
+		return 0
+	}
+	m.releaseAttempt()
+	return m.AppAttempt
+}
+
 func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, connID string, hostNonce []byte, now time.Time) (*BindHostResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1276,10 +1285,7 @@ func (s *MemoryStore) BindHostSession(_ context.Context, requestID, hostID, conn
 	}
 	m.HostConnID = connID
 	m.HostNonce = bytes.Clone(hostNonce)
-	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		res.ReleasedAttempt = m.Record.Attempt
-		m.releaseAttempt()
-	}
+	res.ReleasedAttempt = m.releaseBoundAttempt()
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
 }
@@ -1297,10 +1303,7 @@ func (s *MemoryStore) UnbindHostSession(_ context.Context, requestID, deadConnID
 	res := &UnbindResult{Unbound: true}
 	m.HostConnID = ""
 	m.HostNonce = nil
-	if m.Record.State == pb.RequestState_REQUEST_STATE_IN_PROGRESS {
-		res.ReleasedAttempt = m.Record.Attempt
-		m.releaseAttempt()
-	}
+	res.ReleasedAttempt = m.releaseBoundAttempt()
 	res.Meta = cloneRequestMeta(m)
 	return res, nil
 }

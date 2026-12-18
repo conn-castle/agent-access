@@ -1482,6 +1482,81 @@ func sendStartCommand(t *testing.T, ctx context.Context, conn *websocket.Conn, r
 	return cipher
 }
 
+func TestEndToEndHelperFramesBeforeHostSessionJoined(t *testing.T) {
+	httpSrv, srv, _, app := startLocalRelayWithStore(t, relay.NewMemoryStore())
+	marker := filepath.Join(t.TempDir(), "runs")
+	cfg, _, key, reqID := pairInProcessHostAndCreateRequest(t, httpSrv, app, "host-early",
+		[]string{"/bin/sh", "-c", `echo ran >> "$1"; read -r line; [ "$line" = early-ok ]`, "sh", marker})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	// Hold the host acknowledgement until the relay has forwarded both
+	// the aborted start and the next attempt's start and stdin.
+	bound, aborted, input := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv.LocalGateway().SetPostInterceptor(func(_ string, payload []byte, next func([]byte) error) error {
+		frame, err := protocol.DecodeRelaySocketFrame(payload)
+		if err != nil {
+			return err
+		}
+		if frame.GetHostSessionJoined() != nil {
+			close(bound)
+			select {
+			case <-input:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := next(payload); err != nil {
+			return err
+		}
+		if frame.GetSocketClosed().GetAttempt() == 1 {
+			close(aborted)
+		}
+		if wf := frame.GetWireFrame(); wf.GetDirection() == pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST && wf.Attempt == 2 && wf.GetEnvelope().GetSeq() == 2 {
+			close(input)
+		}
+		return nil
+	})
+
+	// Force Ready -> host bind -> app upgrade, the order that used to return 409.
+	ready := func() {
+		t.Helper()
+		if code := app.doProto(t, http.MethodPost, "/v1/requests/"+reqID+"/ready", &pb.ReadyRequest{DeviceId: app.deviceID}, nil); code != http.StatusOK {
+			t.Fatalf("ready status %d", code)
+		}
+	}
+	ready()
+	done := startInProcessHelper(t, cfg, reqID)
+	select {
+	case <-bound:
+	case <-ctx.Done():
+		t.Fatal("host did not bind")
+	}
+	first, nonce := app.dialAppSession(t, ctx, reqID, 1)
+	sendStartCommand(t, ctx, first, reqID, 1, key, nonce)
+	_ = first.Close(websocket.StatusNormalClosure, "")
+	select {
+	case <-aborted:
+	case <-ctx.Done():
+		t.Fatal("first attempt was not aborted")
+	}
+
+	ready()
+	second, nonce := app.dialAppSession(t, ctx, reqID, 2)
+	defer second.CloseNow()
+	cipher := sendStartCommand(t, ctx, second, reqID, 2, key, nonce)
+	sendAppFrame(t, ctx, second, cipher, &pb.SessionFrame{
+		Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("early-ok\n")}},
+	})
+	waitForHelperCompletion(t, done)
+	if log, err := os.ReadFile(filepath.Join(os.Getenv(cli.EnvConfigDir), "helper.log")); err != nil || !bytes.Contains(log, []byte("event=attempt_aborted_idle")) {
+		t.Fatalf("expected the first attempt to be retired while idle, log=%s err=%v", log, err)
+	}
+	if runs, err := os.ReadFile(marker); err != nil || string(runs) != "ran\n" {
+		t.Fatalf("expected only attempt 2 to run, got %q err=%v", runs, err)
+	}
+}
+
 func TestEndToEndHostAbortOrderingWithLocalGatewayInterceptor(t *testing.T) {
 	t.Run("delayed_start_command_after_attempt_aborted_while_idle_never_launches", func(t *testing.T) {
 		store := relay.NewMemoryStore()
