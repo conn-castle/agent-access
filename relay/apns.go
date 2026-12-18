@@ -29,10 +29,13 @@ const (
 	apnsFanoutTimeout      = 5 * time.Second
 )
 
-var (
-	apnsAlertPayloadBytes = []byte(`{"aps":{"alert":{"title":"Agent Access","body":"An AI agent is waiting for authentication."},"sound":"default","interruption-level":"time-sensitive","thread-id":"auth-requests"}}`)
-	apnsClearPayloadBytes = []byte(`{"aps":{"content-available":1}}`)
-)
+func apnsAlertPayload(collapseID string) []byte {
+	return []byte(`{"aps":{"alert":{"title":"Agent Access","body":"An AI agent is waiting for authentication."},"sound":"default","interruption-level":"time-sensitive","thread-id":"auth-requests"},"collapse_id":"` + collapseID + `"}`)
+}
+
+func apnsClearPayload(collapseID string) []byte {
+	return []byte(`{"aps":{"content-available":1},"collapse_id":"` + collapseID + `"}`)
+}
 
 // MobilePushResult summarizes concurrent APNs push outcomes across a user's
 // mobile devices so EvaluateRequest can distinguish success/permanent errors
@@ -208,8 +211,8 @@ func extractAPNsTargets(userID string, mobileDevices []*StoredDevice) []apnsTarg
 }
 
 // NotifyMobilePush sends generic Time-Sensitive APNs alert notifications
-// concurrently to registered iOS/iPadOS devices under a 5s overall timeout,
-// with zero request/host/command/URL metadata.
+// concurrently to registered iOS/iPadOS and offline macOS devices under a 5s
+// overall timeout, with zero request/host/command/URL metadata.
 func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID string, mobileDevices []*StoredDevice) MobilePushResult {
 	targets := extractAPNsTargets(userID, mobileDevices)
 	if len(targets) == 0 {
@@ -229,6 +232,7 @@ func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID s
 	defer cancel()
 
 	collapseID := apnsCollapseID(requestID)
+	payload := apnsAlertPayload(collapseID)
 	var mu sync.Mutex
 	var res MobilePushResult
 	var wg sync.WaitGroup
@@ -238,7 +242,7 @@ func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID s
 		go func(t apnsTarget) {
 			defer wg.Done()
 			start := time.Now()
-			kind, err := n.sendPush(fanCtx, t, "alert", "10", collapseID, apnsAlertPayloadBytes)
+			kind, err := n.sendPush(fanCtx, t, "alert", "10", collapseID, payload)
 			durationMs := time.Since(start).Milliseconds()
 
 			mu.Lock()
@@ -277,7 +281,8 @@ func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID s
 }
 
 // ClearNotifications sends a silent background collapse notification
-// concurrently to the user's mobile devices under a 5s overall timeout.
+// concurrently to all APNs-registered devices (iOS, iPadOS, and macOS) under a
+// 5s overall timeout.
 func (n *APNsNotifier) ClearNotifications(ctx context.Context, userID, requestID string, mobileDevices []*StoredDevice) {
 	targets := extractAPNsTargets(userID, mobileDevices)
 	if len(targets) == 0 {
@@ -290,13 +295,14 @@ func (n *APNsNotifier) ClearNotifications(ctx context.Context, userID, requestID
 	defer cancel()
 
 	collapseID := apnsCollapseID(requestID)
+	payload := apnsClearPayload(collapseID)
 	var wg sync.WaitGroup
 	for _, target := range targets {
 		wg.Add(1)
 		go func(t apnsTarget) {
 			defer wg.Done()
 			start := time.Now()
-			_, err := n.sendPush(fanCtx, t, "background", "5", collapseID, apnsClearPayloadBytes)
+			_, err := n.sendPush(fanCtx, t, "background", "5", collapseID, payload)
 			durationMs := time.Since(start).Milliseconds()
 			if err != nil {
 				n.logger.Warn("apns clear notification failed",

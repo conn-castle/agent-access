@@ -73,6 +73,8 @@ python3 - "$MAC_ENTITLEMENTS" \
   com.apple.security.network.client \
   com.apple.security.network.server \
   com.apple.developer.applesignin \
+  com.apple.developer.aps-environment \
+  com.apple.developer.usernotifications.time-sensitive \
   keychain-access-groups <<'PY'
 import plistlib
 import sys

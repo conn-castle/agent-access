@@ -182,6 +182,7 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 			InterruptionLevel string `json:"interruption-level"`
 			ThreadID          string `json:"thread-id"`
 		} `json:"aps"`
+		CollapseID string `json:"collapse_id"`
 	}
 	if err := json.Unmarshal([]byte(r0.body), &payload); err != nil {
 		t.Fatalf("decode alert payload: %v", err)
@@ -190,7 +191,8 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 		payload.APS.Alert.Body != "An AI agent is waiting for authentication." ||
 		payload.APS.Sound != "default" ||
 		payload.APS.InterruptionLevel != "time-sensitive" ||
-		payload.APS.ThreadID != "auth-requests" {
+		payload.APS.ThreadID != "auth-requests" ||
+		payload.CollapseID != wantCollapseID {
 		t.Fatalf("unexpected alert payload: %+v", payload)
 	}
 
@@ -199,7 +201,7 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 	if rClear.pushType != "background" || rClear.priority != "5" || rClear.collapseID != wantCollapseID {
 		t.Fatalf("unexpected clear headers: %+v (want collapseID=%s)", rClear, wantCollapseID)
 	}
-	if rClear.body != `{"aps":{"content-available":1}}` {
+	if rClear.body != `{"aps":{"content-available":1},"collapse_id":"`+wantCollapseID+`"}` {
 		t.Fatalf("unexpected clear payload: %s", rClear.body)
 	}
 }

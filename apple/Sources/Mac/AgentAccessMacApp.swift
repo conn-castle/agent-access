@@ -327,11 +327,18 @@ public struct MacMainContentView: View {
     private func detailView(for tab: MacNavigationTab) -> some View {
         switch tab {
         case .requests:
-            RequestListView(
-                coordinator: coordinator,
-                onAddHost: { router.navigate(to: .addHost) },
-                onShowPaywall: { router.navigate(to: .paywall) }
-            )
+            VStack(spacing: 0) {
+                if coordinator.activeSession == nil && launchAtLoginManager.shouldShowOnboardingPrompt {
+                    LaunchAtLoginPromptBanner(manager: launchAtLoginManager)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                }
+                RequestListView(
+                    coordinator: coordinator,
+                    onAddHost: { router.navigate(to: .addHost) },
+                    onShowPaywall: { router.navigate(to: .paywall) }
+                )
+            }
         case .devices:
             DevicesView(
                 coordinator: coordinator,
@@ -425,6 +432,9 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     public private(set) var menuBarController: MenuBarController?
     public private(set) var mainWindowController: MacMainWindowController?
 
+    private var pushCoordinator: MacPushNotificationCoordinator?
+    private var initialRestoreTask: Task<Void, Never>?
+    private var pushRegistrationTask: Task<Void, Never>?
     private var observationTask: Task<Void, Never>?
     private var accountKeyRetryTask: Task<Void, Never>?
     private var activeObserverToken: NSObjectProtocol?
@@ -432,6 +442,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private var hasCompletedInitialRestore = false
     private var lastObservedSessionInstanceID: UUID?
     private var wasSignedIn = false
+    private var wasSocketConnected = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let baseURL = Self.configuredRelayURL()
@@ -452,6 +463,14 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             platform: .macos,
             deviceName: Host.current().localizedName ?? "Mac"
         )
+        // UserNotifications requires an app bundle.
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            pushCoordinator = MacPushNotificationCoordinator(
+                coordinator: coordinator,
+                awaitInitialRestore: { [weak self] in await self?.initialRestoreTask?.value },
+                surfacePendingRequests: { [weak self] in self?.surfacePendingRequestsFromNotification() }
+            )
+        }
         let launchAtLoginManager = LaunchAtLoginManager()
         let authCoordinator = AppleAuthCoordinator()
         let mainWindowController = MacMainWindowController(
@@ -509,7 +528,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleApplicationDidBecomeActive()
+                await self?.handleWakeOrActivation()
             }
         }
         wakeObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
@@ -518,11 +537,11 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleSystemDidWake()
+                await self?.handleWakeOrActivation()
             }
         }
 
-        Task { [weak self] in
+        initialRestoreTask = Task { [weak self] in
             await coordinator.restoreExistingSession()
             guard let self else { return }
             self.hasCompletedInitialRestore = true
@@ -534,11 +553,40 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    public func application(
+        _ application: NSApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        Task { await pushCoordinator?.didRegisterForRemoteNotifications(deviceToken: deviceToken) }
+    }
+
+    public func application(
+        _ application: NSApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        DiagnosticLog.warning("mac.push", "apns_register_failed", fields: ["error": error.localizedDescription])
+    }
+
+    public func application(
+        _ application: NSApplication,
+        didReceiveRemoteNotification userInfo: [String: Any]
+    ) {
+        Task { await pushCoordinator?.didReceiveRemoteNotification(userInfo: userInfo) }
+    }
+
+    private func cancelTasks() {
+        initialRestoreTask?.cancel()
+        initialRestoreTask = nil
+        pushRegistrationTask?.cancel()
+        pushRegistrationTask = nil
         accountKeyRetryTask?.cancel()
         accountKeyRetryTask = nil
         observationTask?.cancel()
         observationTask = nil
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        cancelTasks()
         presenceMonitor?.disconnectForTermination()
 
         let handler = loopbackHandler
@@ -558,10 +606,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserverToken)
             self.wakeObserverToken = nil
         }
-        accountKeyRetryTask?.cancel()
-        accountKeyRetryTask = nil
-        observationTask?.cancel()
-        observationTask = nil
+        cancelTasks()
         let handler = loopbackHandler
         Task {
             await handler?.cancelActiveListeners()
@@ -571,14 +616,27 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         coordinator?.stopTransactionListener()
     }
 
-    private func handleApplicationDidBecomeActive() {
-        guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
-        presenceMonitor?.handleWakeOrActivation()
+    private func surfacePendingRequestsFromNotification() {
+        syncUIWithCoordinator()
+        guard coordinator?.isSignedIn == true else {
+            mainWindowController?.showWindow()
+            return
+        }
+        if let floatingPanelController, floatingPanelController.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            floatingPanelController.expand()
+            floatingPanelController.panel.makeKeyAndOrderFront(nil)
+        } else if let menuBarController, menuBarController.statusItem.button != nil {
+            menuBarController.showPopover()
+        } else {
+            mainWindowController?.showWindow(destination: .tab(.requests))
+        }
     }
 
-    private func handleSystemDidWake() {
-        guard hasCompletedInitialRestore, let coordinator, coordinator.isSignedIn else { return }
+    private func handleWakeOrActivation() async {
+        guard hasCompletedInitialRestore, coordinator?.isSignedIn == true else { return }
         presenceMonitor?.handleWakeOrActivation()
+        await pushCoordinator?.reregisterOrSyncIfNeeded()
     }
 
     private func startObservingCoordinator(_ coordinator: AppCoordinator) {
@@ -592,6 +650,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
                         _ = coordinator.isSignedIn
                         _ = coordinator.accountKeyReady
                         _ = coordinator.accountKeySyncPending
+                        _ = self?.presenceMonitor?.isSocketConnected
                     } onChange: {
                         continuation.yield()
                         continuation.finish()
@@ -622,6 +681,8 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let currentSessionID = isSessionActive ? currentSession?.sessionInstanceID : nil
         let signedInTransition = !wasSignedIn && coordinator.isSignedIn
         let signedOutTransition = wasSignedIn && !coordinator.isSignedIn
+        let isSocketConnected = presenceMonitor?.isSocketConnected ?? false
+        let socketConnectedTransition = !wasSocketConnected && isSocketConnected
         let sessionEndedOrChanged = lastObservedSessionInstanceID != nil && lastObservedSessionInstanceID != currentSessionID
         if signedOutTransition || sessionEndedOrChanged {
             let handler = loopbackHandler
@@ -631,9 +692,21 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         }
         if signedInTransition || signedOutTransition {
             presenceMonitor?.updateConnectionLifecycle()
+            pushRegistrationTask?.cancel()
+            if signedInTransition {
+                pushRegistrationTask = Task { [pushCoordinator] in
+                    await pushCoordinator?.requestAuthorizationAndRegister()
+                }
+            } else {
+                pushRegistrationTask = nil
+                pushCoordinator?.resetSyncedToken()
+            }
+        } else if socketConnectedTransition && coordinator.isSignedIn {
+            Task { await pushCoordinator?.reregisterOrSyncIfNeeded() }
         }
         lastObservedSessionInstanceID = currentSessionID
         wasSignedIn = coordinator.isSignedIn
+        wasSocketConnected = isSocketConnected
 
         if hasCompletedInitialRestore && coordinator.isSignedIn {
             presenceMonitor?.updateConnectionLifecycle()

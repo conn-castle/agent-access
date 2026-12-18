@@ -68,14 +68,15 @@ them in logs, Git, chat or workflow artifacts.
 | `MAC_APP_STORE_PROFILE` | Mac App Store Connect profile for native macOS (.provisionprofile) |
 
 Select the same Apple Distribution certificate in both [App Store profiles](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile/).
-Preserve Sign in with Apple, Keychain access, production iOS push and time-sensitive
-notifications, and the Mac sandbox with client and server networking.
+Preserve Sign in with Apple, Keychain access, production iOS and macOS push and
+time-sensitive notifications, and the Mac sandbox with client and server networking.
 Keep CLI Developer ID and notarization credentials separate.
 
 On the [hosted runner](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications),
 XcodeGen applies a temporary signing configuration only to the selected app’s
 Release target. Xcode signs the archive and export with the exact profile UUID
-and expands the app entitlements, including [production push on iOS](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment).
+and expands the app entitlements, including [production push on iOS](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+and [macOS](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.aps-environment).
 Delivery checks the profile against the installed signing identity before
 archive. It removes the temporary keychain, profile and configuration after
 export and restores the runner’s keychain search list.

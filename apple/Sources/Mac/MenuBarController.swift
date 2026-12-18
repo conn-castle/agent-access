@@ -261,6 +261,11 @@ public struct MenuBarPopoverView: View {
             if !coordinator.isSignedIn {
                 MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
             } else {
+                if coordinator.activeSession == nil && launchAtLoginManager.shouldShowOnboardingPrompt {
+                    LaunchAtLoginPromptBanner(manager: launchAtLoginManager)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                }
                 RequestListView(
                     coordinator: coordinator,
                     onAddHost: { onOpenMainWindow(.addHost) },

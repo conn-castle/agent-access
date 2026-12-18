@@ -34,18 +34,55 @@ func (noopNotifier) NotifyMobilePush(context.Context, string, string, []*StoredD
 }
 func (noopNotifier) ClearNotifications(context.Context, string, string, []*StoredDevice) {}
 
-func mobileDevicesWithTokens(devs []*StoredDevice) []*StoredDevice {
-	var mobile []*StoredDevice
-	for _, d := range devs {
-		if d == nil {
-			continue
-		}
-		if (d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IOS || d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IPADOS) &&
-			strings.TrimSpace(d.APNSToken) != "" {
-			mobile = append(mobile, d)
+// Exclude connected Macs from alerts only. Silent clears pass nil to reach every device.
+func apnsTargets(devs []*StoredDevice, excludeMacs []*WSMacRecord) []*StoredDevice {
+	connected := make(map[string]bool, len(excludeMacs))
+	for _, mac := range excludeMacs {
+		if mac != nil {
+			connected[mac.DeviceID] = true
 		}
 	}
-	return mobile
+	var targets []*StoredDevice
+	for _, d := range devs {
+		if d == nil || strings.TrimSpace(d.APNSToken) == "" {
+			continue
+		}
+		switch d.Platform {
+		case pb.DevicePlatform_DEVICE_PLATFORM_IOS, pb.DevicePlatform_DEVICE_PLATFORM_IPADOS:
+			targets = append(targets, d)
+		case pb.DevicePlatform_DEVICE_PLATFORM_MACOS:
+			if !connected[d.ID] {
+				targets = append(targets, d)
+			}
+		}
+	}
+	return targets
+}
+
+// earliestExcludedMacExpiry returns the earliest unix timestamp at which at
+// least one APNs-registered Mac currently excluded by activeMacs will have no
+// remaining active WSMacRecord (for fallback timer scheduling if $disconnect is
+// never delivered).
+func earliestExcludedMacExpiry(devs []*StoredDevice, activeMacs []*WSMacRecord) int64 {
+	maxExpiryByDevice := make(map[string]int64, len(activeMacs))
+	for _, mac := range activeMacs {
+		if mac == nil || mac.DeviceID == "" {
+			continue
+		}
+		if exp := mac.ExpiresAt.Unix(); exp > maxExpiryByDevice[mac.DeviceID] {
+			maxExpiryByDevice[mac.DeviceID] = exp
+		}
+	}
+	var earliest int64
+	for _, d := range devs {
+		if d == nil || d.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS || strings.TrimSpace(d.APNSToken) == "" {
+			continue
+		}
+		if exp := maxExpiryByDevice[d.ID]; exp > 0 && (earliest == 0 || exp < earliest) {
+			earliest = exp
+		}
+	}
+	return earliest
 }
 
 func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID string) {
@@ -56,11 +93,11 @@ func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID
 	if err != nil {
 		return
 	}
-	mobile := mobileDevicesWithTokens(devs)
-	if len(mobile) == 0 {
+	targets := apnsTargets(devs, nil)
+	if len(targets) == 0 {
 		return
 	}
-	s.notifier.ClearNotifications(ctx, userID, requestID, mobile)
+	s.notifier.ClearNotifications(ctx, userID, requestID, targets)
 }
 
 // NotifyRequestTerminal runs the shared post-terminal side effects after any
@@ -190,6 +227,19 @@ func (s *Server) handleMacGone(ctx context.Context, userID, deviceID, connID str
 		return
 	}
 
+	// Re-evaluate unescalated pending requests even when the departing Mac was
+	// locked/sleeping or another Mac stays unlocked, so deferred offline-Mac
+	// fallback alerts fire promptly on disconnect.
+	if !(wasUnlocked && otherUnlocked == 0) {
+		if metas, listErr := s.store.ListActiveRequestMetas(ctx, userID); listErr == nil {
+			for _, m := range metas {
+				if m.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !m.MobileEscalated && m.Record.Id != skipEvalReqID {
+					affectedIDs = append(affectedIDs, m.Record.Id)
+				}
+			}
+		}
+	}
+
 	for _, reqID := range affectedIDs {
 		s.evaluateRequestBestEffort(ctx, reqID, now)
 	}
@@ -296,6 +346,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 	}
 
 	// Step 5: Pending delivery & mobile APNs escalation.
+	var deferredUntil int64
 	if meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !meta.MobileEscalated {
 		macs, listMacsErr := s.store.ListWSMacs(ctx, meta.Record.UserId, evalTime)
 		if listMacsErr != nil {
@@ -368,17 +419,30 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			if err != nil {
 				return err
 			}
-			var result MobilePushResult
-			if mobile := mobileDevicesWithTokens(devs); len(mobile) > 0 {
-				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, mobile)
+			// Recheck after pokes and device lookup, just before sending alerts.
+			activeMacs, err := s.store.ListWSMacs(ctx, meta.Record.UserId, evalTime)
+			if err != nil {
+				return err
 			}
-			if result.Sent == 0 && result.TransientErr > 0 {
+			targets := apnsTargets(devs, activeMacs)
+			var result MobilePushResult
+			if len(targets) > 0 {
+				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, targets)
+			}
+			switch {
+			case result.Sent == 0 && result.TransientErr > 0:
 				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
 				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt); err != nil {
 					return err
 				}
-			} else {
-				// Nothing to retry, including when there are no mobile tokens.
+			case len(targets) == 0 && len(apnsTargets(devs, nil)) > 0:
+				// Every APNs-registered device is currently a connected Mac. Keep
+				// the request eligible for fallback push when a Mac disconnects
+				// (handleMacGone) or its WSMAC lease expires.
+				deferredUntil = earliestExcludedMacExpiry(devs, activeMacs)
+			default:
+				// Nothing left to retry (alerts sent, permanent-only errors, or
+				// no APNs-registered devices).
 				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID); err != nil {
 					return err
 				}
@@ -415,6 +479,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 					consider(meta.MacNotifiedAt + int64(s.cfg.MacAckTimeout.Seconds()))
 				}
 				consider(meta.MacGraceUntil)
+				consider(deferredUntil)
 			}
 		}
 	}

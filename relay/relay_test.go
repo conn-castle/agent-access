@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2781,6 +2782,172 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	}
 	if err := store.ClearDeviceAPNsToken(ctx, "user-1", "dev_does_not_exist", "apns-token-iphone", 1, 0); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on unknown device failed: %v", err)
+	}
+}
+
+func TestAPNsTargets(t *testing.T) {
+	offline := &StoredDevice{ID: "offline", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: "a"}
+	online := &StoredDevice{ID: "online", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: "b"}
+	devs := []*StoredDevice{offline, online, {Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: " "}}
+	if got := apnsTargets(devs, nil); !slices.Equal(got, []*StoredDevice{offline, online}) {
+		t.Fatalf("expected both registered Macs, got %d targets", len(got))
+	}
+	if got := apnsTargets(devs, []*WSMacRecord{{DeviceID: online.ID}}); !slices.Equal(got, []*StoredDevice{offline}) {
+		t.Fatal("only the offline Mac should receive an alert")
+	}
+}
+
+func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
+	for _, status := range []pb.MacPresenceStatus{
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED,
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED,
+		pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING,
+	} {
+		t.Run(status.String(), func(t *testing.T) {
+			srv, store, clk, _, userToken, macID, macToken, _, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+			handler := srv.Handler()
+			update := &pb.UpdateAPNsTokenRequest{ApnsToken: "connected"}
+			if code := doProto(t, handler, http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, update, nil); code != http.StatusNoContent {
+				t.Fatalf("update Mac token status %d", code)
+			}
+			register := func(token string, platform pb.DevicePlatform) string {
+				var resp pb.RegisterDeviceResponse
+				req := &pb.RegisterDeviceRequest{Name: token, Platform: platform, ApnsToken: &token}
+				if code := doProto(t, handler, http.MethodPost, "/v1/devices", userToken, req, &resp); code != http.StatusCreated {
+					t.Fatalf("register %s status %d", token, code)
+				}
+				return resp.Device.Id
+			}
+			register("offline", pb.DevicePlatform_DEVICE_PLATFORM_MACOS)
+			register("ipad", pb.DevicePlatform_DEVICE_PLATFORM_IPADOS)
+			staleID := register("stale", pb.DevicePlatform_DEVICE_PLATFORM_MACOS)
+
+			var mu sync.Mutex
+			pushes := map[string][]string{}
+			apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				token := strings.TrimPrefix(r.URL.Path, "/3/device/")
+				kind := r.Header.Get("apns-push-type")
+				mu.Lock()
+				pushes[kind] = append(pushes[kind], token)
+				mu.Unlock()
+				if token == "stale" {
+					w.WriteHeader(http.StatusGone)
+					fmt.Fprintf(w, `{"reason":"Unregistered","timestamp":%d}`, clk.Now().UnixMilli())
+				}
+			}))
+			defer apns.Close()
+			_, key := generateTestES256PEM(t)
+			notifier, err := NewAPNsNotifier(APNsConfig{
+				Topic: "com.conncastle.agentaccess", TeamID: "TEAM123456", KeyID: "APNSKEY123",
+				PrivateKeyPEM: key, EndpointOverride: apns.URL, Clock: clk,
+				OnUnregistered: func(ctx context.Context, uid, did, tok string, gen uint64, ts int64) {
+					if err := store.ClearDeviceAPNsToken(ctx, uid, did, tok, gen, ts); err != nil {
+						t.Error(err)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.notifier = notifier
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			conn := connectMacWS(t, ts.URL, macToken, status)
+			defer conn.CloseNow()
+
+			id := testReqID(930)
+			req := &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}
+			if code := doProto(t, handler, http.MethodPost, "/v1/requests", hostToken, req, nil); code != http.StatusCreated {
+				t.Fatalf("create status %d", code)
+			}
+			if status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				clk.Advance(11 * time.Second)
+				srv.FireDueTimers(context.Background())
+			}
+			action, body := "deny", proto.Message(&pb.DenyRequestRequest{})
+			if status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED {
+				action, body = "snooze", &pb.SnoozeRequest{DurationSeconds: 60}
+			}
+			if code := doProto(t, handler, http.MethodPost, "/v1/requests/"+id+"/"+action, iosToken, body, nil); code != http.StatusOK {
+				t.Fatalf("%s status %d", action, code)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			slices.Sort(pushes["alert"])
+			slices.Sort(pushes["background"])
+			if !slices.Equal(pushes["alert"], []string{"apns-token-iphone", "ipad", "offline", "stale"}) {
+				t.Fatalf("alert targets %v", pushes["alert"])
+			}
+			// The connected Mac receives the clear, while the 410 token has been removed.
+			if !slices.Equal(pushes["background"], []string{"apns-token-iphone", "connected", "ipad", "offline"}) {
+				t.Fatalf("%s clear targets %v", action, pushes["background"])
+			}
+			if active, err := store.IsDeviceActive(context.Background(), "user-1", staleID); err != nil || !active {
+				t.Fatalf("410 should keep Mac registered: active=%v err=%v", active, err)
+			}
+		})
+	}
+
+	// Mac-only account: when the only APNs device is a connected Mac, escalation
+	// defers instead of marking MobileEscalated so a later disconnect or WSMAC
+	// expiry still delivers the offline fallback alert.
+	for _, tc := range []struct {
+		name           string
+		status         pb.MacPresenceStatus
+		dropDisconnect bool
+	}{
+		{"unlocked_disconnects_after_escalate", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, false},
+		{"locked_disconnects_later", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, false},
+		{"locked_wsmac_expires_without_disconnect", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, store, clk, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+			handler := srv.Handler()
+			ctx := context.Background()
+			if code := doProto(t, handler, http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
+				t.Fatalf("revoke ios status %d", code)
+			}
+			if code := doProto(t, handler, http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "only-mac"}, nil); code != http.StatusNoContent {
+				t.Fatalf("put mac token status %d", code)
+			}
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			conn := connectMacWS(t, ts.URL, macToken, tc.status)
+			defer conn.CloseNow()
+
+			id := testReqID(935)
+			if code := doProto(t, handler, http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}, nil); code != http.StatusCreated {
+				t.Fatalf("create status %d", code)
+			}
+			if tc.status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				_, _ = readSocketFrame(t, conn, 3*time.Second)
+				clk.Advance(6 * time.Minute)
+				srv.FireDueTimers(ctx)
+			}
+			if pushes, _ := notif.counts(); pushes != 0 {
+				t.Fatalf("expected 0 pushes while only Mac is connected, got %d", pushes)
+			}
+			if meta, err := store.GetRequestMeta(ctx, id); err != nil || meta.MobileEscalated {
+				t.Fatalf("expected MobileEscalated=false while Mac is excluded, got meta=%+v err=%v", meta, err)
+			}
+
+			if tc.dropDisconnect {
+				clk.Advance(wsConnTTL)
+				srv.FireDueTimers(ctx)
+			} else {
+				_ = conn.Close(websocket.StatusNormalClosure, "updater")
+				waitUntil(t, 2*time.Second, "mac disconnect delivers fallback alert", func() bool {
+					pushes, _ := notif.counts()
+					return pushes == 1
+				})
+			}
+			if pushes, _ := notif.counts(); pushes != 1 {
+				t.Fatalf("expected fallback push after Mac went offline, got %d", pushes)
+			}
+			if meta, err := store.GetRequestMeta(ctx, id); err != nil || !meta.MobileEscalated {
+				t.Fatalf("expected MobileEscalated=true after fallback push, got meta=%+v err=%v", meta, err)
+			}
+		})
 	}
 }
 
