@@ -575,6 +575,25 @@ struct iOSAppTests {
         try await controller.clearBrowserSession()
         #expect(controller.activeForwarder == nil)
         #expect(!fourthForwarder.isListening)
+
+        // Opaque PAR URL (no redirect_uri) starts forwarder from host-advertised discoveredLoopbackTargets.
+        let parPort = try await findAvailableLoopbackPort()
+        let parTarget = LoopbackTarget(port: parPort, expectedPath: nil, host: "127.0.0.1")
+        let parCtx = LoopbackForwardContext(
+            requestID: "req-par",
+            attempt: 1,
+            sessionInstanceID: UUID(),
+            hostID: "host-1",
+            isLocalMacHost: false,
+            discoveredLoopbackTargets: [parTarget]
+        ) { _ in Agentaccess_V1_LoopbackHTTPResponse() }
+        let parURL = URL(string: "https://circleci.com/oauth/authorize?request_uri=urn:example")!
+        try await controller.openCapturedURL(parURL, context: parCtx)
+        let parForwarder = try #require(controller.activeForwarder)
+        #expect(parForwarder.target == parTarget)
+        #expect(parForwarder.isListening)
+        controller.stopForwarding()
+        #expect(controller.activeForwarder == nil)
     }
 
     @Test

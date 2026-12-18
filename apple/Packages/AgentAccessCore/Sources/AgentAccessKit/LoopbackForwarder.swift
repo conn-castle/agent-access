@@ -63,6 +63,31 @@ public final class LoopbackForwarder: @unchecked Sendable {
         return LoopbackTarget(port: resolvedPort, expectedPath: path, host: host)
     }
 
+    public static func resolveTargets(
+        for capturedURL: URL,
+        discoveredTargets: [LoopbackTarget]
+    ) -> [LoopbackTarget] {
+        if let explicit = extractTarget(from: capturedURL) {
+            return [explicit]
+        }
+        guard let scheme = capturedURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = capturedURL.host,
+              !host.isEmpty,
+              !URLUtilities.isDirectLoopbackURL(capturedURL),
+              !URLUtilities.hasRedirectURIQueryParameter(capturedURL) else {
+            return []
+        }
+        var seen: Set<LoopbackTarget> = []
+        var out: [LoopbackTarget] = []
+        for target in discoveredTargets where target.port > 0 && URLUtilities.isLoopbackHost(target.host) {
+            if seen.insert(target).inserted {
+                out.append(target)
+            }
+        }
+        return out
+    }
+
     public static func buildDirectLoopbackRequest(from url: URL) -> Agentaccess_V1_LoopbackHTTPRequest? {
         guard URLUtilities.isDirectLoopbackURL(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -242,11 +267,11 @@ public final class LoopbackForwarder: @unchecked Sendable {
     }
 
     public func handleParsedRequest(_ parsed: ParsedLoopbackHTTPRequest) async -> Data {
-        // Exact literal comparison against percent-encoded expectedPath (empty -> "/").
+        // Exact literal comparison against percent-encoded expectedPath when set (nil = any origin-form path for discovered listeners).
         if parsed.path == "/favicon.ico" && target.expectedPath != "/favicon.ico" {
             return LoopbackHTTPCodec.localFaviconResponse()
         }
-        if parsed.path != target.expectedPath {
+        if let expectedPath = target.expectedPath, parsed.path != expectedPath {
             DiagnosticLog.info("loopback", "loopback_path_mismatch", fields: [
                 "port": "\(target.port)",
             ])

@@ -192,12 +192,15 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
         return raw
     }
 
-    // Group tags are valid as opaque terminal bytes, but not as fields of TerminalOutput.
+    // Group tags are valid as opaque terminal bytes, but not as fields of TerminalOutput or LoopbackListeners.
     let output = field(1, group)
     let frame = try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: field(10, output))
     #expect(frame.terminalOutput.data == group)
     #expect(throws: ProtocolValidationError.self) {
         try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: field(10, output + group))
+    }
+    #expect(throws: ProtocolValidationError.self) {
+        try StrictProtobuf.decode(Agentaccess_V1_SessionFrame.self, from: field(14, field(1, group)))
     }
 
     let envelope = try makeSessionEnvelope().serializedData()
@@ -348,6 +351,46 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     badURL.url = "http://"
     badURL.source = "shim"
     #expect(throws: Error.self) { try validateCapturedURL(badURL) }
+
+    // LoopbackListeners valid on HOST_TO_APP (including empty), rejected on APP_TO_HOST or invalid targets.
+    var t4 = Agentaccess_V1_LoopbackTarget()
+    t4.host = "127.0.0.1"
+    t4.port = 49152
+    var t6 = Agentaccess_V1_LoopbackTarget()
+    t6.host = "::1"
+    t6.port = 49152
+    var listeners = Agentaccess_V1_LoopbackListeners()
+    listeners.targets = [t4, t6]
+    var listenersFrame = Agentaccess_V1_SessionFrame()
+    listenersFrame.payload = .loopbackListeners(listeners)
+    try validateSessionFrame(listenersFrame, dir: .hostToApp)
+    try validateFrameOutcome(listenersFrame, outcome: .unspecified)
+    #expect(throws: Error.self) { try validateSessionFrame(listenersFrame, dir: .appToHost) }
+
+    var emptyListenersFrame = Agentaccess_V1_SessionFrame()
+    emptyListenersFrame.payload = .loopbackListeners(Agentaccess_V1_LoopbackListeners())
+    try validateSessionFrame(emptyListenersFrame, dir: .hostToApp)
+
+    for (badHost, badPort) in [("localhost", UInt32(8080)), ("0.0.0.0", 8080), ("127.0.0.1", 0), ("::1", 65536)] {
+        var bad = Agentaccess_V1_LoopbackTarget()
+        bad.host = badHost
+        bad.port = badPort
+        var badList = Agentaccess_V1_LoopbackListeners()
+        badList.targets = [bad]
+        #expect(throws: ProtocolValidationError.self) { try validateLoopbackListeners(badList) }
+    }
+    var dupList = Agentaccess_V1_LoopbackListeners()
+    dupList.targets = [t4, t4]
+    #expect(throws: ProtocolValidationError.self) { try validateLoopbackListeners(dupList) }
+
+    var overLimit = Agentaccess_V1_LoopbackListeners()
+    overLimit.targets = (0..<(ProtocolConstants.maxLoopbackListeners + 1)).map { i in
+        var t = Agentaccess_V1_LoopbackTarget()
+        t.host = "127.0.0.1"
+        t.port = UInt32(10000 + i)
+        return t
+    }
+    #expect(throws: ProtocolValidationError.self) { try validateLoopbackListeners(overLimit) }
 }
 
 @Test func phase2And3MessagesValidationAndStrictDecode() throws {

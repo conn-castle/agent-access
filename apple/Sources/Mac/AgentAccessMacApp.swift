@@ -336,7 +336,10 @@ public struct MacMainContentView: View {
                 RequestListView(
                     coordinator: coordinator,
                     onAddHost: { router.navigate(to: .addHost) },
-                    onShowPaywall: { router.navigate(to: .paywall) }
+                    onShowPaywall: { router.navigate(to: .paywall) },
+                    sessionTroubleshooting: { session in
+                        SessionTroubleshootingView(coordinator: coordinator, session: session)
+                    }
                 )
             }
         case .devices:

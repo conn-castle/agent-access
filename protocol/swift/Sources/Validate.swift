@@ -8,6 +8,7 @@ public enum ProtocolConstants {
     public static let sessionNonceSize = 32
     public static let maxReasonRunes = 500
     public static let maxAccountRunes = 120
+    public static let maxLoopbackListeners = 32
     public static let contentTypeProtobuf = "application/x-protobuf"
     public static let maxInlineWireFrameBytes = 20 * 1024
     public static let maxWebSocketFrameBytes = 32 * 1024
@@ -81,6 +82,9 @@ private enum WireSchema {
         Agentaccess_V1_LoopbackHTTPResponse.protoMessageName: [
             3: ChildSpec(Agentaccess_V1_HTTPHeader.self, isRepeated: true),
         ],
+        Agentaccess_V1_LoopbackListeners.protoMessageName: [
+            1: ChildSpec(Agentaccess_V1_LoopbackTarget.self, isRepeated: true),
+        ],
         Agentaccess_V1_SessionFrame.protoMessageName: [
             1: ChildSpec(Agentaccess_V1_StartCommand.self, oneofIndex: 0),
             2: ChildSpec(Agentaccess_V1_TerminalResize.self, oneofIndex: 0),
@@ -91,6 +95,7 @@ private enum WireSchema {
             11: ChildSpec(Agentaccess_V1_CapturedURL.self, oneofIndex: 0),
             12: ChildSpec(Agentaccess_V1_LoopbackHTTPResponse.self, oneofIndex: 0),
             13: ChildSpec(Agentaccess_V1_CommandExited.self, oneofIndex: 0),
+            14: ChildSpec(Agentaccess_V1_LoopbackListeners.self, oneofIndex: 0),
         ],
         Agentaccess_V1_WireFrame.protoMessageName: [
             4: ChildSpec(Agentaccess_V1_EncryptedEnvelope.self),
@@ -627,6 +632,8 @@ public func validateSessionFrame(
             try validateLoopbackHTTPResponse(resp)
         case .commandExited:
             break
+        case .loopbackListeners(let listeners):
+            try validateLoopbackListeners(listeners)
         default:
             throw ProtocolValidationError("invalid HOST_TO_APP session frame payload")
         }
@@ -686,6 +693,29 @@ public func validateLoopbackHTTPResponse(_ r: Agentaccess_V1_LoopbackHTTPRespons
     }
     for h in r.headers {
         try requireNonEmpty("loopback header name", h.name)
+    }
+}
+
+public func validateLoopbackListeners(_ l: Agentaccess_V1_LoopbackListeners) throws {
+    guard l.targets.count <= ProtocolConstants.maxLoopbackListeners else {
+        throw ProtocolValidationError("loopback_listeners exceeds \(ProtocolConstants.maxLoopbackListeners) targets (got \(l.targets.count))")
+    }
+    struct TargetKey: Hashable {
+        let host: String
+        let port: UInt32
+    }
+    var seen: Set<TargetKey> = []
+    for t in l.targets {
+        guard t.host == "127.0.0.1" || t.host == "::1" else {
+            throw ProtocolValidationError("loopback target host must be '127.0.0.1' or '::1', got \(t.host)")
+        }
+        guard t.port >= 1 && t.port <= 65535 else {
+            throw ProtocolValidationError("loopback target port must be 1..65535, got \(t.port)")
+        }
+        let key = TargetKey(host: t.host, port: t.port)
+        guard seen.insert(key).inserted else {
+            throw ProtocolValidationError("duplicate loopback target \(t.host):\(t.port)")
+        }
     }
 }
 

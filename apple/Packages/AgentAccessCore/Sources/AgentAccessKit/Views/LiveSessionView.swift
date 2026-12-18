@@ -7,6 +7,7 @@ import UIKit
 
 public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let session: ActiveLiveSession
+    public let isLocalMacHost: Bool
     public let onSendStdin: (String) async throws -> Void
     public let onOpenLink: (CapturedLink) async -> Bool
     public let onClearBrowserSession: (() -> Void)?
@@ -29,6 +30,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
 
     public init(
         session: ActiveLiveSession,
+        isLocalMacHost: Bool = false,
         onSendStdin: @escaping (String) async throws -> Void,
         onOpenLink: @escaping (CapturedLink) async -> Bool,
         onClearBrowserSession: (() -> Void)? = nil,
@@ -40,6 +42,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         @ViewBuilder troubleshootingContent: () -> TroubleshootingContent = { EmptyView() }
     ) {
         self.session = session
+        self.isLocalMacHost = isLocalMacHost
         self.onSendStdin = onSendStdin
         self.onOpenLink = onOpenLink
         self.onClearBrowserSession = onClearBrowserSession
@@ -49,6 +52,21 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         self.onRetryFailed = onRetryFailed
         self.onDismissError = onDismissError
         self.troubleshootingContent = troubleshootingContent()
+    }
+
+    public static func showsAutomaticCallbackForwarding(
+        for session: ActiveLiveSession,
+        primaryLink: CapturedLink,
+        isLocalMacHost: Bool
+    ) -> Bool {
+        guard !isLocalMacHost else { return false }
+        if primaryLink.hasLoopbackRedirect {
+            return true
+        }
+        return !LoopbackForwarder.resolveTargets(
+            for: primaryLink.url,
+            discoveredTargets: session.discoveredLoopbackTargets
+        ).isEmpty
     }
 
     private var detectedDeviceCodes: [String] {
@@ -348,7 +366,11 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                 }
                 .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
 
-                if primaryLink.hasLoopbackRedirect {
+                if Self.showsAutomaticCallbackForwarding(
+                    for: session,
+                    primaryLink: primaryLink,
+                    isLocalMacHost: isLocalMacHost
+                ) {
                     Label("Sign-in callback forwards automatically.", systemImage: "arrow.left.arrow.right")
                         .font(.caption)
                         .foregroundStyle(.secondary)

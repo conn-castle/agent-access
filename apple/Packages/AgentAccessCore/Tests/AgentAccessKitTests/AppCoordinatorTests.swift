@@ -2,6 +2,7 @@ import AgentAccessE2EE
 import AgentAccessProtocol
 import CryptoKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentAccessKit
 
@@ -2409,4 +2410,112 @@ private func waitUntil(
     }
     #expect(coordinator.activeSession?.isCompleted == true)
     #expect(coordinator.requests.isEmpty)
+}
+
+@Test @MainActor func appCoordinatorTracksDiscoveredLoopbackListenersForPARAndTroubleshootingVisibility() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let loopbackHandler = MockLoopbackHandler()
+    let accountKey = try E2EE.generateAccountKey()
+    let userID = "11111111-1111-1111-1111-111111111111"
+    let reqID = "req_000000000000000000000000000000f4"
+    let hostID = "host-par-remote"
+    try keychain.saveAccountKey(accountKey, userID: userID)
+
+    let rec = try makeEncryptedRecord(accountKey: accountKey, requestID: reqID, hostID: hostID)
+    relay.listRequestsHandler = { _ in
+        var resp = Agentaccess_V1_ListRequestsResponse()
+        resp.requests = [rec]
+        return resp
+    }
+
+    let socket = MockAppSessionSocket()
+    let hostNonce = Data(repeating: 0x77, count: 32)
+    relay.readyRequestHandler = { _, devID in
+        var updated = rec
+        updated.state = .inProgress
+        updated.activeDeviceID = devID
+        updated.attempt = 1
+        var resp = Agentaccess_V1_ReadyResponse()
+        resp.request = updated
+        return resp
+    }
+    relay.connectAppSessionHandler = { _, _ in (socket, hostNonce) }
+
+    let coordinator = makeCoordinator(
+        keychain: keychain,
+        relay: relay,
+        loopback: loopbackHandler,
+        platform: .macos
+    )
+    try await coordinator.signInWithApple(identityToken: "tok")
+    try await coordinator.startReady(requestID: reqID)
+
+    // Verify StartCommand advertises supports_loopback_listeners = true.
+    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
+    let firstFrame = try #require(socket.allSentFrames().first)
+    let hostCipher = try SessionCipher(
+        hostKey: hostKey,
+        requestID: reqID,
+        attempt: 1,
+        sendDirection: .hostToApp,
+        hostNonce: hostNonce,
+        appNonce: firstFrame.appNonce
+    )
+    let startSessionFrame = try hostCipher.open(firstFrame)
+    guard case .startCommand(let sc) = startSessionFrame.payload else {
+        Issue.record("Expected StartCommand")
+        return
+    }
+    #expect(sc.supportsLoopbackListeners)
+
+    // Host advertises child loopback listener and opaque OAuth PAR URL.
+    var protoTarget = Agentaccess_V1_LoopbackTarget()
+    protoTarget.host = "127.0.0.1"
+    protoTarget.port = 49152
+    var listenersMsg = Agentaccess_V1_LoopbackListeners()
+    listenersMsg.targets = [protoTarget]
+    var listenersFrame = Agentaccess_V1_SessionFrame()
+    listenersFrame.payload = .loopbackListeners(listenersMsg)
+    socket.pushInbound(try hostCipher.seal(listenersFrame, outcome: .unspecified))
+
+    let parURLString = "https://circleci.com/oauth/authorize?request_uri=urn:example"
+    var captured = Agentaccess_V1_CapturedURL()
+    captured.url = parURLString
+    captured.source = "terminal"
+    var urlFrame = Agentaccess_V1_SessionFrame()
+    urlFrame.payload = .capturedURL(captured)
+    socket.pushInbound(try hostCipher.seal(urlFrame, outcome: .unspecified))
+
+    let expectedTarget = LoopbackTarget(port: 49152, expectedPath: nil, host: "127.0.0.1")
+    await waitUntil {
+        coordinator.activeSession?.discoveredLoopbackTargets == [expectedTarget]
+            && coordinator.activeSession?.links.count == 1
+    }
+
+    let session = try #require(coordinator.activeSession)
+    let link = try #require(session.links.first)
+    #expect(session.discoveredLoopbackTargets == [expectedTarget])
+    #expect(LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: false))
+    #expect(!LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: true))
+    #expect(SessionTroubleshootingView.shouldShow(for: session, isLocalMacHost: false, hasForwarderError: false))
+    #expect(!SessionTroubleshootingView.shouldShow(for: session, isLocalMacHost: true, hasForwarderError: false))
+
+    let opened = await coordinator.openCapturedLink(link)
+    #expect(opened)
+    let openedCtx = try #require(loopbackHandler.openedContexts.last)
+    #expect(openedCtx.url.absoluteString == parURLString)
+    #expect(!openedCtx.context.isLocalMacHost)
+    #expect(openedCtx.context.discoveredLoopbackTargets == [expectedTarget])
+
+    // Host revoking listener clears discoveredLoopbackTargets.
+    var emptyListenersFrame = Agentaccess_V1_SessionFrame()
+    emptyListenersFrame.payload = .loopbackListeners(Agentaccess_V1_LoopbackListeners())
+    socket.pushInbound(try hostCipher.seal(emptyListenersFrame, outcome: .unspecified))
+    await waitUntil {
+        coordinator.activeSession?.discoveredLoopbackTargets.isEmpty == true
+    }
+    #expect(coordinator.activeSession?.discoveredLoopbackTargets.isEmpty == true)
+
+    await coordinator.abortActiveSession()
 }

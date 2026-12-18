@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1159,6 +1161,195 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 		HostHeader:    "localhost:54321",
 	}); err == nil {
 		t.Fatal("expected pasted fallback to be single-use")
+	}
+
+	// Discovered child loopback listener (OAuth PAR): allows exact child-bound (host, port)
+	// with any origin-form path, rejects other ports/hosts, and revokes on close.
+	t.Run("DiscoveredChildListeners", func(t *testing.T) {
+		parPol := newAttemptLoopbackPolicy()
+		parPol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
+		parPol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+
+		dialHosts, err := parPol.Authorize(&pb.LoopbackHTTPRequest{
+			CorrelationId: "par-ok",
+			Port:          49152,
+			Method:        "GET",
+			PathAndQuery:  "/callback?code=abc",
+			HostHeader:    "127.0.0.1:49152",
+		})
+		if err != nil || len(dialHosts) != 1 || dialHosts[0] != "127.0.0.1" {
+			t.Fatalf("expected discovered 127.0.0.1:49152 to be allowed, got dial=%v err=%v", dialHosts, err)
+		}
+		// Host: localhost on a child-bound port dials strictly the child-bound IP family.
+		dialHosts, err = parPol.Authorize(&pb.LoopbackHTTPRequest{
+			CorrelationId: "par-localhost",
+			Port:          49152,
+			Method:        "GET",
+			PathAndQuery:  "/oauth/cb?code=abc",
+			HostHeader:    "localhost:49152",
+		})
+		if err != nil || len(dialHosts) != 1 || dialHosts[0] != "127.0.0.1" {
+			t.Fatalf("expected localhost on child-bound port to dial 127.0.0.1 only, got dial=%v err=%v", dialHosts, err)
+		}
+		for _, tc := range []struct {
+			name string
+			req  *pb.LoopbackHTTPRequest
+		}{
+			{"other port", &pb.LoopbackHTTPRequest{CorrelationId: "p1", Port: 9999, Method: "GET", PathAndQuery: "/callback", HostHeader: "127.0.0.1:9999"}},
+			{"wrong family ::1", &pb.LoopbackHTTPRequest{CorrelationId: "p2", Port: 49152, Method: "GET", PathAndQuery: "/callback", HostHeader: "[::1]:49152"}},
+			{"non-loopback host", &pb.LoopbackHTTPRequest{CorrelationId: "p3", Port: 49152, Method: "GET", PathAndQuery: "/callback", HostHeader: "evil.example:49152"}},
+		} {
+			if err := parPol.Allows(tc.req); err == nil {
+				t.Fatalf("expected discovered policy to reject %s", tc.name)
+			}
+		}
+
+		// Revoking listeners immediately blocks further callbacks (never falls through to pasted fallback).
+		parPol.SetDiscoveredListeners(nil)
+		if err := parPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "par-revoked",
+			Port:          49152,
+			Method:        "GET",
+			PathAndQuery:  "/callback?code=late",
+			HostHeader:    "127.0.0.1:49152",
+		}); err == nil {
+			t.Fatal("expected revoked child listener to be rejected")
+		}
+
+		// Explicit redirect_uri keeps exact path enforcement even when discovered listener exists on same port.
+		explicitPol := newAttemptLoopbackPolicy()
+		explicitPol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Fexact")
+		explicitPol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+		if err := explicitPol.Allows(&pb.LoopbackHTTPRequest{
+			CorrelationId: "exp-other-path",
+			Port:          49152,
+			Method:        "GET",
+			PathAndQuery:  "/other",
+			HostHeader:    "127.0.0.1:49152",
+		}); err == nil {
+			t.Fatal("expected explicit redirect_uri to reject non-matching path even with discovered listener")
+		}
+	})
+}
+
+func TestLoopbackDiscoveryHelperProcess(t *testing.T) {
+	if os.Getenv("AGENT_ACCESS_TEST_CHILD_LISTENER") != "1" {
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(2)
+	}
+	fmt.Fprintf(os.Stdout, "%d\n", ln.Addr().(*net.TCPAddr).Port)
+	reader := bufio.NewReader(os.Stdin)
+	_, _ = reader.ReadString('\n')
+	_ = ln.Close()
+	fmt.Fprintln(os.Stdout, "closed")
+	_, _ = reader.ReadString('\n')
+	os.Exit(0)
+}
+
+func TestChildLoopbackDiscovery(t *testing.T) {
+	// Real child process ephemeral 127.0.0.1:0 listener (scoped strictly to child, excluding parent listener).
+	unrelated, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen unrelated: %v", err)
+	}
+	defer unrelated.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestLoopbackDiscoveryHelperProcess$")
+	cmd.Env = append(os.Environ(), "AGENT_ACCESS_TEST_CHILD_LISTENER=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child helper: %v", err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	rd := bufio.NewReader(stdout)
+	portLine, err := rd.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read child port: %v", err)
+	}
+	childPort, err := strconv.Atoi(strings.TrimSpace(portLine))
+	if err != nil || childPort <= 0 {
+		t.Fatalf("invalid child port %q: %v", portLine, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := discoverChildLoopbackListeners(ctx, cmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("discoverChildLoopbackListeners: %v", err)
+	}
+	want := []discoveredLoopbackTarget{{host: "127.0.0.1", port: uint32(childPort)}}
+	if len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("discovered listeners = %+v, want %+v (unrelated port=%d)", got, want, unrelated.Addr().(*net.TCPAddr).Port)
+	}
+
+	// Closing the child listener revokes it cleanly.
+	_, _ = io.WriteString(stdin, "close\n")
+	if _, err := rd.ReadString('\n'); err != nil {
+		t.Fatalf("wait closed ack: %v", err)
+	}
+	gotAfter, err := discoverChildLoopbackListeners(ctx, cmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("discoverChildLoopbackListeners after close: %v", err)
+	}
+	if len(gotAfter) != 0 {
+		t.Fatalf("expected no listeners after close, got %+v", gotAfter)
+	}
+	_, _ = io.WriteString(stdin, "exit\n")
+	_ = stdin.Close()
+	_ = cmd.Wait()
+
+	// Cross-platform parser checks for Linux /proc and macOS lsof/ps helpers.
+	pids := collectProcessTreePIDs(100, parsePSProcessTable("100 1 100\n101 100 100\n102 101 200\n103 1 100\n999 1 999\n"))
+	if fmt.Sprint(pids) != "[100 101 102 103]" {
+		t.Fatalf("unexpected tree pids: %v", pids)
+	}
+	if ppid, pgid, ok := parseProcStatPIDs("101 (my (weird) proc) S 100 100 100 0"); !ok || ppid != 100 || pgid != 100 {
+		t.Fatalf("parseProcStatPIDs failed: ppid=%d pgid=%d ok=%t", ppid, pgid, ok)
+	}
+	lsofGot := parseLsofNameOutput("p100\nf4\nn127.0.0.1:49152\nf5\nn[::1]:49153\nf6\nn*:8080\nf7\nn192.168.1.5:8080\n")
+	if len(lsofGot) != 2 || lsofGot[0] != (discoveredLoopbackTarget{host: "127.0.0.1", port: 49152}) || lsofGot[1] != (discoveredLoopbackTarget{host: "::1", port: 49153}) {
+		t.Fatalf("unexpected lsof parse: %+v", lsofGot)
+	}
+	v4Hex := fmt.Sprintf("%08X", binary.NativeEndian.Uint32([]byte{127, 0, 0, 1}))
+	v6LoHex := fmt.Sprintf("%08X%08X%08X%08X",
+		binary.NativeEndian.Uint32([]byte{0, 0, 0, 0}),
+		binary.NativeEndian.Uint32([]byte{0, 0, 0, 0}),
+		binary.NativeEndian.Uint32([]byte{0, 0, 0, 0}),
+		binary.NativeEndian.Uint32([]byte{0, 0, 0, 1}),
+	)
+	inodes := map[uint64]struct{}{111: {}, 222: {}}
+	tcp4 := "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n" +
+		fmt.Sprintf("   0: %s:C000 00000000:0000 0A 0:0 0:0 0 501 0 111\n", v4Hex) +
+		fmt.Sprintf("   1: %s:C001 00000000:0000 01 0:0 0:0 0 501 0 111\n", v4Hex) +
+		fmt.Sprintf("   2: 00000000:C002 00000000:0000 0A 0:0 0:0 0 501 0 111\n") +
+		fmt.Sprintf("   3: %s:C003 00000000:0000 0A 0:0 0:0 0 501 0 999\n", v4Hex)
+	if p4 := parseProcNetTCP(tcp4, false, inodes); len(p4) != 1 || p4[0] != (discoveredLoopbackTarget{host: "127.0.0.1", port: 0xC000}) {
+		t.Fatalf("unexpected /proc/net/tcp parse: %+v", p4)
+	}
+	tcp6 := "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n" +
+		fmt.Sprintf("   0: %s:C005 00000000000000000000000000000000:0000 0A 0:0 0:0 0 501 0 222\n", v6LoHex)
+	if p6 := parseProcNetTCP(tcp6, true, inodes); len(p6) != 1 || p6[0] != (discoveredLoopbackTarget{host: "::1", port: 0xC005}) {
+		t.Fatalf("unexpected /proc/net/tcp6 parse: %+v", p6)
 	}
 }
 

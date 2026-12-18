@@ -511,6 +511,50 @@ func TestValidateWireAndSessionFrames(t *testing.T) {
 	if err := ValidateSessionFrame(exited, pb.FrameDirection(99)); err == nil {
 		t.Fatal("expected error for invalid frame direction")
 	}
+
+	// LoopbackListeners valid on HOST_TO_APP (including empty), rejected on APP_TO_HOST or invalid targets.
+	listenersFrame := &pb.SessionFrame{
+		Payload: &pb.SessionFrame_LoopbackListeners{
+			LoopbackListeners: &pb.LoopbackListeners{
+				Targets: []*pb.LoopbackTarget{
+					{Host: "127.0.0.1", Port: 49152},
+					{Host: "::1", Port: 49152},
+				},
+			},
+		},
+	}
+	if err := ValidateSessionFrame(listenersFrame, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP); err != nil {
+		t.Fatalf("expected valid LoopbackListeners, got %v", err)
+	}
+	if err := ValidateSessionFrame(&pb.SessionFrame{
+		Payload: &pb.SessionFrame_LoopbackListeners{LoopbackListeners: &pb.LoopbackListeners{}},
+	}, pb.FrameDirection_FRAME_DIRECTION_HOST_TO_APP); err != nil {
+		t.Fatalf("expected empty LoopbackListeners to be valid, got %v", err)
+	}
+	if err := ValidateSessionFrame(listenersFrame, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST); err == nil {
+		t.Fatal("expected error for LoopbackListeners on APP_TO_HOST")
+	}
+	tooMany := make([]*pb.LoopbackTarget, MaxLoopbackListeners+1)
+	for i := range tooMany {
+		tooMany[i] = &pb.LoopbackTarget{Host: "127.0.0.1", Port: uint32(10000 + i)}
+	}
+	for _, tc := range []struct {
+		name      string
+		listeners *pb.LoopbackListeners
+	}{
+		{"nil", nil},
+		{"nil entry", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{nil}}},
+		{"localhost host", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{{Host: "localhost", Port: 8080}}}},
+		{"wildcard host", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{{Host: "0.0.0.0", Port: 8080}}}},
+		{"port 0", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{{Host: "127.0.0.1", Port: 0}}}},
+		{"port > 65535", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{{Host: "127.0.0.1", Port: 65536}}}},
+		{"duplicate", &pb.LoopbackListeners{Targets: []*pb.LoopbackTarget{{Host: "127.0.0.1", Port: 8080}, {Host: "127.0.0.1", Port: 8080}}}},
+		{"too many", &pb.LoopbackListeners{Targets: tooMany}},
+	} {
+		if err := ValidateLoopbackListeners(tc.listeners); err == nil {
+			t.Fatalf("expected ValidateLoopbackListeners error for %s", tc.name)
+		}
+	}
 }
 
 func TestValidateLoopbackHTTPResponse(t *testing.T) {

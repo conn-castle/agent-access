@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	EnvelopeVersionV1 = 1
-	AESGCMTagSize     = 16
-	KeySize           = 32
-	MaxReasonRunes    = 500
-	MaxAccountRunes   = 120
+	EnvelopeVersionV1    = 1
+	AESGCMTagSize        = 16
+	KeySize              = 32
+	MaxReasonRunes       = 500
+	MaxAccountRunes      = 120
+	MaxLoopbackListeners = 32
 )
 
 // UnmarshalStrict unmarshals a Protobuf wire payload, rejects group wire types
@@ -554,6 +555,8 @@ func ValidateSessionFrame(f *pb.SessionFrame, dir pb.FrameDirection) error {
 				return errors.New("command_exited is required")
 			}
 			return nil
+		case *pb.SessionFrame_LoopbackListeners:
+			return ValidateLoopbackListeners(p.LoopbackListeners)
 		default:
 			return fmt.Errorf("invalid HOST_TO_APP session frame payload %T", f.Payload)
 		}
@@ -620,6 +623,38 @@ func ValidateLoopbackHTTPResponse(r *pb.LoopbackHTTPResponse) error {
 		if h == nil || strings.TrimSpace(h.Name) == "" {
 			return errors.New("loopback header name is required")
 		}
+	}
+	return nil
+}
+
+// ValidateLoopbackListeners validates active child-owned loopback listener targets.
+func ValidateLoopbackListeners(l *pb.LoopbackListeners) error {
+	if l == nil {
+		return errors.New("loopback_listeners is required")
+	}
+	if len(l.Targets) > MaxLoopbackListeners {
+		return fmt.Errorf("loopback_listeners exceeds %d targets (got %d)", MaxLoopbackListeners, len(l.Targets))
+	}
+	type targetKey struct {
+		host string
+		port uint32
+	}
+	seen := make(map[targetKey]struct{}, len(l.Targets))
+	for _, t := range l.Targets {
+		if t == nil {
+			return errors.New("loopback target is required")
+		}
+		if t.Host != "127.0.0.1" && t.Host != "::1" {
+			return fmt.Errorf("loopback target host must be '127.0.0.1' or '::1', got %q", t.Host)
+		}
+		if t.Port == 0 || t.Port > 65535 {
+			return fmt.Errorf("loopback target port must be 1..65535, got %d", t.Port)
+		}
+		k := targetKey{host: t.Host, port: t.Port}
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("duplicate loopback target %s:%d", t.Host, t.Port)
+		}
+		seen[k] = struct{}{}
 	}
 	return nil
 }

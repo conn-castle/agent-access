@@ -69,6 +69,7 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
             if let session = coordinator.activeSession {
                 LiveSessionView(
                     session: session,
+                    isLocalMacHost: coordinator.isRequestFromLocalMac(session.request),
                     onSendStdin: { line in
                         try await coordinator.sendStdin(line)
                     },

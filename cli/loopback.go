@@ -83,6 +83,10 @@ func parseLoopbackAuthority(hostHeader string) (string, uint32, error) {
 // requesting host's local callback server (127.0.0.1 or ::1), preserving the
 // original Host header and never following redirects.
 func ReplayLoopbackHTTP(ctx context.Context, req *pb.LoopbackHTTPRequest) *pb.LoopbackHTTPResponse {
+	return replayLoopbackHTTPWithDialHosts(ctx, req, nil)
+}
+
+func replayLoopbackHTTPWithDialHosts(ctx context.Context, req *pb.LoopbackHTTPRequest, dialHosts []string) *pb.LoopbackHTTPResponse {
 	if req == nil {
 		return &pb.LoopbackHTTPResponse{ErrorMessage: "loopback request is required"}
 	}
@@ -109,19 +113,29 @@ func ReplayLoopbackHTTP(ctx context.Context, req *pb.LoopbackHTTPRequest) *pb.Lo
 
 	portStr := strconv.FormatUint(uint64(req.Port), 10)
 	var targets []string
-	switch authHost {
-	case "127.0.0.1":
-		targets = []string{net.JoinHostPort("127.0.0.1", portStr)}
-	case "::1":
-		targets = []string{net.JoinHostPort("::1", portStr)}
-	case "localhost":
-		targets = []string{
-			net.JoinHostPort("127.0.0.1", portStr),
-			net.JoinHostPort("::1", portStr),
+	if len(dialHosts) > 0 {
+		for _, h := range dialHosts {
+			if h != "127.0.0.1" && h != "::1" {
+				resp.ErrorMessage = fmt.Sprintf("unsupported loopback dial host %q", h)
+				return resp
+			}
+			targets = append(targets, net.JoinHostPort(h, portStr))
 		}
-	default:
-		resp.ErrorMessage = fmt.Sprintf("unsupported loopback host %q", authHost)
-		return resp
+	} else {
+		switch authHost {
+		case "127.0.0.1":
+			targets = []string{net.JoinHostPort("127.0.0.1", portStr)}
+		case "::1":
+			targets = []string{net.JoinHostPort("::1", portStr)}
+		case "localhost":
+			targets = []string{
+				net.JoinHostPort("127.0.0.1", portStr),
+				net.JoinHostPort("::1", portStr),
+			}
+		default:
+			resp.ErrorMessage = fmt.Sprintf("unsupported loopback host %q", authHost)
+			return resp
+		}
 	}
 
 	var lastErr error

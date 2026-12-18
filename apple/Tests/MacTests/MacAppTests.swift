@@ -1106,6 +1106,94 @@ struct MacLoopbackHandlerTests {
     #expect(recorder.openedURLs.isEmpty)
     #expect(await handler.activeForwarderCount == 0)
 }
+
+@Test func macAppLoopbackHandlerForwardsOpaquePARURLViaDiscoveredTargetAndSkipsLocalMac() async throws {
+    let port = try findFreeLoopbackPort()
+    let parURL = URL(string: "https://circleci.com/oauth/authorize?request_uri=urn:example")!
+    let discovered = [LoopbackTarget(port: port, expectedPath: nil, host: "127.0.0.1")]
+    let recorder = LoopbackTestRecorder()
+    let handler = MacAppLoopbackHandler(openURL: { url in
+        recorder.recordOpenedURL(url)
+        return true
+    })
+
+    // 1. Same-machine Mac host must NEVER start a forwarder even with discovered targets.
+    let localCtx = LoopbackForwardContext(
+        requestID: "req-par-local",
+        attempt: 1,
+        sessionInstanceID: UUID(),
+        hostID: "host-local",
+        isLocalMacHost: true,
+        discoveredLoopbackTargets: discovered
+    ) { req in
+        recorder.recordForwardedRequest(req)
+        return Agentaccess_V1_LoopbackHTTPResponse()
+    }
+    try await handler.openCapturedURL(parURL, context: localCtx)
+    #expect(recorder.openedURLs == [parURL])
+    #expect(await handler.activeForwarderCount == 0)
+
+    // 2. Remote host starts forwarder on advertised target and forwards /callback?code=par-ok.
+    let remoteSessionID = UUID()
+    let remoteCtx = LoopbackForwardContext(
+        requestID: "req-par-remote",
+        attempt: 1,
+        sessionInstanceID: remoteSessionID,
+        hostID: "host-remote",
+        isLocalMacHost: false,
+        discoveredLoopbackTargets: discovered
+    ) { req in
+        recorder.recordForwardedRequest(req)
+        var resp = Agentaccess_V1_LoopbackHTTPResponse()
+        resp.correlationID = req.correlationID
+        resp.statusCode = 200
+        resp.body = Data("PAR OK".utf8)
+        return resp
+    }
+    try await handler.openCapturedURL(parURL, context: remoteCtx)
+    #expect(await handler.activeForwarderCount == 1)
+    #expect(await handler.hasActiveForwarder(for: remoteSessionID))
+
+    let urlSession = URLSession(configuration: .ephemeral)
+    defer { urlSession.invalidateAndCancel() }
+    let (data, response) = try await urlSession.data(from: URL(string: "http://127.0.0.1:\(port)/callback?code=par-ok")!)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+    #expect(String(decoding: data, as: UTF8.self) == "PAR OK")
+    #expect(recorder.forwardedRequests.count == 1)
+    #expect(recorder.forwardedRequests[0].port == UInt32(port))
+    #expect(recorder.forwardedRequests[0].pathAndQuery == "/callback?code=par-ok")
+
+    await handler.cancelActiveListeners()
+    #expect(await handler.activeForwarderCount == 0)
+}
+}
+
+@MainActor
+@Test func macSessionTroubleshootingVisibilityRespectsLocalMacHostAndDeviceCodes() throws {
+    let coordinator = makeTestCoordinator()
+    let remoteReq = makeSampleRequest(id: "req-troubleshoot", state: .inProgress)
+    let parLink = CapturedLink(
+        url: URL(string: "https://circleci.com/oauth/authorize?request_uri=urn:example")!,
+        source: "terminal"
+    )
+    let active = ActiveLiveSession(request: remoteReq, attempt: 1, links: [parLink])
+
+    #expect(!coordinator.isRequestFromLocalMac(remoteReq))
+    #expect(SessionTroubleshootingView.shouldShow(for: active, isLocalMacHost: false, hasForwarderError: false))
+
+    try coordinator.setLocalMacHost(remoteReq.hostID, isLocal: true)
+    #expect(coordinator.isRequestFromLocalMac(remoteReq))
+    #expect(!SessionTroubleshootingView.shouldShow(for: active, isLocalMacHost: true, hasForwarderError: true))
+
+    // Device-code sessions suppress troubleshooting unless a forwarder error occurred.
+    let deviceCodeSession = ActiveLiveSession(
+        request: remoteReq,
+        attempt: 1,
+        terminalText: "Enter one-time code: ABCD-EFGH",
+        links: [parLink]
+    )
+    #expect(!SessionTroubleshootingView.shouldShow(for: deviceCodeSession, isLocalMacHost: false, hasForwarderError: false))
+    #expect(SessionTroubleshootingView.shouldShow(for: deviceCodeSession, isLocalMacHost: false, hasForwarderError: true))
 }
 
 @MainActor

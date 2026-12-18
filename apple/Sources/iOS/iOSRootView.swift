@@ -57,13 +57,6 @@ public struct iOSRootView: View {
     @State private var signInError: String?
     @State private var deleteAccountError: String?
 
-    @State private var showTroubleshooting = false
-    @State private var showClearBrowserConfirmation = false
-    @State private var pastedLoopbackURL = ""
-    @State private var pastedForwardStatus: String?
-    @State private var pastedForwardError: String?
-    @State private var isForwardingPastedURL = false
-
     @State private var appleAuthService = AppleAuthorizationService()
     @State private var foregroundRefreshTask: Task<Void, Never>?
     @State private var backgroundTaskKeeper = SessionBackgroundTaskKeeper()
@@ -109,24 +102,12 @@ public struct iOSRootView: View {
         }
         .onChange(of: coordinator.activeSession?.sessionInstanceID) { _, newSessionID in
             syncActiveSessionSideEffects(sessionInstanceID: newSessionID)
-            resetFallbackPasteState()
         }
         .onChange(of: coordinator.activeSession?.isCompleted) { _, _ in
             syncActiveSessionSideEffects(sessionInstanceID: coordinator.activeSession?.sessionInstanceID)
-            if coordinator.activeSession?.isCompleted == true || coordinator.activeSession == nil {
-                resetFallbackPasteState()
-            }
         }
         .onChange(of: coordinator.activeSession?.isFailed) { _, _ in
             syncActiveSessionSideEffects(sessionInstanceID: coordinator.activeSession?.sessionInstanceID)
-            if coordinator.activeSession?.isFailed == true {
-                resetFallbackPasteState()
-            }
-        }
-        .onChange(of: safariAuthController.lastForwarderError) { _, newError in
-            if newError != nil {
-                showTroubleshooting = true
-            }
         }
         .onChange(of: coordinator.isSignedIn) { _, signedIn in
             if signedIn {
@@ -137,7 +118,6 @@ public struct iOSRootView: View {
                 pushCoordinator.resetSyncedToken()
                 backgroundTaskKeeper.setActive(false)
                 safariAuthController.syncActiveSession(sessionInstanceID: nil, isCompleted: false, isFailed: false)
-                resetFallbackPasteState()
                 selectedTab = .requests
                 showPaywall = false
                 showAddHost = false
@@ -205,14 +185,6 @@ public struct iOSRootView: View {
                 coordinator.lastError = error.localizedDescription
             }
         }
-    }
-
-    private func resetFallbackPasteState() {
-        showTroubleshooting = false
-        showClearBrowserConfirmation = false
-        pastedLoopbackURL = ""
-        pastedForwardStatus = nil
-        pastedForwardError = nil
     }
 
     // MARK: - Views
@@ -334,90 +306,13 @@ public struct iOSRootView: View {
                         showPaywall = true
                     },
                     sessionTroubleshooting: { session in
-                        sessionTroubleshootingView(for: session)
-                    }
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func sessionTroubleshootingView(for session: ActiveLiveSession) -> some View {
-        let detectedCodes = URLUtilities.extractDeviceCodes(from: session.terminalText)
-        let shouldShow = !session.isCompleted
-            && !session.links.isEmpty
-            && (detectedCodes.isEmpty || safariAuthController.lastForwarderError != nil)
-
-        if shouldShow {
-            DisclosureGroup("Trouble signing in?", isExpanded: $showTroubleshooting) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("If the browser shows an error after signing in, copy its address (starting with http://localhost or http://127.0.0.1) and paste it here.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 8) {
-                        TextField("http://localhost:8080/callback?code=…", text: $pastedLoopbackURL)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        PasteButton(payloadType: String.self) { items in
-                            if let first = items.first {
-                                pastedLoopbackURL = first.trimmingCharacters(in: .whitespacesAndNewlines)
-                            }
-                        }
-                        .labelStyle(.iconOnly)
-
-                        Button("Send") {
-                            submitFallbackLoopbackURL(hostName: session.request.hostName)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(
-                            isForwardingPastedURL ||
-                                pastedLoopbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        SessionTroubleshootingView(
+                            coordinator: coordinator,
+                            session: session,
+                            forwarderError: safariAuthController.lastForwarderError
                         )
                     }
-
-                    if let status = pastedForwardStatus {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                    if let error = pastedForwardError {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-
-                    Button("Clear Browser Data…") {
-                        showClearBrowserConfirmation = true
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-                }
-                .padding(.top, 8)
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .confirmationDialog(
-                "Clear browser sign-in data?",
-                isPresented: $showClearBrowserConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Clear Browser Data", role: .destructive) {
-                    Task {
-                        await coordinator.clearBrowserSession()
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This stops any active redirect listener and clears Safari sign-in cookies used by Agent Access so you can sign in with a different account.")
+                )
             }
         }
     }
@@ -540,31 +435,6 @@ public struct iOSRootView: View {
                     return
                 }
                 deleteAccountError = error.localizedDescription
-            }
-        }
-    }
-
-    private func submitFallbackLoopbackURL(hostName: String) {
-        pastedForwardStatus = nil
-        pastedForwardError = nil
-        isForwardingPastedURL = true
-        let rawURL = pastedLoopbackURL
-
-        Task {
-            defer { isForwardingPastedURL = false }
-            do {
-                let response = try await coordinator.submitPastedLoopbackURL(rawURL)
-                let errText = response.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !errText.isEmpty {
-                    pastedForwardError = errText
-                } else {
-                    pastedForwardStatus = "Sent to \(hostName)."
-                    pastedLoopbackURL = ""
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                pastedForwardError = error.localizedDescription
             }
         }
     }

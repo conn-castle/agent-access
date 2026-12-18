@@ -216,6 +216,55 @@ private actor RecordedLoopbackRequests {
     #expect(forwarded[0].pathAndQuery == "/a%20b/cb?code=abc&state=1")
 }
 
+@Test func loopbackForwarderResolvesAndForwardsDiscoveredTargetsWithWildcardPath() async throws {
+    let parURL = URL(string: "https://circleci.com/oauth/authorize?request_uri=urn:example")!
+    let discovered = [LoopbackTarget(port: 49152, expectedPath: nil, host: "127.0.0.1")]
+    #expect(LoopbackForwarder.resolveTargets(for: parURL, discoveredTargets: discovered) == discovered)
+
+    // Explicit loopback redirect_uri wins over discovered targets; non-loopback redirect_uri suppresses discovered targets.
+    let explicitURL = URL(string: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fexact")!
+    #expect(
+        LoopbackForwarder.resolveTargets(for: explicitURL, discoveredTargets: discovered)
+            == [LoopbackTarget(port: 1455, expectedPath: "/exact", host: "127.0.0.1")]
+    )
+    let nonLoopbackRedirect = URL(string: "https://auth.example.com/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb")!
+    #expect(LoopbackForwarder.resolveTargets(for: nonLoopbackRedirect, discoveredTargets: discovered).isEmpty)
+
+    let recorded = RecordedLoopbackRequests()
+    let context = LoopbackForwardContext(
+        requestID: "req-par",
+        attempt: 1,
+        hostID: "host-1",
+        isLocalMacHost: false,
+        discoveredLoopbackTargets: discovered
+    ) { req in
+        await recorded.append(req)
+        var resp = Agentaccess_V1_LoopbackHTTPResponse()
+        resp.correlationID = req.correlationID
+        resp.statusCode = 200
+        resp.body = Data("OK".utf8)
+        return resp
+    }
+    let forwarder = LoopbackForwarder(target: discovered[0], context: context)
+
+    // /favicon.ico is still answered locally (204) while arbitrary callback paths forward.
+    let favicon = ParsedLoopbackHTTPRequest(
+        method: "GET", path: "/favicon.ico", pathAndQuery: "/favicon.ico",
+        hostHeader: "127.0.0.1:49152", headers: [], body: Data()
+    )
+    #expect(String(decoding: await forwarder.handleParsedRequest(favicon), as: UTF8.self).hasPrefix("HTTP/1.1 204 No Content\r\n"))
+
+    let callback = ParsedLoopbackHTTPRequest(
+        method: "GET", path: "/callback", pathAndQuery: "/callback?code=par123&state=s1",
+        hostHeader: "127.0.0.1:49152", headers: [], body: Data()
+    )
+    #expect(String(decoding: await forwarder.handleParsedRequest(callback), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+    let forwarded = await recorded.requests
+    #expect(forwarded.count == 1)
+    #expect(forwarded[0].port == 49152)
+    #expect(forwarded[0].pathAndQuery == "/callback?code=par123&state=s1")
+}
+
 @Test func loopbackForwarderBindsExactAddressFamiliesAndFailsOnLocalhostPartialCollision() async throws {
     let port = try await findFreeLoopbackPort()
     let context = LoopbackForwardContext(

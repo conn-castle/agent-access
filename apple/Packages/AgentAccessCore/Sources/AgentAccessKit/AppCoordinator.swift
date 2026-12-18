@@ -768,6 +768,7 @@ public final class AppCoordinator {
             startCmd.rows = rows
             startCmd.hostNonce = hostNonce
             startCmd.appNonce = appNonce
+            startCmd.supportsLoopbackListeners = true
 
             var startFrame = Agentaccess_V1_SessionFrame()
             startFrame.payload = .startCommand(startCmd)
@@ -984,13 +985,15 @@ public final class AppCoordinator {
         let attempt = session.attempt
         let sessionInstanceID = session.sessionInstanceID
         let hostID = session.request.hostID
+        let discoveredLoopbackTargets = session.discoveredLoopbackTargets
 
         let context = LoopbackForwardContext(
             requestID: requestID,
             attempt: attempt,
             sessionInstanceID: sessionInstanceID,
             hostID: hostID,
-            isLocalMacHost: isLocalMacHost
+            isLocalMacHost: isLocalMacHost,
+            discoveredLoopbackTargets: discoveredLoopbackTargets
         ) { [weak self] loopbackReq in
             guard let self else {
                 throw AppCoordinatorError.noActiveSession
@@ -1005,6 +1008,7 @@ public final class AppCoordinator {
             "attempt": "\(attempt)",
             "source": link.source,
             "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
+            "discovered_targets": "\(discoveredLoopbackTargets.count)",
             "is_local_mac": isLocalMacHost ? "true" : "false",
         ])
 
@@ -1293,6 +1297,7 @@ public final class AppCoordinator {
             if let authoritative = try? await relayClient.getRequest(id: requestID) {
                 guard activeSessionInstanceID == sessionInstanceID else { return }
                 if authoritative.state == .completed {
+                    activeSession?.discoveredLoopbackTargets = []
                     activeSession?.isCompleted = true
                     requests.removeAll { $0.id == requestID }
                     cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
@@ -1308,6 +1313,7 @@ public final class AppCoordinator {
                 return
             }
             guard activeSessionInstanceID == sessionInstanceID else { return }
+            activeSession?.discoveredLoopbackTargets = []
             activeSession?.isCompleted = true
             requests.removeAll { $0.id == requestID }
             cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
@@ -1486,6 +1492,7 @@ public final class AppCoordinator {
                    isTerminalState(authoritative.state) {
                     guard !Task.isCancelled, activeSessionInstanceID == sessionInstanceID else { return }
                     if authoritative.state == .completed {
+                        activeSession?.discoveredLoopbackTargets = []
                         activeSession?.isCompleted = true
                         requests.removeAll { $0.id == requestID }
                         cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: false, closeReason: "completed")
@@ -1561,6 +1568,25 @@ public final class AppCoordinator {
                 pending.timeoutTask.cancel()
                 pending.continuation.resume(returning: response)
             }
+        case .loopbackListeners(let listeners):
+            var seen: Set<LoopbackTarget> = []
+            var targets: [LoopbackTarget] = []
+            for item in listeners.targets {
+                guard item.port >= 1 && item.port <= 65535 else { continue }
+                let target = LoopbackTarget(
+                    port: UInt16(item.port),
+                    expectedPath: nil,
+                    host: item.host
+                )
+                if seen.insert(target).inserted {
+                    targets.append(target)
+                }
+            }
+            activeSession?.discoveredLoopbackTargets = targets
+            DiagnosticLog.info("session", "session_loopback_listeners", fields: [
+                "attempt": "\(activeSession?.attempt ?? 0)",
+                "count": "\(targets.count)",
+            ])
         case .commandExited(let exited):
             let durationMs = activeSession.map { Int((clock().timeIntervalSince($0.startedAt) * 1000).rounded()) } ?? 0
             let termChars = activeSession?.terminalText.count ?? 0
@@ -1579,6 +1605,7 @@ public final class AppCoordinator {
                         appendCapturedLink(url: url, source: "terminal", sessionInstanceID: sessionInstanceID)
                     }
                 }
+                activeSession?.discoveredLoopbackTargets = []
                 activeSession?.isCompleted = true
                 requests.removeAll { $0.id == requestID }
                 cleanupLiveTransport(
@@ -1625,6 +1652,7 @@ public final class AppCoordinator {
         cleanupLiveTransport(expectedSessionInstanceID: sessionInstanceID, clearSessionInstanceID: true)
         revertRequestToPending(requestID: requestID)
         if var session = activeSession, session.sessionInstanceID == sessionInstanceID {
+            session.discoveredLoopbackTargets = []
             session.failureMessage = message
             session.failedExitCode = exitCode
             session.errorMessage = nil
@@ -1768,7 +1796,7 @@ public final class AppCoordinator {
         }
     }
 
-    private func isRequestFromLocalMac(_ request: DecryptedRequest) -> Bool {
+    public func isRequestFromLocalMac(_ request: DecryptedRequest) -> Bool {
         guard platform == .macos else { return false }
         if localPairedHostIDs.contains(request.hostID) {
             return true
