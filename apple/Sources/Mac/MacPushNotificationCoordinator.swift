@@ -2,17 +2,34 @@ import AgentAccessKit
 import AppKit
 import UserNotifications
 
+struct DeliveredMacNotification: Sendable, Equatable {
+    let identifier: String
+    let collapseID: String?
+}
+
 @MainActor
 protocol MacNotificationCenter: AnyObject {
     var delegate: UNUserNotificationCenterDelegate? { get set }
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
+    func deliveredMacNotifications() async -> [DeliveredMacNotification]
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
     func removeAllDeliveredNotifications()
 }
 
-extension UNUserNotificationCenter: MacNotificationCenter {}
+extension UNUserNotificationCenter: MacNotificationCenter {
+    nonisolated func deliveredMacNotifications() async -> [DeliveredMacNotification] {
+        await deliveredNotifications().map { notification in
+            DeliveredMacNotification(
+                identifier: notification.request.identifier,
+                collapseID: notification.request.content.userInfo[MacPushNotificationCoordinator.collapseIDKey] as? String
+            )
+        }
+    }
+}
 
 @MainActor
 final class MacPushNotificationCoordinator: NSObject {
+    nonisolated static let collapseIDKey = "collapse_id"
     private let center: MacNotificationCenter
     private let registerForRemoteNotifications: () -> Void
     private let coordinator: AppCoordinator
@@ -102,38 +119,62 @@ final class MacPushNotificationCoordinator: NSObject {
 
     func didReceiveRemoteNotification(userInfo: [String: Any]) async {
         guard let aps = userInfo["aps"] as? [String: Any],
-              aps["content-available"] as? Int == 1, aps["alert"] == nil else { return }
+              (aps["content-available"] as? NSNumber)?.intValue == 1,
+              aps["alert"] == nil else { return }
+        let collapseID = (userInfo[Self.collapseIDKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         DiagnosticLog.info("mac.push", "apns_silent_clear_received")
-        center.removeAllDeliveredNotifications()
-        await refreshCoordinatorRequests()
+        let reconciled = await refreshCoordinatorRequests()
+        if let collapseID, !collapseID.isEmpty {
+            await removeDeliveredNotifications(matchingCollapseID: collapseID)
+        }
+        if reconciled && coordinator.pendingCount == 0 {
+            center.removeAllDeliveredNotifications()
+        }
     }
 
-    func handleNotificationTap() async {
+    func handleNotificationTap(collapseID: String? = nil) async {
         DiagnosticLog.info("mac.push", "apns_notification_tap")
-        await refreshCoordinatorRequests()
-        center.removeAllDeliveredNotifications()
+        let reconciled = await refreshCoordinatorRequests()
+        if reconciled {
+            center.removeAllDeliveredNotifications()
+        } else if let collapseID = collapseID?.trimmingCharacters(in: .whitespacesAndNewlines), !collapseID.isEmpty {
+            await removeDeliveredNotifications(matchingCollapseID: collapseID)
+        }
         surfacePendingRequests()
     }
 
     func handleForegroundNotification() async -> UNNotificationPresentationOptions {
         DiagnosticLog.info("mac.push", "apns_notification_foreground_suppressed")
-        await refreshCoordinatorRequests()
+        _ = await refreshCoordinatorRequests()
         return []
     }
 
-    private func refreshCoordinatorRequests() async {
+    private func removeDeliveredNotifications(matchingCollapseID collapseID: String) async {
+        let matchingIDs = await center.deliveredMacNotifications()
+            .filter { $0.collapseID == collapseID }
+            .map(\.identifier)
+        if !matchingIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+        }
+    }
+
+    @discardableResult
+    private func refreshCoordinatorRequests() async -> Bool {
         await awaitInitialRestore()
-        guard coordinator.isSignedIn else { return }
+        guard coordinator.isSignedIn else { return false }
         if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
             await coordinator.retryAccountKeySync()
-            return
+            return coordinator.accountKeyReady && !coordinator.accountKeySyncPending && coordinator.lastError == nil
         }
         do {
             try await coordinator.refreshRequests()
+            return true
         } catch is CancellationError {
-            return
+            return false
         } catch {
             coordinator.lastError = error.localizedDescription
+            return false
         }
     }
 }
@@ -150,6 +191,7 @@ extension MacPushNotificationCoordinator: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        await handleNotificationTap()
+        let collapseID = response.notification.request.content.userInfo[Self.collapseIDKey] as? String
+        await handleNotificationTap(collapseID: collapseID)
     }
 }

@@ -2887,6 +2887,68 @@ func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
 			}
 		})
 	}
+
+	// Mac-only account: when the only APNs device is a connected Mac, escalation
+	// defers instead of marking MobileEscalated so a later disconnect or WSMAC
+	// expiry still delivers the offline fallback alert.
+	for _, tc := range []struct {
+		name           string
+		status         pb.MacPresenceStatus
+		dropDisconnect bool
+	}{
+		{"unlocked_disconnects_after_escalate", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED, false},
+		{"locked_disconnects_later", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, false},
+		{"locked_wsmac_expires_without_disconnect", pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, store, clk, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+			handler := srv.Handler()
+			ctx := context.Background()
+			if code := doProto(t, handler, http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
+				t.Fatalf("revoke ios status %d", code)
+			}
+			if code := doProto(t, handler, http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "only-mac"}, nil); code != http.StatusNoContent {
+				t.Fatalf("put mac token status %d", code)
+			}
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			conn := connectMacWS(t, ts.URL, macToken, tc.status)
+			defer conn.CloseNow()
+
+			id := testReqID(935)
+			if code := doProto(t, handler, http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}, nil); code != http.StatusCreated {
+				t.Fatalf("create status %d", code)
+			}
+			if tc.status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				_, _ = readSocketFrame(t, conn, 3*time.Second)
+				clk.Advance(6 * time.Minute)
+				srv.FireDueTimers(ctx)
+			}
+			if pushes, _ := notif.counts(); pushes != 0 {
+				t.Fatalf("expected 0 pushes while only Mac is connected, got %d", pushes)
+			}
+			if meta, err := store.GetRequestMeta(ctx, id); err != nil || meta.MobileEscalated {
+				t.Fatalf("expected MobileEscalated=false while Mac is excluded, got meta=%+v err=%v", meta, err)
+			}
+
+			if tc.dropDisconnect {
+				clk.Advance(wsConnTTL)
+				srv.FireDueTimers(ctx)
+			} else {
+				_ = conn.Close(websocket.StatusNormalClosure, "updater")
+				waitUntil(t, 2*time.Second, "mac disconnect delivers fallback alert", func() bool {
+					pushes, _ := notif.counts()
+					return pushes == 1
+				})
+			}
+			if pushes, _ := notif.counts(); pushes != 1 {
+				t.Fatalf("expected fallback push after Mac went offline, got %d", pushes)
+			}
+			if meta, err := store.GetRequestMeta(ctx, id); err != nil || !meta.MobileEscalated {
+				t.Fatalf("expected MobileEscalated=true after fallback push, got meta=%+v err=%v", meta, err)
+			}
+		})
+	}
 }
 
 func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testing.T) {

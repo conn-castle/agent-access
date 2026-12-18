@@ -1285,13 +1285,23 @@ struct MacLoopbackHandlerTests {
 private final class MockMacNotificationCenter: MacNotificationCenter {
     weak var delegate: UNUserNotificationCenterDelegate?
     var requestedOptions: UNAuthorizationOptions = []
+    var delivered: [DeliveredMacNotification] = []
+    var removedIdentifiers: [[String]] = []
     var removeDeliveredCalls = 0
 
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
         requestedOptions = options
         return false
     }
-    func removeAllDeliveredNotifications() { removeDeliveredCalls += 1 }
+    func deliveredMacNotifications() async -> [DeliveredMacNotification] { delivered }
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        removedIdentifiers.append(identifiers)
+        delivered.removeAll { identifiers.contains($0.identifier) }
+    }
+    func removeAllDeliveredNotifications() {
+        removeDeliveredCalls += 1
+        delivered.removeAll()
+    }
 }
 
 @MainActor
@@ -1348,11 +1358,27 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
     #expect((await push.handleForegroundNotification()).isEmpty)
     #expect(coordinator.requests.map(\.id) == [sample.id])
     await push.didReceiveRemoteNotification(userInfo: ["aps": ["alert": "Agent Access"]])
-    #expect(center.removeDeliveredCalls == 0)
-    restoredRequests = []
+    #expect(center.removeDeliveredCalls == 0 && center.removedIdentifiers.isEmpty)
+
+    // Clearing request A while request B is still pending removes only A's notification.
+    center.delivered = [
+        DeliveredMacNotification(identifier: "notif-a", collapseID: "cid-a"),
+        DeliveredMacNotification(identifier: "notif-b", collapseID: "cid-b"),
+    ]
+    await push.didReceiveRemoteNotification(userInfo: ["aps": ["content-available": 1], "collapse_id": "cid-a"])
+    #expect(center.removedIdentifiers == [["notif-a"]] && center.removeDeliveredCalls == 0)
+    #expect(center.delivered == [DeliveredMacNotification(identifier: "notif-b", collapseID: "cid-b")])
+
+    // A clear without collapse_id does not erase delivered alerts while another request is pending.
     await push.didReceiveRemoteNotification(userInfo: ["aps": ["content-available": 1]])
-    #expect(center.removeDeliveredCalls == 1 && surfaced.isEmpty)
-    #expect(coordinator.requests.isEmpty)
+    #expect(center.removeDeliveredCalls == 0 && center.delivered.count == 1)
+
+    // Once reconciliation confirms zero pending requests, remaining alerts are cleared.
+    restoredRequests = []
+    await push.didReceiveRemoteNotification(userInfo: ["aps": ["content-available": 1], "collapse_id": "cid-b"])
+    #expect(center.removedIdentifiers == [["notif-a"], ["notif-b"]] && center.removeDeliveredCalls == 1)
+    #expect(coordinator.requests.isEmpty && center.delivered.isEmpty && surfaced.isEmpty)
+
     restoredRequests = pending
     await push.handleNotificationTap()
     #expect(surfaced == [sample.id] && center.removeDeliveredCalls == 2)
