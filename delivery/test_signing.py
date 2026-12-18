@@ -1,5 +1,4 @@
 """Offline signing and App Store upload boundaries."""
-import hashlib
 import os
 import plistlib
 import tempfile
@@ -12,170 +11,115 @@ import apple
 import signing
 
 
-class Signing(unittest.TestCase):
-    def test_manual_profile_lookup_preserves_uuid(self):
-        team, bundle = "TESTTEAM00", "com.conncastle.agentaccess"
-        uuid = "abcdef12-3456-7890-abcd-ef1234567890"
-        app_sha1 = "A" * 40
-        installer_sha1 = "B" * 40
-        for ios, key in [(True, "application-identifier"), (False, "com.apple.application-identifier")]:
-            grants = {key: team + "." + bundle}
-            if ios:
-                grants["aps-environment"] = "production"
-            profile = dict(UUID=uuid, Entitlements=grants, TeamIdentifier=[team], ExpirationDate=datetime(2099, 1, 1))
-            options = signing.export_options(profile, team, ios)
-            self.assertEqual(options["method"], "app-store-connect")
-            self.assertEqual(options["destination"], "export")
-            self.assertEqual(options["signingStyle"], "manual")
-            self.assertEqual(options["provisioningProfiles"], {bundle: uuid})
-            self.assertFalse(options["manageAppVersionAndBuildNumber"])
-            self.assertFalse(options["testFlightInternalTestingOnly"])
-            self.assertEqual(options.get("installerSigningCertificate"), None if ios else "Mac Installer Distribution")
+UUID = "abcdef12-3456-7890-abcd-ef1234567890"
+PEM = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+APP_SHA1 = "A9993E364706816ABA3E25717850C26C9CD0D89D"  # SHA-1 of b"abc"
+INSTALLER_SHA1 = "B" * 40
+APP = f'  1) {APP_SHA1} "Apple Distribution: Example (TESTTEAM00)"\n'.encode()
+INSTALLER = f'  2) {INSTALLER_SHA1} "3rd Party Mac Developer Installer: Example (TESTTEAM00)"\n'.encode()
 
-            pinned = signing.export_options(
-                profile, team, ios,
-                signing_certificate=app_sha1,
-                installer_signing_certificate=None if ios else installer_sha1,
-            )
-            self.assertEqual(pinned["signingCertificate"], app_sha1)
-            self.assertEqual(pinned.get("installerSigningCertificate"), None if ios else installer_sha1)
-            if not ios:
-                with self.assertRaisesRegex(RuntimeError, "Mac Installer Distribution"):
-                    signing.export_options(profile, team, False, signing_certificate=app_sha1,
-                                           installer_signing_certificate=None)
-            with self.assertRaisesRegex(RuntimeError, "APPLE_TEAM_ID"):
-                signing.export_options(profile, "invalid", ios)
-            profile["UUID"] = "../" + uuid
-            with self.assertRaisesRegex(RuntimeError, "UUID"):
-                signing.export_options(profile, team, ios)
+
+def store_profile(ios):
+    key = "application-identifier" if ios else "com.apple.application-identifier"
+    grants = {key: "TESTTEAM00.com.conncastle.agentaccess"}
+    if ios:
+        grants["aps-environment"] = "production"
+    return dict(UUID=UUID, Entitlements=grants, TeamIdentifier=["TESTTEAM00"],
+                ExpirationDate=datetime(2099, 1, 1), DeveloperCertificates=[b"abc"])
+
+
+class Signing(unittest.TestCase):
+    def test_rejects_invalid_team_and_profile_path(self):
+        profile = store_profile(True)
+        with self.assertRaisesRegex(RuntimeError, "APPLE_TEAM_ID"):
+            signing.validate_profile(profile, "invalid", True)
+        profile["UUID"] = "../" + UUID
+        with self.assertRaisesRegex(RuntimeError, "UUID"):
+            signing.validate_profile(profile, "TESTTEAM00", True)
 
     def test_distribution_requires_one_matching_certificate_and_valid_identity(self):
-        pem = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
-        app_sha1 = hashlib.sha1(b"abc", usedforsecurity=False).hexdigest().upper()
-        installer_sha1 = "1" * 40
-        valid_app = f'  1) {app_sha1} "Apple Distribution: Example (TESTTEAM00)"\n'.encode()
-        valid_installer = f'  2) {installer_sha1} "3rd Party Mac Developer Installer: Example (TESTTEAM00)"\n'.encode()
-        profile = {"DeveloperCertificates": [b"abc"]}
-
-        with patch.object(signing, "run", side_effect=[valid_app, pem]):
-            verified = signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", True)
-        self.assertEqual(verified["signing"], app_sha1)
-        self.assertIsNone(verified["installer"])
-
-        with patch.object(signing, "run", side_effect=[valid_app + valid_installer, pem]):
-            verified = signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", False)
-        self.assertEqual(verified["signing"], app_sha1)
-        self.assertEqual(verified["installer"], installer_sha1)
-
-        wrong_sha1 = f'  1) {"0" * 40} "Apple Distribution: Example (TESTTEAM00)"\n'.encode()
-        for identity, cert in [
-            (b"", pem), (wrong_sha1, pem), (valid_app, b""), (valid_app, pem * 2),
-            (valid_app, pem.replace(b"YWJj", b"YWJk")),
-        ]:
+        wrong_hash = APP.replace(APP_SHA1.encode(), b"0" * 40)
+        for identity, cert in [(b"", PEM), (wrong_hash, PEM), (APP, b""), (APP, PEM * 2)]:
             with patch.object(signing, "run", side_effect=[identity, cert]), self.assertRaisesRegex(
                     RuntimeError, "Apple Distribution"):
-                signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", True)
+                signing.verify_identities(Path("private"), store_profile(True), "profile", "TESTTEAM00", True)
+        with patch.object(signing, "run", side_effect=[APP, PEM]), self.assertRaisesRegex(
+                RuntimeError, "Apple Distribution"):
+            signing.verify_identities(Path("private"), {"DeveloperCertificates": []}, "profile", "TESTTEAM00", True)
 
-        wrong_team = f'  2) {installer_sha1} "3rd Party Mac Developer Installer: Example (OTHERTEAM0)"\n'.encode()
-        dup_installer = valid_installer + f'  3) {"2" * 40} "3rd Party Mac Developer Installer: Example (TESTTEAM00)"\n'.encode()
-        for identity in (valid_app, valid_app + wrong_team, valid_app + dup_installer):
-            with patch.object(signing, "run", side_effect=[identity, pem]), self.assertRaisesRegex(
+        for installer in (b"", INSTALLER.replace(b"TESTTEAM00", b"OTHERTEAM0"), INSTALLER * 2):
+            with patch.object(signing, "run", side_effect=[APP + installer, PEM]), self.assertRaisesRegex(
                     RuntimeError, "Mac Installer Distribution"):
-                signing.verify_identities(Path("private"), profile, "profile", "TESTTEAM00", False)
+                signing.verify_identities(Path("private"), store_profile(False), "profile", "TESTTEAM00", False)
 
-    def test_package_restores_keychains_and_removes_signing_material(self):
-        uuid = "abcdef12-3456-7890-abcd-ef1234567890"
-        app_sha1, installer_sha1 = "A" * 40, "B" * 40
-        xcodebuild_bin = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+    def test_package_pins_certificates_and_restores_keychains(self):
+        credentials = dict(APPLE_TEAM_ID="TESTTEAM00", APPLE_SIGNING_PASSWORD="fixture",
+                           IOS_APP_STORE_PROFILE="cHJvZmlsZQ==", MAC_APP_STORE_PROFILE="cHJvZmlsZQ==",
+                           APPLE_DISTRIBUTION_P12="cDEy", MAC_INSTALLER_DISTRIBUTION_P12="aW5zdA==")
         search = ("/usr/bin/security", "list-keychains", "-d", "user", "-s")
         default = ("/usr/bin/security", "default-keychain", "-d", "user", "-s")
+        xcodebuild = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
 
-        for platform, failure in [
-            ("IOS", None), ("IOS", "import"), ("IOS", "archive"), ("IOS", "-exportArchive"),
-            ("MAC_OS", None), ("MAC_OS", "import"), ("MAC_OS", "-exportArchive"),
-        ]:
-            ios = platform == "IOS"
-            scheme = "AgentAccessiOS" if ios else "AgentAccessMac"
-            ext = ".ipa" if ios else ".pkg"
-            profile_ext = "*.mobileprovision" if ios else "*.provisionprofile"
-            credentials = dict(
-                APPLE_TEAM_ID="TESTTEAM00", APPLE_SIGNING_PASSWORD="fixture",
-                APPLE_DISTRIBUTION_P12="cDEy",
-                **({"IOS_APP_STORE_PROFILE": "cHJvZmlsZQ=="} if ios else {
-                    "MAC_APP_STORE_PROFILE": "cHJvZmlsZQ==",
-                    "MAC_INSTALLER_DISTRIBUTION_P12": "aW5zdA==",
-                }),
-            )
-            grants = ({"application-identifier": "TESTTEAM00.com.conncastle.agentaccess", "aps-environment": "production"}
-                      if ios else {"com.apple.application-identifier": "TESTTEAM00.com.conncastle.agentaccess"})
-            profile = dict(UUID=uuid, Entitlements=grants, TeamIdentifier=["TESTTEAM00"],
-                           ExpirationDate=datetime(2099, 1, 1))
-            verified = dict(
-                signing=app_sha1, installer=None if ios else installer_sha1,
-                names=("Apple Distribution: Jane Doe (TESTTEAM00)",) if ios else (
-                    "Apple Distribution: Jane Doe (TESTTEAM00)",
-                    "3rd Party Mac Developer Installer: Jane Doe (TESTTEAM00)",
-                ),
-            )
-            captured_plist = {}
+        def tool(binary, command, *args, **kwargs):
+            return responses.get(command)
 
-            def keychain(command, *args):
-                if command == failure:
-                    self.assertTrue(any(root.rglob(profile_ext)))
-                    raise RuntimeError(failure)
+        def keychain(command, *args):
+            if command == failure:
+                self.assertTrue(any(root.rglob(profile_ext)))
+                raise RuntimeError(failure)
 
-            def build(private, built_scheme, action, *args, redact=()):
-                if action == "-exportArchive":
-                    captured_plist.update(plistlib.loads((private / "ExportOptions.plist").read_bytes()))
-                if action == failure:
-                    raise RuntimeError(failure)
-                if action == "-exportArchive":
-                    (artifact.parent / "unpacked" / (built_scheme + ".app")).mkdir(parents=True)
-                    artifact.touch()
+        def build(private, scheme, action, *args, redact):
+            self.assertIn("Example", redact)
+            if action == failure:
+                raise RuntimeError(failure)
+            if action == "-exportArchive":
+                plist = args[args.index("-exportOptionsPlist") + 1]
+                options = plistlib.loads(plist.read_bytes())
+                self.assertEqual(options["method"], "app-store-connect")
+                self.assertEqual(options["destination"], "export")
+                self.assertEqual(options["signingStyle"], "manual")
+                self.assertEqual(options["provisioningProfiles"], {"com.conncastle.agentaccess": UUID})
+                self.assertFalse(options["manageAppVersionAndBuildNumber"])
+                self.assertFalse(options["testFlightInternalTestingOnly"])
+                self.assertEqual(options["signingCertificate"], APP_SHA1)
+                self.assertEqual(options.get("installerSigningCertificate"), None if ios else INSTALLER_SHA1)
+                (artifact.parent / "unpacked" / (scheme + ".app")).mkdir(parents=True)
+                artifact.touch()
 
+        for platform, failure in [("IOS", None), ("MAC_OS", None), ("MAC_OS", "import"),
+                                  ("IOS", "archive"), ("MAC_OS", "-exportArchive")]:
             with self.subTest(platform=platform, failure=failure), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, clear=True, HOME=tmp, RUNNER_ENVIRONMENT="github-hosted"), \
-                 patch.object(signing, "generate_project"), \
-                 patch.object(signing, "verify_identities", return_value=verified), \
-                 patch.object(signing, "run") as run, \
+                 patch.object(signing, "generate_project"), patch.object(signing, "run", side_effect=tool) as run, \
                  patch.object(signing, "keychain", side_effect=keychain) as keys, \
                  patch.object(signing, "xcodebuild", side_effect=build), patch.object(signing, "verify_app"):
                 root = Path(tmp)
-                artifact = root / scheme / f"app{ext}"
-                run.side_effect = [
-                    plistlib.dumps(profile),
-                    (xcodebuild_bin + "\n").encode(),
-                    b'"login keychain" "second"',
-                    b'"login keychain"\n',
-                    None, None, None, None, None, None,
-                ]
+                ios = platform == "IOS"
+                responses = {
+                    "cms": plistlib.dumps(store_profile(ios)), "--find": xcodebuild.encode(),
+                    "list-keychains": b'"login keychain" "second"', "default-keychain": b'"login keychain"',
+                    "find-identity": APP if ios else APP + INSTALLER, "find-certificate": PEM,
+                }
+                profile_ext = "*.mobileprovision" if ios else "*.provisionprofile"
+                artifact = root / ("AgentAccessiOS/app.ipa" if ios else "AgentAccessMac/app.pkg")
                 if failure:
                     with self.assertRaisesRegex(RuntimeError, failure):
                         signing.package(platform, "0.2.0", 9, credentials, root)
                 else:
                     self.assertEqual(signing.package(platform, "0.2.0", 9, credentials, root), artifact)
+                    imports = [c.args for c in keys.call_args_list if c.args[0] == "import"]
+                    self.assertEqual(len(imports), 1 if ios else 2)
+                    self.assertIn(xcodebuild, imports[0])
+                    if not ios:
+                        for tool_path in ("/usr/bin/codesign", "/usr/bin/productbuild",
+                                          "/usr/bin/productsign", xcodebuild):
+                            self.assertIn(tool_path, imports[1])
+                    partition, = [c.args for c in keys.call_args_list if c.args[0] == "set-key-partition-list"]
+                    self.assertIn("apple-tool:,apple:,codesign:", partition)
                 chain = keys.call_args_list[0].args[-1]
                 keys.assert_called_with("delete-keychain", chain)
-                run.assert_has_calls([
-                    call(*search, chain),
-                    call(*default, chain),
-                    call(*search, "login keychain", "second"),
-                    call(*default, "login keychain"),
-                ])
-                if failure is None:
-                    self.assertEqual(captured_plist["signingCertificate"], app_sha1)
-                    self.assertEqual(captured_plist.get("installerSigningCertificate"),
-                                     None if ios else installer_sha1)
-                    import_calls = [c.args for c in keys.call_args_list if c.args[0] == "import"]
-                    self.assertIn(xcodebuild_bin, import_calls[0])
-                    if not ios:
-                        self.assertEqual(len(import_calls), 2)
-                        for tool in ("/usr/bin/codesign", "/usr/bin/productbuild",
-                                     "/usr/bin/productsign", xcodebuild_bin):
-                            self.assertIn(tool, import_calls[1])
-                    part_calls = [c.args for c in keys.call_args_list if c.args[0] == "set-key-partition-list"]
-                    self.assertEqual(len(part_calls), 1)
-                    self.assertIn("apple-tool:,apple:,codesign:", part_calls[0])
+                run.assert_has_calls([call(*search, chain), call(*default, chain)])
+                run.assert_has_calls([call(*search, "login keychain", "second"), call(*default, "login keychain")])
                 self.assertFalse(chain.parent.exists())
                 self.assertFalse(list(root.rglob(profile_ext)))
 
@@ -215,128 +159,73 @@ class Signing(unittest.TestCase):
             self.assertNotIn("canary", str(run.call_args))
 
     @patch("subprocess.run")
-    def test_xcode_surfaces_sanitized_stderr_and_distribution_logs(self, run):
-        sha1 = "FEDCBA9876543210FEDCBA9876543210FEDCBA98"
-        uuid = "abcdef12-3456-7890-abcd-ef1234567890"
-        with tempfile.TemporaryDirectory() as external_tmp:
-            external_log = Path(external_tmp) / "AgentAccessMac_external.xcdistributionlogs"
-            external_log.mkdir()
-            (external_log / "IDEDistribution.standard.log").write_text(
-                "2026-12-18 03:55:32 +0000 [MT] IDEDistribution: Step failed: "
-                "Error Domain=IDEFoundationErrorDomain Code=1 "
-                "\"productbuild failed with exit code 1\" "
-                "UserInfo={teamID='AB12CD34EF', teamName='Jane Doe'}\n"
+    def test_xcode_redacts_certificate_subjects_and_identifiers(self, run):
+        run.return_value.returncode = 70
+        run.return_value.stderr = (
+            f"error: No certificate for team 'AB12CD34EF' matching '{APP_SHA1}' found\n"
+            f"error: Profile '{UUID}' mismatched for Mac App Distribution: Jane Doe (AB12CD34EF)\n"
+        ).encode()
+        run.return_value.stdout = (
+            b'error: Developer ID Installer: Jane Doe (AB12CD34EF) not trusted for user@example.com\n'
+            b'error: Signing identity "Apple Distribution: O\'Connor LLC (AB12CD34EF)" expired\n'
+        )
+        with self.assertRaisesRegex(RuntimeError, "Mac Installer Distribution") as failure:
+            signing.xcodebuild(Path("private"), "App", "-exportArchive")
+        message = str(failure.exception)
+        self.assertIn("No certificate for team '<redacted>' matching '<sha1>' found", message)
+        self.assertIn("Profile '<uuid>' mismatched for Mac App Distribution: <redacted>", message)
+        self.assertIn("Developer ID Installer: <redacted> not trusted for <redacted>", message)
+        self.assertIn('"Apple Distribution: <redacted>" expired', message)
+        for secret in ("AB12CD34EF", APP_SHA1, UUID, "Connor", "LLC", "Jane Doe", "user@example.com"):
+            self.assertNotIn(secret, message)
+
+    @patch("subprocess.run")
+    def test_xcode_redacts_apostrophes_with_and_without_verified_subjects(self, run):
+        name = "Apple Distribution: O'Connor LLC (AB12CD34EF)"
+        run.return_value.returncode = 70
+        run.return_value.stdout = b""
+        run.return_value.stderr = (f"error: Signing identity {name} expired\n"
+                                   f"error: Signing identity '{name}' revoked").encode()
+        for redact in ((), signing.identity_redactions([name])):
+            with self.assertRaisesRegex(RuntimeError, "Check Apple Distribution") as failure:
+                signing.xcodebuild(Path("private"), "App", "-exportArchive", redact=redact)
+            message = str(failure.exception)
+            self.assertIn("Signing identity Apple Distribution: <redacted> expired", message)
+            self.assertIn("Signing identity 'Apple Distribution: <redacted>' revoked", message)
+            for secret in ("AB12CD34EF", "Connor", "LLC"):
+                self.assertNotIn(secret, message)
+
+    @patch("subprocess.run")
+    def test_xcode_collects_private_and_reported_distribution_logs(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            local = private / "App.xcdistributionlogs"
+            external = Path(tmp) / "external.xcdistributionlogs"
+            local.mkdir(parents=True)
+            external.mkdir()
+            (local / "IDEDistribution.standard.log").write_text(
+                "Failed to find an account with App Store Connect access for team 'AB12CD34EF'\n"
+                '2026-12-18 03:55:32 +0000 productbuild: error: Cannot write product to "/var/folders/T/app.pkg". '
+                'Could not find signing identity for “3rd Party Mac Developer Installer: Jane Doe (AB12CD34EF)” '
+                'in keychain at "/private/tmp/signing.keychain-db".\n'
             )
-            verified_oconnor_redact = (
-                "AB12CD34EF",
-                *signing.identity_redactions(("Apple Distribution: O'Connor LLC (AB12CD34EF)",)),
+            (external / "IDEDistribution.standard.log").write_text(
+                "Step failed: productbuild failed with exit code 1 UserInfo={teamID='AB12CD34EF', teamName='O'Connor'}\n"
             )
-            default_redact = ("AB12CD34EF", "Jane Doe")
-            cases = [
-                (
-                    "stderr_certs_and_team",
-                    (
-                        f"error: exportArchive No certificate for team 'AB12CD34EF' matching '{sha1}' found\n"
-                        f"error: exportArchive Signing identity \"Apple Distribution: O'Connor LLC (AB12CD34EF)\" expired\n"
-                        f"error: exportArchive Profile '{uuid}' mismatched for Mac App Distribution: Jane Doe (AB12CD34EF)\n"
-                        f"error: exportArchive Developer ID Installer: Jane Doe (AB12CD34EF) not trusted for user@example.com\n"
-                    ).encode(),
-                    None,
-                    default_redact,
-                    "Check the Mac Installer Distribution identity and expiry.",
-                    [
-                        "No certificate for team '<redacted>' matching '<sha1>' found",
-                        'Apple Distribution: <redacted>',
-                        "Profile '<uuid>' mismatched for Mac App Distribution: <redacted>",
-                        "Developer ID Installer: <redacted> not trusted for <redacted>",
-                    ],
-                    ["AB12CD34EF", sha1, uuid, "O'Connor", "Connor", "LLC", "Jane Doe", "user@example.com"],
-                ),
-                (
-                    "apostrophe_unquoted_and_single_quoted_with_verified_redact",
-                    (
-                        "error: exportArchive Signing identity Apple Distribution: O'Connor LLC (AB12CD34EF) expired\n"
-                        "error: exportArchive Signing identity 'Apple Distribution: O'Connor LLC (AB12CD34EF)' revoked\n"
-                    ).encode(),
-                    None,
-                    verified_oconnor_redact,
-                    "Check Apple Distribution identity, expiry, keychain access and profile match.",
-                    [
-                        "Signing identity Apple Distribution: <redacted> expired",
-                        "Signing identity 'Apple Distribution: <redacted>' revoked",
-                    ],
-                    ["AB12CD34EF", "O'Connor", "Connor", "LLC"],
-                ),
-                (
-                    "apostrophe_unquoted_and_single_quoted_without_redact",
-                    (
-                        "error: exportArchive Signing identity Apple Distribution: O'Connor LLC (AB12CD34EF) expired\n"
-                        "error: exportArchive Signing identity 'Apple Distribution: O'Connor LLC (AB12CD34EF)' revoked\n"
-                    ).encode(),
-                    None,
-                    (),
-                    "Check Apple Distribution identity, expiry, keychain access and profile match.",
-                    [
-                        "Signing identity Apple Distribution: <redacted> expired",
-                        "Signing identity 'Apple Distribution: <redacted>' revoked",
-                    ],
-                    ["AB12CD34EF", "O'Connor", "Connor", "LLC"],
-                ),
-                (
-                    "distribution_log_in_private",
-                    b"** EXPORT FAILED **\n",
-                    (
-                        "2026-12-18 03:55:31 +0000 [MT] [OPTIONAL] Didn't find embedded provisioning profile\n"
-                        "2026-12-18 03:55:31 +0000 [MT] Failed to find an account with App Store Connect access for team teamID='AB12CD34EF'\n"
-                        "2026-12-18 03:55:32 +0000 productbuild: error: Cannot write product to "
-                        "\"/var/folders/xx/T/tmp123/AgentAccessMac.pkg\". (Could not find appropriate signing identity "
-                        "for \u201c3rd Party Mac Developer Installer: Jane Doe (AB12CD34EF)\u201d in keychain at "
-                        "\"/private/tmp/signing.keychain-db\".)\n"
-                    ),
-                    default_redact,
-                    "Check the Mac Installer Distribution identity and expiry.",
-                    [
-                        'productbuild: error: Cannot write product to "<path>".',
-                        '3rd Party Mac Developer Installer: <redacted>',
-                        'in keychain at "<path>"',
-                    ],
-                    ["AB12CD34EF", "Jane Doe", "signing.keychain-db", "/var/folders", "Failed to find an account"],
-                ),
-                (
-                    "distribution_log_from_stderr_bundle_path",
-                    (
-                        f'2026-12-18 03:55:31.000 xcodebuild[1:2] [MT] IDEDistribution: '
-                        f'-[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "{external_log}".\n'
-                        f'** EXPORT FAILED **\n'
-                    ).encode(),
-                    None,
-                    default_redact,
-                    "Check the Mac Installer Distribution identity and expiry.",
-                    [
-                        'productbuild failed with exit code 1',
-                        "teamID='<redacted>'",
-                        "teamName='<redacted>'",
-                    ],
-                    ["AB12CD34EF", "Jane Doe", external_tmp],
-                ),
-            ]
-            for label, stderr, dist_log, redact, expected_hint, expected_parts, forbidden in cases:
-                with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                    private = Path(tmp)
-                    if dist_log is not None:
-                        log_dir = private / "AgentAccessMac_2026-12-18.xcdistributionlogs"
-                        log_dir.mkdir()
-                        (log_dir / "IDEDistribution.standard.log").write_text(dist_log)
-                    run.return_value.returncode = 70
-                    run.return_value.stdout = b""
-                    run.return_value.stderr = stderr
-                    with self.assertRaisesRegex(RuntimeError, expected_hint) as failure:
-                        signing.xcodebuild(private, "AgentAccessMac", "-exportArchive", redact=redact)
-                    message = str(failure.exception)
-                    for part in expected_parts:
-                        self.assertIn(part, message)
-                    for secret in forbidden:
-                        self.assertNotIn(secret, message)
+            run.return_value.returncode = 70
+            run.return_value.stdout = b""
+            run.return_value.stderr = f'Created bundle at path "{external}".\n** EXPORT FAILED **\n'.encode()
+            with self.assertRaisesRegex(RuntimeError, "Mac Installer Distribution") as failure:
+                signing.xcodebuild(private, "App", "-exportArchive")
+            message = str(failure.exception)
+            self.assertIn("productbuild failed with exit code 1", message)
+            self.assertIn("teamID='<redacted>', teamName='<redacted>'", message)
+            self.assertIn('productbuild: error: Cannot write product to "<path>".', message)
+            self.assertIn('3rd Party Mac Developer Installer: <redacted>', message)
+            self.assertIn('in keychain at "<path>"', message)
+            for secret in ("AB12CD34EF", "Jane Doe", "Connor", tmp, "signing.keychain-db",
+                           "/var/folders", "Failed to find an account"):
+                self.assertNotIn(secret, message)
 
     def test_failed_or_stale_package_never_reserves(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp), \

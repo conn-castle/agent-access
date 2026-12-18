@@ -28,9 +28,7 @@ CERT_PREFIXES = (
     "iPhone Developer",
     "Mac Developer",
 )
-SAFE_SELECTORS = frozenset(CERT_PREFIXES)
-CERT_PREFIX_GROUP = "|".join(re.escape(prefix) for prefix in CERT_PREFIXES)
-IDENTITY_LINE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*$')
+IDENTITY_LINE = re.compile(r'\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*')
 DIST_LOG_PATH = re.compile(r'Created bundle at path "([^"]+\.xcdistributionlogs)"')
 TIMESTAMP_PREFIX = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[+-]\d{4})?\s+(?:xcodebuild\[\d+:\d+\]\s+)?"
@@ -47,50 +45,41 @@ DIST_LOG_NOISE = re.compile(
     r"\[OPTIONAL\]|Failed to find an account with App Store Connect access|"
     r"Starting export with options:|Running step:|^\s*Chain \(|</?IDEDistributionContext\b"
 )
-CERT_CN_PREFIX = re.compile(rf"^((?:{CERT_PREFIX_GROUP}):)\s*")
-CERT_CN_QUOTED = re.compile(
-    rf'(?:"((?:{CERT_PREFIX_GROUP}):)\s*[^"\r\n]+"|'
-    rf"'((?:{CERT_PREFIX_GROUP}):)\s*(?:[^'\r\n]|'(?=[A-Za-z0-9]))+'|"
-    rf'\u201c((?:{CERT_PREFIX_GROUP}):)\s*[^\u201d\r\n]+\u201d|'
-    rf'\u2018((?:{CERT_PREFIX_GROUP}):)\s*(?:[^\u2019\r\n]|\u2019(?=[A-Za-z0-9]))+\u2019)'
-)
-CERT_CN_TEAM = re.compile(
-    rf'(({CERT_PREFIX_GROUP}):)\s*(?:[^"\'\u201d\u2019;\r\n]|[\'\u2019](?=[A-Za-z0-9]))*?\((?:[A-Z0-9]{{10}}|<redacted>)\)'
-)
-CERT_CN_UNQUOTED = re.compile(
-    rf'(({CERT_PREFIX_GROUP}):)(?!\s*<redacted>)\s*(?:[^"\'\u201d\u2019;\r\n]|[\'\u2019](?=[A-Za-z0-9]))+'
-)
+
+
+def quoted_value(prefix):
+    # A single quote inside a name like O'Connor is not the closing delimiter.
+    return (rf'(?:"{prefix}[^"]*"|“{prefix}[^”]*”|'
+            rf"'{prefix}(?:[^']|'(?=[A-Za-z0-9]))*'|‘{prefix}(?:[^’]|’(?=[A-Za-z0-9]))*’)")
+
+
+CERT_PREFIX = "(?:" + "|".join(CERT_PREFIXES) + "):"
+CERT_CN_QUOTED = re.compile(quoted_value(CERT_PREFIX))
+SUBJECT_CHAR = r'(?:[^"\'”’;]|[\'’](?=[A-Za-z0-9]))'
+CERT_CN_TEAM = re.compile(rf'({CERT_PREFIX}){SUBJECT_CHAR}*?\((?:[A-Z0-9]{{10}}|<redacted>)\)')
+CERT_CN_UNQUOTED = re.compile(rf'({CERT_PREFIX})(?!\s*<redacted>){SUBJECT_CHAR}+')
 UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 SHA1_RE = re.compile(r"\b[0-9a-f]{40}\b", re.I)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PATH_START = r"(?:~|/(?:Users|private|var|tmp|Library))/"
-QUOTED_PATH_RE = re.compile(
-    rf'(?:"{PATH_START}[^"\r\n]+"|'
-    rf"'{PATH_START}(?:[^'\r\n]|'(?=[A-Za-z0-9]))+'|"
-    rf'\u201c{PATH_START}[^\u201d\r\n]+\u201d|'
-    rf'\u2018{PATH_START}(?:[^\u2019\r\n]|\u2019(?=[A-Za-z0-9]))+\u2019)'
-)
-UNQUOTED_PATH_RE = re.compile(rf'{PATH_START}(?:[^\s"\'\u201d\u2019),;>]|[\'\u2019](?=[A-Za-z0-9]))+')
+QUOTED_PATH_RE = re.compile(quoted_value(PATH_START))
+UNQUOTED_PATH_RE = re.compile(rf'{PATH_START}(?:[^\s"\'”’),;>]|[\'’](?=[A-Za-z0-9]))+')
 SENSITIVE_FILE_RE = re.compile(
-    r'[^\s"\'\u201c\u2018\u201d\u2019),;>]+\.(?:keychain-db|keychain|p12|mobileprovision|provisionprofile|xcdistributionlogs)',
+    r'[^\s"\'“‘”’),;>]+\.(?:keychain-db|keychain|p12|mobileprovision|provisionprofile|xcdistributionlogs)',
     re.I,
 )
+QUOTED_VALUE = quoted_value("")
 SENSITIVE_KV_RE = re.compile(
-    r'(["\']?\b(?:teamid|team_id|teamname|team_name|development_team|organization(?:alunit)?|'
+    r'(["\']?\b(?:team_?id|team_?name|development_team|organization(?:alunit)?|'
     r'commonname|serialnumber|signer|subject)\b["\']?\s*[:=]\s*)'
-    r'(?:(["\'\u201c\u2018])([^"\'\u201d\u2019\r\n]*)(["\'\u201d\u2019])|([^\s,;})]+))',
-    re.I,
+    rf'({QUOTED_VALUE}|[^\s,;}})]+)', re.I,
 )
-TEAM_PROSE_RE = re.compile(
-    r'((?i:\bteam(?:\s+id)?\s+))(?:(["\'\u201c\u2018])([^"\'\u201d\u2019\r\n]+)(["\'\u201d\u2019])|([A-Z0-9]{10})\b)'
-)
+TEAM_PROSE_RE = re.compile(rf'((?i:\bteam(?:\s+id)?\s+))({QUOTED_VALUE}|[A-Z0-9]{{10}}\b)')
 PAREN_TEAM_RE = re.compile(r"\([A-Z0-9]{10}\)")
 QUOTED_IDENTITY_RE = re.compile(
-    r'(\b(?:installer\s+signing\s+certificate|signing\s+certificate|signing\s+identity|'
-    r'certificate|identity|provisioning\s+profile)(?:\s+for\s+team\s+["\']?<redacted>["\']?)?\s+'
+    r'(\b(?:certificate|identity|provisioning\s+profile)(?:\s+for\s+team\s+["\']?<redacted>["\']?)?\s+'
     r'(?:for\s+|matching\s+|named\s+)?)'
-    r'(["\'\u201c\u2018])([^"\'\u201d\u2019\r\n]+)(["\'\u201d\u2019])',
-    re.I,
+    rf'({QUOTED_VALUE})', re.I,
 )
 SECRET_ENV_KEYS = (
     "APPLE_SIGNING_PASSWORD", "APPLE_TEAM_ID", "GH_TOKEN", "ASC_PRIVATE_KEY", "ASC_KEY_ID", "ASC_ISSUER_ID",
@@ -146,23 +135,9 @@ def validate_profile(profile, team, ios):
             or (ios and grants.get("aps-environment") != "production")):
         raise RuntimeError("Check App Store profile identity, expiry and capabilities")
     uuid = profile["UUID"]
-    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid, re.I):
+    if not UUID_RE.fullmatch(uuid):
         raise RuntimeError("Invalid App Store profile UUID")
     return uuid
-
-
-def export_options(profile, team, ios, signing_certificate="Apple Distribution",
-                   installer_signing_certificate="Mac Installer Distribution"):
-    uuid = validate_profile(profile, team, ios)
-    options = dict(method="app-store-connect", destination="export", teamID=team,
-                   signingStyle="manual", signingCertificate=signing_certificate,
-                   provisioningProfiles={BUNDLE: uuid}, manageAppVersionAndBuildNumber=False,
-                   testFlightInternalTestingOnly=False)
-    if not ios:
-        if not installer_signing_certificate:
-            raise RuntimeError("Missing Mac Installer Distribution signing certificate")
-        options["installerSigningCertificate"] = installer_signing_certificate
-    return options
 
 
 def generate_project(private, scheme, options):
@@ -182,29 +157,19 @@ def generate_project(private, scheme, options):
     run(generator, "generate", "--spec", spec, "--project-root", "apple", "--project", "apple")
 
 
-def sanitize_diagnostic(text, redact=(), private=None):
-    cleaned = QUOTED_PATH_RE.sub(lambda m: f"{m.group(0)[0]}<path>{m.group(0)[-1]}", text)
+def sanitize_diagnostic(text, redact, private):
+    cleaned = QUOTED_PATH_RE.sub(lambda m: m[0][0] + "<path>" + m[0][-1], text)
     cleaned = UNQUOTED_PATH_RE.sub("<path>", cleaned)
-    if private is not None:
-        private_path = Path(private)
-        if private_path.is_absolute():
-            cleaned = re.sub(re.escape(str(private_path)) + r'[^\s"\'\u201d\u2019),;>]*', "<path>", cleaned)
+    if private.is_absolute():
+        cleaned = re.sub(re.escape(str(private)) + r'[^\s"\'”’),;>]*', "<path>", cleaned)
     cleaned = SENSITIVE_FILE_RE.sub("<path>", cleaned)
 
-    secrets_to_hide = {str(item) for item in redact if item}
-    for key in SECRET_ENV_KEYS:
-        value = os.environ.get(key)
-        if value:
-            secrets_to_hide.add(value)
-    for item in sorted(secrets_to_hide, key=len, reverse=True):
-        prefix = CERT_CN_PREFIX.match(item)
-        replacement = f"{prefix.group(1)} <redacted>" if prefix else "<redacted>"
-        cleaned = cleaned.replace(item, replacement)
+    # Replace known subjects before parsing certificate names in the log.
+    for item in redact:
+        prefix = re.match(CERT_PREFIX, item)
+        cleaned = cleaned.replace(item, prefix[0] + " <redacted>" if prefix else "<redacted>")
 
-    cleaned = CERT_CN_QUOTED.sub(
-        lambda m: f"{m.group(0)[0]}{next(g for g in m.groups() if g)} <redacted>{m.group(0)[-1]}",
-        cleaned,
-    )
+    cleaned = CERT_CN_QUOTED.sub(lambda m: m[0].partition(":")[0] + ": <redacted>" + m[0][-1], cleaned)
     cleaned = CERT_CN_TEAM.sub(r"\1 <redacted>", cleaned)
     cleaned = CERT_CN_UNQUOTED.sub(r"\1 <redacted>", cleaned)
 
@@ -212,89 +177,62 @@ def sanitize_diagnostic(text, redact=(), private=None):
     cleaned = SHA1_RE.sub("<sha1>", cleaned)
     cleaned = EMAIL_RE.sub("<redacted>", cleaned)
 
-    def redact_kv(match):
-        prefix, open_q, quoted, close_q, bare = match.groups()
-        value = quoted if open_q else bare
-        if value in ("", "(null)", "null", "<redacted>", "<uuid>", "<sha1>", "<path>"):
-            return match.group(0)
-        return f"{prefix}{open_q}<redacted>{close_q}" if open_q else f"{prefix}<redacted>"
+    def redact_field(match):
+        prefix, value = match.groups()
+        quoted = value[0] in "\"'“‘" and value[-1] in "\"'”’"
+        content = value[1:-1] if quoted else value
+        if match.re is QUOTED_IDENTITY_RE and content.removesuffix(": <redacted>") in CERT_PREFIXES:
+            return match[0]
+        if content in ("", "(null)", "null", "<redacted>", "<uuid>", "<sha1>", "<path>"):
+            return match[0]
+        return prefix + (value[0] + "<redacted>" + value[-1] if quoted else "<redacted>")
 
-    def redact_team_prose(match):
-        prefix, open_q, _, close_q, _ = match.groups()
-        return f"{prefix}{open_q}<redacted>{close_q}" if open_q else f"{prefix}<redacted>"
-
-    def redact_identity_quote(match):
-        prefix, open_q, value, close_q = match.groups()
-        if (value in SAFE_SELECTORS
-                or value in ("<redacted>", "<sha1>", "<uuid>", "<path>")
-                or value.endswith(": <redacted>")):
-            return match.group(0)
-        return f"{prefix}{open_q}<redacted>{close_q}"
-
-    cleaned = SENSITIVE_KV_RE.sub(redact_kv, cleaned)
-    cleaned = TEAM_PROSE_RE.sub(redact_team_prose, cleaned)
+    cleaned = SENSITIVE_KV_RE.sub(redact_field, cleaned)
+    cleaned = TEAM_PROSE_RE.sub(redact_field, cleaned)
     cleaned = PAREN_TEAM_RE.sub("(<redacted>)", cleaned)
-    cleaned = QUOTED_IDENTITY_RE.sub(redact_identity_quote, cleaned)
+    cleaned = QUOTED_IDENTITY_RE.sub(redact_field, cleaned)
     return " ".join(cleaned.split())
 
 
-def distribution_log_lines(private, action, combined):
-    if action != "-exportArchive":
-        return []
-    candidates = [Path(found) for found in DIST_LOG_PATH.findall(combined)]
-    if private.is_dir():
-        candidates.extend(sorted(private.glob("*.xcdistributionlogs")))
-    seen, extracted = set(), []
-    for log_dir in candidates:
-        key = str(log_dir)
-        if key in seen or not log_dir.is_dir():
-            continue
-        seen.add(key)
+def diagnostic_lines(text):
+    for raw in text.splitlines():
+        line = TIMESTAMP_PREFIX.sub("", raw).strip()
+        if line and not BANNER_LINE.match(line):
+            yield line
+
+
+def distribution_log_lines(private, output):
+    candidates = [Path(found) for found in DIST_LOG_PATH.findall(output)]
+    candidates.extend(sorted(private.glob("*.xcdistributionlogs")))
+    for directory in dict.fromkeys(candidates):
         for name in ("IDEDistribution.critical.log", "IDEDistribution.standard.log"):
-            log_file = log_dir / name
-            if not log_file.is_file():
+            log = directory / name
+            if not log.is_file():
                 continue
-            for raw_line in log_file.read_text(errors="replace").splitlines():
-                line = TIMESTAMP_PREFIX.sub("", raw_line).strip()
-                if not line or BANNER_LINE.match(line) or DIST_LOG_NOISE.search(line):
-                    continue
-                if ERROR_LINE.search(line):
-                    extracted.append(line)
-    return extracted
+            for line in diagnostic_lines(log.read_text(errors="replace")):
+                if not DIST_LOG_NOISE.search(line) and ERROR_LINE.search(line):
+                    yield line
 
 
-def extract_diagnostics(private, action, stdout_text, stderr_text, redact=()):
-    combined = "\n".join(part for part in (stderr_text, stdout_text) if part)
-    dist_lines = distribution_log_lines(Path(private), action, combined)
+def diagnostic_summary(private, stderr, stdout, dist_lines, redact):
+    def messages(text):
+        return [line for line in diagnostic_lines(text) if "Created bundle at path " not in line
+                and not line.startswith(("--- xcodebuild: WARNING:", "note:"))]
 
-    def normalize(text):
-        lines = []
-        for raw_line in text.splitlines():
-            line = TIMESTAMP_PREFIX.sub("", raw_line).strip()
-            if (not line or BANNER_LINE.match(line) or "Created bundle at path " in line
-                    or line.startswith("--- xcodebuild: WARNING:") or line.startswith("note:")):
-                continue
-            lines.append(line)
-        return lines
-
-    stderr_lines, stdout_lines = normalize(stderr_text), normalize(stdout_text)
-    selected = [line for line in (*stderr_lines, *stdout_lines) if ERROR_LINE.search(line)]
+    errors, output = messages(stderr), messages(stdout)
+    selected = [line for line in errors + output if ERROR_LINE.search(line)]
     selected.extend(dist_lines)
-    if not selected:
-        selected = (stderr_lines or stdout_lines)[-3:]
-
-    sanitized, seen = [], set()
-    for line in selected:
-        clean = sanitize_diagnostic(line, redact=redact, private=private)
-        if clean and clean not in seen:
-            seen.add(clean)
+    secrets = set(redact) | {os.environ.get(key) for key in SECRET_ENV_KEYS}
+    terms = sorted(filter(None, secrets), key=len, reverse=True)
+    sanitized = []
+    for line in selected or (errors or output)[-3:]:
+        clean = sanitize_diagnostic(line, terms, private)
+        if clean and clean not in sanitized:
             sanitized.append(clean)
-        if len(sanitized) >= 5:
+        if len(sanitized) == 5:
             break
     summary = " | ".join(sanitized)
-    if len(summary) > 500:
-        summary = summary[:497].rstrip() + "..."
-    return dist_lines, summary
+    return summary[:497].rstrip() + "..." if len(summary) > 500 else summary
 
 
 def xcodebuild(private, scheme, action, *args, redact=()):
@@ -302,10 +240,12 @@ def xcodebuild(private, scheme, action, *args, redact=()):
     result = subprocess.run(["xcodebuild", "-quiet", action, *args], cwd="apple",
                             env=dict(tool_env(), TMPDIR=str(private)), capture_output=True)
     if result.returncode:
-        stderr_text = result.stderr.decode("utf-8", errors="replace")
-        stdout_text = result.stdout.decode("utf-8", errors="replace")
-        dist_lines, summary = extract_diagnostics(private, action, stdout_text, stderr_text, redact=redact)
-        detail = "\n".join([stderr_text, stdout_text, *dist_lines]).lower()
+        stderr = result.stderr.decode(errors="replace")
+        stdout = result.stdout.decode(errors="replace")
+        output = stderr + "\n" + stdout
+        dist_lines = list(distribution_log_lines(private, output)) if action == "-exportArchive" else []
+        summary = diagnostic_summary(private, stderr, stdout, dist_lines, redact)
+        detail = "\n".join([output, *dist_lines]).lower()
         if "entitlement" in detail or "capability" in detail:
             hint = "Compare the release entitlements with the App Store profile capabilities."
         elif "installer" in detail or "productbuild" in detail or "productsign" in detail:
@@ -323,43 +263,38 @@ def xcodebuild(private, scheme, action, *args, redact=()):
 
 
 def identity_redactions(names):
-    terms = []
+    terms = list(names)
     for name in names:
-        terms.append(name)
-        _, sep, rest = name.partition(": ")
-        if sep:
-            subject = re.sub(r"\s*\([A-Z0-9]{10}\)\s*$", "", rest).strip()
-            if len(subject) >= 3:
-                terms.append(subject)
+        subject = re.sub(r"\([A-Z0-9]{10}\)\s*$", "", name.partition(":")[2]).strip()
+        if len(subject) >= 3:
+            terms.append(subject)
     return terms
 
 
 def verify_identities(chain, profile, profile_key, team, ios):
     # A certificate alone need not have a usable private key. Require valid
     # identities and exactly one Apple Distribution certificate in this keychain.
-    valid = []
-    for line in run("/usr/bin/security", "find-identity", "-v", chain).decode("utf-8", errors="replace").splitlines():
-        match = IDENTITY_LINE.match(line)
-        if match:
-            valid.append((match.group(1).upper(), match.group(2)))
+    output = run("/usr/bin/security", "find-identity", "-v", chain)
+    valid = [match.groups() for line in output.decode(errors="replace").splitlines()
+             if (match := IDENTITY_LINE.fullmatch(line))]
     pem = run("/usr/bin/security", "find-certificate", "-a", "-c", "Apple Distribution:", "-p", chain)
     if pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
         raise RuntimeError("Expected exactly one Apple Distribution certificate in the signing keychain")
     der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
     app_sha1 = hashlib.sha1(der, usedforsecurity=False).hexdigest().upper()
-    app = [(sha1, name) for sha1, name in valid if name.startswith("Apple Distribution:") and sha1 == app_sha1]
-    if len(app) != 1 or der not in profile["DeveloperCertificates"]:
+    names = [name for sha1, name in valid if name.startswith("Apple Distribution:") and sha1.upper() == app_sha1]
+    if len(names) != 1 or der not in profile["DeveloperCertificates"]:
         raise RuntimeError(f"No valid Apple Distribution identity matches {profile_key}")
-    names = [app[0][1]]
-    installer_sha1 = None
+    certificates = {"signingCertificate": app_sha1}
     if not ios:
-        installer = [(sha1, name) for sha1, name in valid
-                     if name.startswith("3rd Party Mac Developer Installer:") and f"({team})" in name]
-        if len(installer) != 1:
+        installers = [(sha1, name) for sha1, name in valid
+                      if name.startswith("3rd Party Mac Developer Installer:") and f"({team})" in name]
+        if len(installers) != 1:
             raise RuntimeError("Check Mac Installer Distribution identity, team and expiry")
-        installer_sha1 = installer[0][0]
-        names.append(installer[0][1])
-    return {"signing": app_sha1, "installer": installer_sha1, "names": tuple(names)}
+        sha1, name = installers[0]
+        certificates["installerSigningCertificate"] = sha1.upper()
+        names.append(name)
+    return certificates, identity_redactions(names)
 
 
 def package(platform, version, number, credentials, tmp):
@@ -370,9 +305,11 @@ def package(platform, version, number, credentials, tmp):
     archive = tmp / f"{scheme}.xcarchive"
     output = tmp / scheme
     profile_key = "IOS_APP_STORE_PROFILE" if ios else "MAC_APP_STORE_PROFILE"
-    required_p12s = ("APPLE_DISTRIBUTION_P12",) if ios else (
-        "APPLE_DISTRIBUTION_P12", "MAC_INSTALLER_DISTRIBUTION_P12")
-    for key in [profile_key, *required_p12s, "APPLE_SIGNING_PASSWORD", "APPLE_TEAM_ID"]:
+    identities = {"APPLE_DISTRIBUTION_P12": ["-T", "/usr/bin/codesign"]}
+    if not ios:
+        identities["MAC_INSTALLER_DISTRIBUTION_P12"] = [
+            "-T", "/usr/bin/codesign", "-T", "/usr/bin/productbuild", "-T", "/usr/bin/productsign"]
+    for key in [profile_key, *identities, "APPLE_SIGNING_PASSWORD", "APPLE_TEAM_ID"]:
         if not credentials[key]:
             raise RuntimeError(f"Missing apple environment secret {key}")
 
@@ -383,12 +320,6 @@ def package(platform, version, number, credentials, tmp):
     xcodebuild_bin = run("/usr/bin/xcrun", "--find", "xcodebuild").decode().strip()
     if not xcodebuild_bin:
         raise RuntimeError("Unable to locate xcodebuild binary")
-    identities = {"APPLE_DISTRIBUTION_P12": ["-T", "/usr/bin/codesign", "-T", xcodebuild_bin]}
-    if not ios:
-        identities["MAC_INSTALLER_DISTRIBUTION_P12"] = [
-            "-T", "/usr/bin/codesign", "-T", "/usr/bin/productbuild",
-            "-T", "/usr/bin/productsign", "-T", xcodebuild_bin,
-        ]
 
     profiles = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
     profiles.mkdir(parents=True, exist_ok=True)
@@ -419,20 +350,19 @@ def package(platform, version, number, credentials, tmp):
             p12.touch(mode=0o600, exist_ok=False)
             p12.write_bytes(decoded(credentials, name))
             keychain("import", p12, "-k", chain, "-f", "pkcs12", "-x",
-                     "-P", credentials["APPLE_SIGNING_PASSWORD"], *access)
+                     "-P", credentials["APPLE_SIGNING_PASSWORD"], *access, "-T", xcodebuild_bin)
             p12.unlink()
         keychain("set-key-partition-list", "-s", "-S", "apple-tool:,apple:,codesign:", "-k", password, chain)
-        verified = verify_identities(chain, profile, profile_key, team, ios)
-        options = export_options(
-            profile, team, ios,
-            signing_certificate=verified["signing"],
-            installer_signing_certificate=verified["installer"],
-        )
+        certificates, subjects = verify_identities(chain, profile, profile_key, team, ios)
+        options = dict(method="app-store-connect", destination="export", teamID=team,
+                       signingStyle="manual", provisioningProfiles={BUNDLE: uuid},
+                       manageAppVersionAndBuildNumber=False, testFlightInternalTestingOnly=False,
+                       **certificates)
         generate_project(private, scheme, options)
         plist = private / "ExportOptions.plist"
         plist.write_bytes(plistlib.dumps(options))
 
-        redact = [team, password, credentials["APPLE_SIGNING_PASSWORD"], *identity_redactions(verified["names"])]
+        redact = [team, password, credentials["APPLE_SIGNING_PASSWORD"], *subjects]
         xcodebuild(private, scheme, "archive", "-scheme", scheme, "-configuration", "Release",
                    "-destination", "generic/platform=" + destination, "-archivePath", archive,
                    "-derivedDataPath", private / "DerivedData",
