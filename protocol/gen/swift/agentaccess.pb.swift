@@ -675,6 +675,8 @@ public nonisolated struct Agentaccess_V1_StartCommand: Sendable {
 
   public var appNonce: Data = Data()
 
+  public var supportsLoopbackListeners: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -791,6 +793,34 @@ public nonisolated struct Agentaccess_V1_LoopbackHTTPResponse: Sendable {
   public init() {}
 }
 
+public nonisolated struct Agentaccess_V1_LoopbackTarget: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "127.0.0.1" or "::1"
+  public var host: String = String()
+
+  /// 1..65535
+  public var port: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Agentaccess_V1_LoopbackListeners: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var targets: [Agentaccess_V1_LoopbackTarget] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Agentaccess_V1_CommandExited: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -899,6 +929,14 @@ public nonisolated struct Agentaccess_V1_SessionFrame: Sendable {
     set {payload = .commandExited(newValue)}
   }
 
+  public var loopbackListeners: Agentaccess_V1_LoopbackListeners {
+    get {
+      if case .loopbackListeners(let v)? = payload {return v}
+      return Agentaccess_V1_LoopbackListeners()
+    }
+    set {payload = .loopbackListeners(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Payload: Equatable, Sendable {
@@ -913,6 +951,7 @@ public nonisolated struct Agentaccess_V1_SessionFrame: Sendable {
     case capturedURL(Agentaccess_V1_CapturedURL)
     case loopbackHTTPResponse(Agentaccess_V1_LoopbackHTTPResponse)
     case commandExited(Agentaccess_V1_CommandExited)
+    case loopbackListeners(Agentaccess_V1_LoopbackListeners)
 
   }
 
@@ -2332,7 +2371,7 @@ nonisolated extension Agentaccess_V1_PairingSecretPayload: SwiftProtobuf.Message
 
 nonisolated extension Agentaccess_V1_StartCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".StartCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cols\0\u{1}rows\0\u{3}host_nonce\0\u{3}app_nonce\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cols\0\u{1}rows\0\u{3}host_nonce\0\u{3}app_nonce\0\u{3}supports_loopback_listeners\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2344,6 +2383,7 @@ nonisolated extension Agentaccess_V1_StartCommand: SwiftProtobuf.Message, SwiftP
       case 2: try { try decoder.decodeSingularUInt32Field(value: &self.rows) }()
       case 3: try { try decoder.decodeSingularBytesField(value: &self.hostNonce) }()
       case 4: try { try decoder.decodeSingularBytesField(value: &self.appNonce) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.supportsLoopbackListeners) }()
       default: break
       }
     }
@@ -2362,6 +2402,9 @@ nonisolated extension Agentaccess_V1_StartCommand: SwiftProtobuf.Message, SwiftP
     if !self.appNonce.isEmpty {
       try visitor.visitSingularBytesField(value: self.appNonce, fieldNumber: 4)
     }
+    if self.supportsLoopbackListeners != false {
+      try visitor.visitSingularBoolField(value: self.supportsLoopbackListeners, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2370,6 +2413,7 @@ nonisolated extension Agentaccess_V1_StartCommand: SwiftProtobuf.Message, SwiftP
     if lhs.rows != rhs.rows {return false}
     if lhs.hostNonce != rhs.hostNonce {return false}
     if lhs.appNonce != rhs.appNonce {return false}
+    if lhs.supportsLoopbackListeners != rhs.supportsLoopbackListeners {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2650,6 +2694,71 @@ nonisolated extension Agentaccess_V1_LoopbackHTTPResponse: SwiftProtobuf.Message
   }
 }
 
+nonisolated extension Agentaccess_V1_LoopbackTarget: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LoopbackTarget"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}host\0\u{1}port\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.host) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.port) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.host.isEmpty {
+      try visitor.visitSingularStringField(value: self.host, fieldNumber: 1)
+    }
+    if self.port != 0 {
+      try visitor.visitSingularUInt32Field(value: self.port, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_LoopbackTarget, rhs: Agentaccess_V1_LoopbackTarget) -> Bool {
+    if lhs.host != rhs.host {return false}
+    if lhs.port != rhs.port {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Agentaccess_V1_LoopbackListeners: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LoopbackListeners"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}targets\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.targets) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.targets.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.targets, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Agentaccess_V1_LoopbackListeners, rhs: Agentaccess_V1_LoopbackListeners) -> Bool {
+    if lhs.targets != rhs.targets {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Agentaccess_V1_CommandExited: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CommandExited"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}exit_code\0\u{3}error_message\0")
@@ -2717,7 +2826,7 @@ nonisolated extension Agentaccess_V1_AbortAttempt: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Agentaccess_V1_SessionFrame: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SessionFrame"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}start_command\0\u{3}terminal_resize\0\u{3}stdin_input\0\u{3}loopback_http_request\0\u{3}abort_attempt\0\u{4}\u{5}terminal_output\0\u{3}captured_url\0\u{3}loopback_http_response\0\u{3}command_exited\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}start_command\0\u{3}terminal_resize\0\u{3}stdin_input\0\u{3}loopback_http_request\0\u{3}abort_attempt\0\u{4}\u{5}terminal_output\0\u{3}captured_url\0\u{3}loopback_http_response\0\u{3}command_exited\0\u{3}loopback_listeners\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2842,6 +2951,19 @@ nonisolated extension Agentaccess_V1_SessionFrame: SwiftProtobuf.Message, SwiftP
           self.payload = .commandExited(v)
         }
       }()
+      case 14: try {
+        var v: Agentaccess_V1_LoopbackListeners?
+        var hadOneofValue = false
+        if let current = self.payload {
+          hadOneofValue = true
+          if case .loopbackListeners(let m) = current {v = m; self.payload = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.payload = .loopbackListeners(v)
+        }
+      }()
       default: break
       }
     }
@@ -2888,6 +3010,10 @@ nonisolated extension Agentaccess_V1_SessionFrame: SwiftProtobuf.Message, SwiftP
     case .commandExited?: try {
       guard case .commandExited(let v)? = self.payload else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
+    }()
+    case .loopbackListeners?: try {
+      guard case .loopbackListeners(let v)? = self.payload else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
     }()
     case nil: break
     }

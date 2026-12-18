@@ -79,10 +79,22 @@ func parseLoopbackAuthority(hostHeader string) (string, uint32, error) {
 	return hLower, 80, nil
 }
 
+// loopbackDialHosts takes a validated host from parseLoopbackAuthority.
+func loopbackDialHosts(host string) []string {
+	if host == "localhost" {
+		return []string{"127.0.0.1", "::1"}
+	}
+	return []string{host}
+}
+
 // ReplayLoopbackHTTP replays a forwarded loopback OAuth callback to the
 // requesting host's local callback server (127.0.0.1 or ::1), preserving the
 // original Host header and never following redirects.
 func ReplayLoopbackHTTP(ctx context.Context, req *pb.LoopbackHTTPRequest) *pb.LoopbackHTTPResponse {
+	return replayLoopbackHTTPWithDialHosts(ctx, req, nil)
+}
+
+func replayLoopbackHTTPWithDialHosts(ctx context.Context, req *pb.LoopbackHTTPRequest, dialHosts []string) *pb.LoopbackHTTPResponse {
 	if req == nil {
 		return &pb.LoopbackHTTPResponse{ErrorMessage: "loopback request is required"}
 	}
@@ -108,29 +120,21 @@ func ReplayLoopbackHTTP(ctx context.Context, req *pb.LoopbackHTTPRequest) *pb.Lo
 	}
 
 	portStr := strconv.FormatUint(uint64(req.Port), 10)
-	var targets []string
-	switch authHost {
-	case "127.0.0.1":
-		targets = []string{net.JoinHostPort("127.0.0.1", portStr)}
-	case "::1":
-		targets = []string{net.JoinHostPort("::1", portStr)}
-	case "localhost":
-		targets = []string{
-			net.JoinHostPort("127.0.0.1", portStr),
-			net.JoinHostPort("::1", portStr),
-		}
-	default:
-		resp.ErrorMessage = fmt.Sprintf("unsupported loopback host %q", authHost)
-		return resp
+	if len(dialHosts) == 0 {
+		dialHosts = loopbackDialHosts(authHost)
 	}
-
 	var lastErr error
-	for i, target := range targets {
+	for i, host := range dialHosts {
+		if host != "127.0.0.1" && host != "::1" {
+			resp.ErrorMessage = fmt.Sprintf("unsupported loopback dial host %q", host)
+			return resp
+		}
+		target := net.JoinHostPort(host, portStr)
 		httpResp, err := doLoopbackOnce(ctx, target, req)
 		if err != nil {
 			lastErr = err
 			var opErr *net.OpError
-			if i == 0 && len(targets) > 1 && ctx.Err() == nil && errors.As(err, &opErr) && opErr.Op == "dial" {
+			if i == 0 && len(dialHosts) > 1 && ctx.Err() == nil && errors.As(err, &opErr) && opErr.Op == "dial" {
 				continue
 			}
 			break

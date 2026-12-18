@@ -1,14 +1,14 @@
 import AgentAccessProtocol
 import Foundation
 
-public struct LoopbackTarget: Equatable, Sendable {
+public struct LoopbackTarget: Equatable, Hashable, Sendable {
     public let port: UInt16
-    public let expectedPath: String
+    public let expectedPath: String?
     public let host: String
 
-    public init(port: UInt16, expectedPath: String, host: String = "127.0.0.1") {
+    public init(port: UInt16, expectedPath: String?, host: String = "127.0.0.1") {
         self.port = port
-        self.expectedPath = Self.normalizePath(expectedPath)
+        self.expectedPath = expectedPath.map(Self.normalizePath)
         self.host = host
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             .lowercased()

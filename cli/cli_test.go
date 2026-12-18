@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -929,6 +932,11 @@ func TestReplayLoopbackRejectsBadAuthorityAndMatchesDialFamily(t *testing.T) {
 	})
 }
 
+func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
+	_, err := p.Authorize(req)
+	return err
+}
+
 func TestAttemptLoopbackPolicy(t *testing.T) {
 	pol := newAttemptLoopbackPolicy()
 	if err := pol.Allows(&pb.LoopbackHTTPRequest{
@@ -1159,6 +1167,290 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 		HostHeader:    "localhost:54321",
 	}); err == nil {
 		t.Fatal("expected pasted fallback to be single-use")
+	}
+
+	t.Run("DiscoveredChildListeners", func(t *testing.T) {
+		request := func(host string, port uint32) *pb.LoopbackHTTPRequest {
+			return &pb.LoopbackHTTPRequest{
+				Method: "GET", PathAndQuery: "/callback?code=abc",
+				Port: port, HostHeader: fmt.Sprintf("%s:%d", host, port),
+			}
+		}
+
+		ineligibleURLs := []string{
+			"https://auth.example.com/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+			"https://auth.example.com/authorize?REDIRECT_URI=https%3A%2F%2Fapp.example.com%2Fcb",
+			"https://auth.example.com/authorize?redirect_uri=",
+			"https://auth.example.com/authorize?redirect_uri=%3A%2F%2Fbad",
+			"mailto:user@example.com",
+		}
+		for _, rawURL := range ineligibleURLs {
+			rejectedPol := newAttemptLoopbackPolicy()
+			rejectedPol.RecordCapturedURL(rawURL)
+			rejectedPol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+			if rejectedPol.NeedsListenerCheck() {
+				t.Fatalf("ineligible URL %q must not request discovered listener check", rawURL)
+			}
+			if err := rejectedPol.Allows(request("127.0.0.1", 49152)); err == nil {
+				t.Fatalf("ineligible URL %q must not authorize discovered child listener", rawURL)
+			}
+		}
+
+		pol := newAttemptLoopbackPolicy()
+		pol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
+		pol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+		if !pol.NeedsListenerCheck() {
+			t.Fatal("eligible opaque URL with discovered child listener must require live listener check")
+		}
+		for _, host := range []string{"127.0.0.1", "localhost"} {
+			dial, err := pol.Authorize(request(host, 49152))
+			if err != nil || !slices.Equal(dial, []string{"127.0.0.1"}) {
+				t.Fatalf("%s must dial only the child-bound IP, got %v, err=%v", host, dial, err)
+			}
+		}
+		for _, req := range []*pb.LoopbackHTTPRequest{
+			request("127.0.0.1", 9999), request("[::1]", 49152), request("evil.example", 49152),
+		} {
+			if err := pol.Allows(req); err == nil {
+				t.Fatalf("unexpectedly allowed %s", req.HostHeader)
+			}
+		}
+		pol.RecordCapturedURL("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Fexact")
+		if err := pol.Allows(request("127.0.0.1", 49152)); err == nil {
+			t.Fatal("discovery must not relax an explicit redirect path")
+		}
+	})
+}
+
+func TestChildLoopbackDiscoveryParsers(t *testing.T) {
+	pids := collectProcessTreePIDs(100, parsePSProcessTable("100 1 100\n101 100 100\n102 101 200\n103 1 100\n999 1 999\n"))
+	if fmt.Sprint(pids) != "[100 101 102 103]" {
+		t.Fatalf("unexpected tree pids: %v", pids)
+	}
+	if ppid, pgid, ok := parseProcStatPIDs("101 (my (weird) proc) S 100 100 100 0"); !ok || ppid != 100 || pgid != 100 {
+		t.Fatalf("parseProcStatPIDs failed: ppid=%d pgid=%d ok=%t", ppid, pgid, ok)
+	}
+	lsofGot := parseLsofNameOutput("p100\nf4\nn127.0.0.1:49152\nf5\nn[::1]:49153\nf6\nn*:8080\nf7\nn192.168.1.5:8080\n")
+	if len(lsofGot) != 2 || lsofGot[0] != (discoveredLoopbackTarget{host: "127.0.0.1", port: 49152}) || lsofGot[1] != (discoveredLoopbackTarget{host: "::1", port: 49153}) {
+		t.Fatalf("unexpected lsof parse: %+v", lsofGot)
+	}
+	v4Hex := fmt.Sprintf("%08X", binary.NativeEndian.Uint32([]byte{127, 0, 0, 1}))
+	v6LoHex := fmt.Sprintf("%032X", binary.NativeEndian.Uint32([]byte{0, 0, 0, 1}))
+	inodes := map[uint64]struct{}{111: {}, 222: {}}
+	tcp4 := "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n" +
+		fmt.Sprintf("   0: %s:C000 00000000:0000 0A 0:0 0:0 0 501 0 111\n", v4Hex) +
+		fmt.Sprintf("   1: %s:C001 00000000:0000 01 0:0 0:0 0 501 0 111\n", v4Hex) +
+		"   2: 00000000:C002 00000000:0000 0A 0:0 0:0 0 501 0 111\n" +
+		fmt.Sprintf("   3: %s:C003 00000000:0000 0A 0:0 0:0 0 501 0 999\n", v4Hex)
+	if p4 := parseProcNetTCP(tcp4, false, inodes); len(p4) != 1 || p4[0] != (discoveredLoopbackTarget{host: "127.0.0.1", port: 0xC000}) {
+		t.Fatalf("unexpected /proc/net/tcp parse: %+v", p4)
+	}
+	tcp6 := "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n" +
+		fmt.Sprintf("   0: %s:C005 00000000000000000000000000000000:0000 0A 0:0 0:0 0 501 0 222\n", v6LoHex)
+	if p6 := parseProcNetTCP(tcp6, true, inodes); len(p6) != 1 || p6[0] != (discoveredLoopbackTarget{host: "::1", port: 0xC005}) {
+		t.Fatalf("unexpected /proc/net/tcp6 parse: %+v", p6)
+	}
+}
+
+func TestInspectionFailureWithdrawsDiscoveredListenersWithoutFallback(t *testing.T) {
+	orig := discoverChildLoopbackListenersFn
+	defer func() { discoverChildLoopbackListenersFn = orig }()
+	var failInspection atomic.Bool
+	discoverChildLoopbackListenersFn = func(context.Context, int) ([]discoveredLoopbackTarget, error) {
+		if failInspection.Load() {
+			return nil, errors.New("socket inspection failed")
+		}
+		return []discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}}, nil
+	}
+
+	pol := newAttemptLoopbackPolicy()
+	pol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w := startChildLoopbackWatcher(ctx, os.Getpid(), pol.SetDiscoveredListeners)
+	defer w.Stop()
+
+	req := &pb.LoopbackHTTPRequest{Port: 49152, Method: "GET", PathAndQuery: "/callback", HostHeader: "127.0.0.1:49152"}
+	if err := w.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pol.Allows(req); err != nil {
+		t.Fatal(err)
+	}
+	failInspection.Store(true)
+	if err := w.Refresh(ctx); err == nil {
+		t.Fatal("expected inspection failure")
+	}
+	if err := pol.Allows(req); err == nil {
+		t.Fatal("inspection failure must withdraw stale targets without enabling paste fallback")
+	}
+}
+
+func TestLoopbackDiscoveryHelperProcess(t *testing.T) {
+	if os.Getenv("AGENT_ACCESS_TEST_CHILD_LISTENER") != "1" {
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "CHILD_OK")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	fmt.Println("https://circleci.com/oauth/authorize?request_uri=urn:example")
+	reader := bufio.NewReader(os.Stdin)
+	_, _ = reader.ReadString('\n')
+	_ = srv.Close()
+	fmt.Println("closed")
+	_, _ = reader.ReadString('\n')
+}
+
+func TestChildLoopbackDiscoveryRejectsPortTakeoverBeforeNextPoll(t *testing.T) {
+	origInterval := loopbackDiscoveryPollInterval
+	loopbackDiscoveryPollInterval = time.Minute
+	defer func() { loopbackDiscoveryPollInterval = origInterval }()
+	t.Setenv("AGENT_ACCESS_TEST_CHILD_LISTENER", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The relay listener belongs to the parent and must never be advertised.
+	const reqID = "req_0123456789abcdef0123456789abcde9"
+	joined := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _ := acceptTestHostSession(t, w, r, reqID)
+		joined <- conn
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	hs, err := dialAndJoinHostSession(ctx, client, reqID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hs.closeNormal()
+	conn := <-joined
+	hostKey := make([]byte, e2ee.KeySize)
+	appNonce := make([]byte, protocol.SessionNonceSize)
+	_, _ = rand.Read(hostKey)
+	_, _ = rand.Read(appNonce)
+	appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hs.hostNonce, appNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var highest uint32
+		var nextGen atomic.Uint64
+		nextGen.Store(1)
+		_, _, _ = serveHostConnection(ctx, hs, &nextGen, nil, hostKey, reqID,
+			[]string{exe, "-test.run=^TestLoopbackDiscoveryHelperProcess$"}, &highest, 0, 0)
+	}()
+	defer func() {
+		cancel()
+		_ = conn.CloseNow()
+		<-done
+	}()
+
+	send := func(sf *pb.SessionFrame) {
+		t.Helper()
+		wf, err := appCipher.Seal(sf, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeSocketFrame(ctx, conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdin := func(line string) {
+		send(&pb.SessionFrame{Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte(line)}}})
+	}
+	var port uint32
+	callback := func(id string) {
+		send(&pb.SessionFrame{Payload: &pb.SessionFrame_LoopbackHttpRequest{
+			LoopbackHttpRequest: &pb.LoopbackHTTPRequest{
+				CorrelationId: id, Method: "GET", PathAndQuery: "/callback?code=" + id,
+				Port: port, HostHeader: fmt.Sprintf("127.0.0.1:%d", port),
+			},
+		}})
+	}
+	send(&pb.SessionFrame{Payload: &pb.SessionFrame_StartCommand{StartCommand: &pb.StartCommand{
+		Cols: 80, Rows: 24, HostNonce: hs.hostNonce, AppNonce: appNonce, SupportsLoopbackListeners: true,
+	}}})
+
+	var output strings.Builder
+	var takeover *http.Server
+	var revoked, rejected bool
+	for {
+		frame, err := readTestRelaySocketFrame(ctx, conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.GetWireFrame() == nil {
+			continue
+		}
+		sf, err := appCipher.Open(frame.GetWireFrame())
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch p := sf.Payload.(type) {
+		case *pb.SessionFrame_LoopbackListeners:
+			targets := p.LoopbackListeners.Targets
+			if takeover != nil && len(targets) == 0 {
+				revoked = true
+			} else if len(targets) == 1 && targets[0].Host == "127.0.0.1" {
+				port = targets[0].Port
+			} else {
+				t.Fatalf("unexpected listeners: %v", targets)
+			}
+		case *pb.SessionFrame_CapturedUrl:
+			if port == 0 {
+				t.Fatal("expected child listener before captured URL")
+			}
+			callback("child")
+		case *pb.SessionFrame_LoopbackHttpResponse:
+			resp := p.LoopbackHttpResponse
+			switch resp.CorrelationId {
+			case "child":
+				if resp.StatusCode != 200 || string(resp.Body) != "CHILD_OK" {
+					t.Fatalf("unexpected child response: %v", resp)
+				}
+				stdin("close\n")
+			case "takeover":
+				if resp.ErrorMessage == "" || resp.StatusCode != 0 {
+					t.Fatalf("expected takeover rejection, got %v", resp)
+				}
+				rejected = true
+				stdin("exit\n")
+			}
+		case *pb.SessionFrame_TerminalOutput:
+			output.Write(p.TerminalOutput.Data)
+			if takeover != nil || !strings.Contains(output.String(), "closed") {
+				continue
+			}
+			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			takeover = &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("unrelated listener received a callback")
+			})}
+			defer takeover.Close()
+			go func() { _ = takeover.Serve(ln) }()
+			callback("takeover")
+		case *pb.SessionFrame_CommandExited:
+			if !revoked || !rejected {
+				t.Fatalf("expected revocation and rejection, got revoked=%t rejected=%t", revoked, rejected)
+			}
+			return
+		}
 	}
 }
 

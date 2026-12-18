@@ -645,6 +645,8 @@ type attemptLoopbackPolicy struct {
 	mu                     sync.Mutex
 	capturedCount          int
 	allowedTargets         map[loopbackTarget]struct{}
+	discoveredTargets      []discoveredLoopbackTarget
+	sawChildListener       bool
 	pastedFallbackEligible bool
 	pastedFallbackUsed     bool
 }
@@ -653,6 +655,20 @@ func newAttemptLoopbackPolicy() *attemptLoopbackPolicy {
 	return &attemptLoopbackPolicy{
 		allowedTargets: make(map[loopbackTarget]struct{}),
 	}
+}
+
+func (p *attemptLoopbackPolicy) SetDiscoveredListeners(targets []discoveredLoopbackTarget) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.discoveredTargets = targets
+	// Once a child listener has been seen, revocation must never enable paste fallback.
+	p.sawChildListener = p.sawChildListener || len(targets) > 0
+}
+
+func (p *attemptLoopbackPolicy) NeedsListenerCheck() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.pastedFallbackEligible && p.sawChildListener
 }
 
 func normalizeLoopbackPath(p string) string {
@@ -687,7 +703,14 @@ func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	vals, hasRedirectURI := q["redirect_uri"]
+	var vals []string
+	hasRedirectURI := false
+	for k, v := range q {
+		if strings.EqualFold(k, "redirect_uri") {
+			hasRedirectURI = true
+			vals = append(vals, v...)
+		}
+	}
 	if !hasRedirectURI {
 		p.pastedFallbackEligible = true
 		return false
@@ -714,44 +737,56 @@ func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) bool {
 	return true
 }
 
-func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
+func (p *attemptLoopbackPolicy) Authorize(req *pb.LoopbackHTTPRequest) ([]string, error) {
 	if req == nil {
-		return errors.New("loopback request is required")
+		return nil, errors.New("loopback request is required")
 	}
 	if !strings.HasPrefix(req.PathAndQuery, "/") {
-		return fmt.Errorf("loopback replay rejected: path_and_query must start with '/', got %q", req.PathAndQuery)
+		return nil, fmt.Errorf("loopback replay rejected: path_and_query must start with '/', got %q", req.PathAndQuery)
 	}
 	authHost, authPort, err := parseLoopbackAuthority(req.HostHeader)
 	if err != nil {
-		return fmt.Errorf("loopback replay rejected: invalid host_header: %w", err)
+		return nil, fmt.Errorf("loopback replay rejected: invalid host_header: %w", err)
 	}
 	if authPort != req.Port {
-		return fmt.Errorf("loopback replay rejected: host_header port %d does not match request port %d", authPort, req.Port)
+		return nil, fmt.Errorf("loopback replay rejected: host_header port %d does not match request port %d", authPort, req.Port)
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.capturedCount == 0 {
-		return errors.New("loopback replay rejected: no auth URL captured in active attempt")
+		return nil, errors.New("loopback replay rejected: no auth URL captured in active attempt")
 	}
 	if len(p.allowedTargets) > 0 {
 		path := requestTargetPath(req.PathAndQuery)
 		if _, ok := p.allowedTargets[loopbackTarget{host: authHost, port: req.Port, path: path}]; !ok {
-			return fmt.Errorf("loopback replay rejected: host %q port %d path %q is not bound to captured redirect_uri", authHost, req.Port, path)
+			return nil, fmt.Errorf("loopback replay rejected: host %q port %d path %q is not bound to captured redirect_uri", authHost, req.Port, path)
 		}
-		return nil
+		return nil, nil
 	}
-	if p.pastedFallbackEligible && !p.pastedFallbackUsed {
+	if !p.pastedFallbackEligible {
+		return nil, errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
+	}
+	if p.sawChildListener {
+		var dialHosts []string
+		for _, host := range loopbackDialHosts(authHost) {
+			if slices.Contains(p.discoveredTargets, discoveredLoopbackTarget{host: host, port: req.Port}) {
+				dialHosts = append(dialHosts, host)
+			}
+		}
+		if len(dialHosts) > 0 {
+			return dialHosts, nil
+		}
+		return nil, fmt.Errorf("loopback replay rejected: host %q port %d is not an active child loopback listener", authHost, req.Port)
+	}
+	if !p.pastedFallbackUsed {
 		if req.Method != "GET" && req.Method != "POST" {
-			return fmt.Errorf("loopback replay rejected: pasted fallback method %q not permitted", req.Method)
+			return nil, fmt.Errorf("loopback replay rejected: pasted fallback method %q not permitted", req.Method)
 		}
 		p.pastedFallbackUsed = true
-		return nil
+		return nil, nil
 	}
-	if p.pastedFallbackUsed {
-		return errors.New("loopback replay rejected: pasted fallback already used")
-	}
-	return errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
+	return nil, errors.New("loopback replay rejected: pasted fallback already used")
 }
 
 const maxCommandExitedRetries = 3
@@ -1510,8 +1545,29 @@ func runPTYAttempt(
 	queryResponder := newPTYQueryResponder(rows, cols)
 	lbPolicy := newAttemptLoopbackPolicy()
 
+	listenerWatcher := startChildLoopbackWatcher(attemptCtx, cmd.Process.Pid, func(targets []discoveredLoopbackTarget) {
+		lbPolicy.SetDiscoveredListeners(targets)
+		logHelperEventFields(requestID, "loopback_listeners_updated", nil,
+			fmt.Sprintf("attempt=%d", attempt),
+			fmt.Sprintf("count=%d", len(targets)),
+		)
+		if startCmd.GetSupportsLoopbackListeners() {
+			_ = sendFrame(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_LoopbackListeners{
+					LoopbackListeners: discoveredTargetsToProto(targets),
+				},
+			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+		}
+	})
+
 	emitCapturedURL := func(u, source string) {
 		hasLoopback := lbPolicy.RecordCapturedURL(u)
+		if !hasLoopback && isExternalNonLoopbackURL(u) {
+			// Advertise listeners before CapturedURL without stalling PTY output.
+			ctx, cancel := context.WithTimeout(attemptCtx, 250*time.Millisecond)
+			_ = listenerWatcher.Refresh(ctx)
+			cancel()
+		}
 		urlsCaptured.Add(1)
 		logHelperEventFields(requestID, "url_captured", nil,
 			fmt.Sprintf("attempt=%d", attempt),
@@ -1690,14 +1746,24 @@ func runPTYAttempt(
 						lbStart := time.Now()
 						var lbResp *pb.LoopbackHTTPResponse
 						rejected := false
-						if err := lbPolicy.Allows(reqCopy); err != nil {
+						var dialHosts []string
+						var allowErr error
+						if lbPolicy.NeedsListenerCheck() {
+							if verifyErr := listenerWatcher.Refresh(attemptCtx); verifyErr != nil {
+								allowErr = fmt.Errorf("loopback replay rejected: unable to verify active child loopback listener: %w", verifyErr)
+							}
+						}
+						if allowErr == nil {
+							dialHosts, allowErr = lbPolicy.Authorize(reqCopy)
+						}
+						if allowErr != nil {
 							rejected = true
 							lbResp = &pb.LoopbackHTTPResponse{
 								CorrelationId: reqCopy.CorrelationId,
-								ErrorMessage:  err.Error(),
+								ErrorMessage:  allowErr.Error(),
 							}
 						} else {
-							lbResp = ReplayLoopbackHTTP(attemptCtx, reqCopy)
+							lbResp = replayLoopbackHTTPWithDialHosts(attemptCtx, reqCopy, dialHosts)
 						}
 						loopbacksReplayed.Add(1)
 						logHelperEventFields(requestID, "loopback_replayed", nil,
@@ -1821,6 +1887,8 @@ func runPTYAttempt(
 
 	// Wait for command exit and drain PTY/shim output.
 	waitErr := cmd.Wait()
+	listenerWatcher.Stop()
+	lbPolicy.SetDiscoveredListeners(nil)
 	killTimerMu.Lock()
 	childExited = true
 	wasAborted := abortRequested

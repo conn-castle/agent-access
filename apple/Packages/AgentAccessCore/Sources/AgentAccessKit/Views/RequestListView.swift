@@ -1,12 +1,12 @@
 import SwiftUI
 
-public struct RequestListView<SessionTroubleshooting: View>: View {
+public struct RequestListView: View {
     @Bindable private var coordinator: AppCoordinator
     private let includeSnoozed: Bool
     private let scopedRequestID: String?
     private let onAddHost: (() -> Void)?
     private let onShowPaywall: (() -> Void)?
-    private let sessionTroubleshooting: (ActiveLiveSession) -> SessionTroubleshooting
+    private let forwarderError: String?
 
     public init(
         coordinator: AppCoordinator,
@@ -14,26 +14,14 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
         scopedRequestID: String? = nil,
         onAddHost: (() -> Void)? = nil,
         onShowPaywall: (() -> Void)? = nil,
-        @ViewBuilder sessionTroubleshooting: @escaping (ActiveLiveSession) -> SessionTroubleshooting = { _ in EmptyView() }
+        forwarderError: String? = nil
     ) {
         self.coordinator = coordinator
         self.includeSnoozed = includeSnoozed
         self.scopedRequestID = scopedRequestID
         self.onAddHost = onAddHost
         self.onShowPaywall = onShowPaywall
-        self.sessionTroubleshooting = sessionTroubleshooting
-    }
-
-    private var clearBrowserSessionAction: (() -> Void)? {
-        #if os(iOS)
-        return {
-            Task {
-                await coordinator.clearBrowserSession()
-            }
-        }
-        #else
-        return nil
-        #endif
+        self.forwarderError = forwarderError
     }
 
     private var visibleRequests: [DecryptedRequest] {
@@ -67,15 +55,17 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
     public var body: some View {
         Group {
             if let session = coordinator.activeSession {
+                let isLocalMacHost = coordinator.isRequestFromLocalMac(session.request)
+                let error = forwarderError ?? session.errorMessage
                 LiveSessionView(
                     session: session,
+                    isLocalMacHost: isLocalMacHost,
                     onSendStdin: { line in
                         try await coordinator.sendStdin(line)
                     },
                     onOpenLink: { link in
                         await coordinator.openCapturedLink(link)
                     },
-                    onClearBrowserSession: clearBrowserSessionAction,
                     onAbort: {
                         Task {
                             await coordinator.abortActiveSession()
@@ -103,7 +93,12 @@ public struct RequestListView<SessionTroubleshooting: View>: View {
                         coordinator.clearError()
                     },
                     troubleshootingContent: {
-                        sessionTroubleshooting(session)
+                        if SessionTroubleshootingView.shouldShow(
+                            for: session, isLocalMacHost: isLocalMacHost, hasForwarderError: error != nil
+                        ) {
+                            SessionTroubleshootingView(coordinator: coordinator, session: session, forwarderError: error)
+                                .id(session.sessionInstanceID)
+                        }
                     }
                 )
             } else {

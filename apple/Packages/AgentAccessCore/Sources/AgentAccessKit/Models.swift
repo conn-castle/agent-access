@@ -261,6 +261,7 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
     public let sessionInstanceID: UUID
     public var terminalText: String
     public var links: [CapturedLink]
+    public var discoveredLoopbackTargets: [LoopbackTarget]
     public let isTestSession: Bool
     public let startedAt: Date
     public var ttlSeconds: UInt32?
@@ -280,6 +281,7 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
         sessionInstanceID: UUID = UUID(),
         terminalText: String = "",
         links: [CapturedLink] = [],
+        discoveredLoopbackTargets: [LoopbackTarget] = [],
         isTestSession: Bool = false,
         startedAt: Date = Date(),
         ttlSeconds: UInt32? = nil,
@@ -294,6 +296,7 @@ public struct ActiveLiveSession: Identifiable, Equatable, Sendable {
         self.sessionInstanceID = sessionInstanceID
         self.terminalText = terminalText
         self.links = links
+        self.discoveredLoopbackTargets = discoveredLoopbackTargets
         self.isTestSession = isTestSession
         self.startedAt = startedAt
         let resolvedTTL = ttlSeconds ?? request.ttlSeconds
@@ -312,6 +315,7 @@ public struct LoopbackForwardContext: Sendable {
     public let sessionInstanceID: UUID
     public let hostID: String
     public let isLocalMacHost: Bool
+    public let discoveredLoopbackTargets: [LoopbackTarget]
     public let forwardRequest: @Sendable (Agentaccess_V1_LoopbackHTTPRequest) async throws -> Agentaccess_V1_LoopbackHTTPResponse
 
     public init(
@@ -320,6 +324,7 @@ public struct LoopbackForwardContext: Sendable {
         sessionInstanceID: UUID = UUID(),
         hostID: String,
         isLocalMacHost: Bool,
+        discoveredLoopbackTargets: [LoopbackTarget] = [],
         forwardRequest: @escaping @Sendable (Agentaccess_V1_LoopbackHTTPRequest) async throws -> Agentaccess_V1_LoopbackHTTPResponse
     ) {
         self.requestID = requestID
@@ -327,13 +332,19 @@ public struct LoopbackForwardContext: Sendable {
         self.sessionInstanceID = sessionInstanceID
         self.hostID = hostID
         self.isLocalMacHost = isLocalMacHost
+        self.discoveredLoopbackTargets = discoveredLoopbackTargets
         self.forwardRequest = forwardRequest
     }
 }
 
 public protocol LoopbackSessionHandling: Sendable {
     func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws
+    func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws
     func clearBrowserSession() async throws
+}
+
+public extension LoopbackSessionHandling {
+    func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws {}
 }
 
 public struct DefaultLoopbackSessionHandler: LoopbackSessionHandling {
@@ -357,6 +368,14 @@ public enum URLUtilities {
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
+    }
+
+    public static func hasRedirectURIQueryParameter(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems else {
+            return false
+        }
+        return queryItems.contains { $0.name.lowercased() == "redirect_uri" }
     }
 
     public static func extractLoopbackRedirectURI(from url: URL) -> URL? {
