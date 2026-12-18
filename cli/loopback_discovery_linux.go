@@ -74,19 +74,15 @@ func discoverChildLoopbackListeners(ctx context.Context, rootPID int) ([]discove
 	var found []discoveredLoopbackTarget
 	// Always read /proc/self/net/tcp{,6} so only child sockets in the helper's
 	// own network namespace (the namespace ReplayLoopbackHTTP dials) qualify.
-	readNetTable := func(name string, ipv6 bool) error {
-		data, readErr := os.ReadFile("/proc/self/net/" + name)
-		if readErr != nil {
-			return readErr
+	for _, name := range []string{"tcp", "tcp6"} {
+		data, err := os.ReadFile("/proc/self/net/" + name)
+		if name == "tcp6" && os.IsNotExist(err) {
+			continue
 		}
-		found = append(found, parseProcNetTCP(string(data), ipv6, ownedInodes)...)
-		return nil
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, parseProcNetTCP(string(data), name == "tcp6", ownedInodes)...)
 	}
-	if err := readNetTable("tcp", false); err != nil {
-		return nil, err
-	}
-	if err := readNetTable("tcp6", true); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	return normalizeDiscoveredTargets(found), nil
+	return found, nil
 }

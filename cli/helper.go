@@ -642,38 +642,33 @@ type loopbackTarget struct {
 }
 
 type attemptLoopbackPolicy struct {
-	mu                        sync.Mutex
-	capturedCount             int
-	allowedTargets            map[loopbackTarget]struct{}
-	discoveredTargets         map[discoveredLoopbackTarget]struct{}
-	observedDiscoveredTargets bool
-	pastedFallbackEligible    bool
-	pastedFallbackUsed        bool
+	mu                     sync.Mutex
+	capturedCount          int
+	allowedTargets         map[loopbackTarget]struct{}
+	discoveredTargets      []discoveredLoopbackTarget
+	sawChildListener       bool
+	pastedFallbackEligible bool
+	pastedFallbackUsed     bool
 }
 
 func newAttemptLoopbackPolicy() *attemptLoopbackPolicy {
 	return &attemptLoopbackPolicy{
-		allowedTargets:    make(map[loopbackTarget]struct{}),
-		discoveredTargets: make(map[discoveredLoopbackTarget]struct{}),
+		allowedTargets: make(map[loopbackTarget]struct{}),
 	}
 }
 
 func (p *attemptLoopbackPolicy) SetDiscoveredListeners(targets []discoveredLoopbackTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	clear(p.discoveredTargets)
-	for _, t := range targets {
-		if (t.host == "127.0.0.1" || t.host == "::1") && t.port >= 1 && t.port <= 65535 {
-			p.discoveredTargets[t] = struct{}{}
-			p.observedDiscoveredTargets = true
-		}
-	}
+	p.discoveredTargets = targets
+	// Once a child listener has been seen, revocation must never enable paste fallback.
+	p.sawChildListener = p.sawChildListener || len(targets) > 0
 }
 
-func (p *attemptLoopbackPolicy) NeedsLiveDiscoveredVerification() bool {
+func (p *attemptLoopbackPolicy) NeedsListenerCheck() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.observedDiscoveredTargets
+	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.sawChildListener
 }
 
 func normalizeLoopbackPath(p string) string {
@@ -735,11 +730,6 @@ func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) bool {
 	return true
 }
 
-func (p *attemptLoopbackPolicy) Allows(req *pb.LoopbackHTTPRequest) error {
-	_, err := p.Authorize(req)
-	return err
-}
-
 func (p *attemptLoopbackPolicy) Authorize(req *pb.LoopbackHTTPRequest) ([]string, error) {
 	if req == nil {
 		return nil, errors.New("loopback request is required")
@@ -767,23 +757,15 @@ func (p *attemptLoopbackPolicy) Authorize(req *pb.LoopbackHTTPRequest) ([]string
 		}
 		return nil, nil
 	}
-	if p.observedDiscoveredTargets {
-		switch authHost {
-		case "127.0.0.1", "::1":
-			if _, ok := p.discoveredTargets[discoveredLoopbackTarget{host: authHost, port: req.Port}]; ok {
-				return []string{authHost}, nil
+	if p.sawChildListener {
+		var dialHosts []string
+		for _, host := range loopbackDialHosts(authHost) {
+			if slices.Contains(p.discoveredTargets, discoveredLoopbackTarget{host: host, port: req.Port}) {
+				dialHosts = append(dialHosts, host)
 			}
-		case "localhost":
-			var dialHosts []string
-			if _, ok := p.discoveredTargets[discoveredLoopbackTarget{host: "127.0.0.1", port: req.Port}]; ok {
-				dialHosts = append(dialHosts, "127.0.0.1")
-			}
-			if _, ok := p.discoveredTargets[discoveredLoopbackTarget{host: "::1", port: req.Port}]; ok {
-				dialHosts = append(dialHosts, "::1")
-			}
-			if len(dialHosts) > 0 {
-				return dialHosts, nil
-			}
+		}
+		if len(dialHosts) > 0 {
+			return dialHosts, nil
 		}
 		return nil, fmt.Errorf("loopback replay rejected: host %q port %d is not an active child loopback listener", authHost, req.Port)
 	}
@@ -1570,12 +1552,14 @@ func runPTYAttempt(
 			}, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
 		}
 	})
-	defer listenerWatcher.Stop()
 
 	emitCapturedURL := func(u, source string) {
 		hasLoopback := lbPolicy.RecordCapturedURL(u)
 		if !hasLoopback && isExternalNonLoopbackURL(u) {
-			listenerWatcher.RefreshNow(attemptCtx)
+			// Advertise listeners before CapturedURL without stalling PTY output.
+			ctx, cancel := context.WithTimeout(attemptCtx, 250*time.Millisecond)
+			_ = listenerWatcher.Refresh(ctx)
+			cancel()
 		}
 		urlsCaptured.Add(1)
 		logHelperEventFields(requestID, "url_captured", nil,
@@ -1757,8 +1741,8 @@ func runPTYAttempt(
 						rejected := false
 						var dialHosts []string
 						var allowErr error
-						if lbPolicy.NeedsLiveDiscoveredVerification() {
-							if verifyErr := listenerWatcher.VerifyNow(attemptCtx); verifyErr != nil {
+						if lbPolicy.NeedsListenerCheck() {
+							if verifyErr := listenerWatcher.Refresh(attemptCtx); verifyErr != nil {
 								allowErr = fmt.Errorf("loopback replay rejected: unable to verify active child loopback listener: %w", verifyErr)
 							}
 						}

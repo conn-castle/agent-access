@@ -378,10 +378,7 @@ public struct FloatingPanelRootView: View {
             RequestListView(
                 coordinator: coordinator,
                 includeSnoozed: false,
-                scopedRequestID: viewModel.scopedRequestID,
-                sessionTroubleshooting: { session in
-                    SessionTroubleshootingView(coordinator: coordinator, session: session)
-                }
+                scopedRequestID: viewModel.scopedRequestID
             )
         }
     }

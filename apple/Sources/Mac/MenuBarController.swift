@@ -269,10 +269,7 @@ public struct MenuBarPopoverView: View {
                 RequestListView(
                     coordinator: coordinator,
                     onAddHost: { onOpenMainWindow(.addHost) },
-                    onShowPaywall: { onOpenMainWindow(.paywall) },
-                    sessionTroubleshooting: { session in
-                        SessionTroubleshootingView(coordinator: coordinator, session: session)
-                    }
+                    onShowPaywall: { onOpenMainWindow(.paywall) }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

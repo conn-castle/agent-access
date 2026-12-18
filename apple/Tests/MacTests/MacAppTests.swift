@@ -1117,42 +1117,28 @@ struct MacLoopbackHandlerTests {
         return true
     })
 
-    // 1. Same-machine Mac host must NEVER start a forwarder even with discovered targets.
-    let localCtx = LoopbackForwardContext(
-        requestID: "req-par-local",
-        attempt: 1,
-        sessionInstanceID: UUID(),
-        hostID: "host-local",
-        isLocalMacHost: true,
-        discoveredLoopbackTargets: discovered
-    ) { req in
-        recorder.recordForwardedRequest(req)
-        return Agentaccess_V1_LoopbackHTTPResponse()
+    func context(local: Bool) -> LoopbackForwardContext {
+        LoopbackForwardContext(
+            requestID: "req-par", attempt: 1, hostID: "host-par",
+            isLocalMacHost: local, discoveredLoopbackTargets: discovered
+        ) { req in
+            recorder.recordForwardedRequest(req)
+            var resp = Agentaccess_V1_LoopbackHTTPResponse()
+            resp.correlationID = req.correlationID
+            resp.statusCode = 200
+            resp.body = Data("PAR OK".utf8)
+            return resp
+        }
     }
-    try await handler.openCapturedURL(parURL, context: localCtx)
+
+    try await handler.openCapturedURL(parURL, context: context(local: true))
     #expect(recorder.openedURLs == [parURL])
     #expect(await handler.activeForwarderCount == 0)
 
-    // 2. Remote host starts forwarder on advertised target and forwards /callback?code=par-ok.
-    let remoteSessionID = UUID()
-    let remoteCtx = LoopbackForwardContext(
-        requestID: "req-par-remote",
-        attempt: 1,
-        sessionInstanceID: remoteSessionID,
-        hostID: "host-remote",
-        isLocalMacHost: false,
-        discoveredLoopbackTargets: discovered
-    ) { req in
-        recorder.recordForwardedRequest(req)
-        var resp = Agentaccess_V1_LoopbackHTTPResponse()
-        resp.correlationID = req.correlationID
-        resp.statusCode = 200
-        resp.body = Data("PAR OK".utf8)
-        return resp
-    }
+    let remoteCtx = context(local: false)
     try await handler.openCapturedURL(parURL, context: remoteCtx)
     #expect(await handler.activeForwarderCount == 1)
-    #expect(await handler.hasActiveForwarder(for: remoteSessionID))
+    #expect(await handler.hasActiveForwarder(for: remoteCtx.sessionInstanceID))
 
     let urlSession = URLSession(configuration: .ephemeral)
     defer { urlSession.invalidateAndCancel() }

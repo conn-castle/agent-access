@@ -305,13 +305,7 @@ public struct iOSRootView: View {
                     onShowPaywall: {
                         showPaywall = true
                     },
-                    sessionTroubleshooting: { session in
-                        SessionTroubleshootingView(
-                            coordinator: coordinator,
-                            session: session,
-                            forwarderError: safariAuthController.lastForwarderError
-                        )
-                    }
+                    forwarderError: safariAuthController.lastForwarderError
                 )
             }
         }

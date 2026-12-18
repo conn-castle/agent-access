@@ -16,7 +16,7 @@ public enum MacLoopbackError: Error, LocalizedError, Equatable, Sendable {
 
 public actor MacAppLoopbackHandler: LoopbackSessionHandling {
     private let openURL: @Sendable (URL) async -> Bool
-    private var activeForwarders: [UUID: [LoopbackForwarder]] = [:]
+    private var activeForwarders: [LoopbackForwarder] = []
     private var idleStopTask: Task<Void, Never>?
     private var generation: UInt64 = 0
 
@@ -31,39 +31,28 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
     }
 
     public var activeForwarderCount: Int {
-        activeForwarders.values.reduce(0) { $0 + $1.count }
+        activeForwarders.count
     }
 
     public func hasActiveForwarder(for sessionInstanceID: UUID) -> Bool {
-        guard let forwarders = activeForwarders[sessionInstanceID], !forwarders.isEmpty else {
-            return false
-        }
-        return forwarders.allSatisfy(\.isListening)
+        activeForwarders.first?.sessionInstanceID == sessionInstanceID && activeForwarders.allSatisfy(\.isListening)
     }
 
     public func cancelActiveListeners() {
         generation &+= 1
         idleStopTask?.cancel()
         idleStopTask = nil
-        let forwarderGroups = activeForwarders.values
-        activeForwarders.removeAll()
-        for forwarders in forwarderGroups {
-            for forwarder in forwarders {
-                forwarder.stop()
-            }
+        for forwarder in activeForwarders {
+            forwarder.stop()
         }
+        activeForwarders.removeAll()
     }
 
     public func cancelActiveListeners(forSessionInstanceID sessionInstanceID: UUID) {
-        generation &+= 1
-        if let forwarders = activeForwarders.removeValue(forKey: sessionInstanceID) {
-            for forwarder in forwarders {
-                forwarder.stop()
-            }
-        }
-        if activeForwarders.isEmpty {
-            idleStopTask?.cancel()
-            idleStopTask = nil
+        if activeForwarders.isEmpty || activeForwarders.first?.sessionInstanceID == sessionInstanceID {
+            cancelActiveListeners()
+        } else {
+            generation &+= 1
         }
     }
 
@@ -108,17 +97,14 @@ public actor MacAppLoopbackHandler: LoopbackSessionHandling {
                 throw error
             }
 
-            activeForwarders[context.sessionInstanceID] = started
+            activeForwarders = started
             scheduleIdleStop(expectedGeneration: currentGeneration)
-
-            guard await openURL(url) else {
-                cancelActiveListeners(forSessionInstanceID: context.sessionInstanceID)
-                throw MacLoopbackError.failedToOpenURL(url)
-            }
-            return
         }
 
         guard await openURL(url) else {
+            if !targets.isEmpty {
+                cancelActiveListeners(forSessionInstanceID: context.sessionInstanceID)
+            }
             throw MacLoopbackError.failedToOpenURL(url)
         }
     }

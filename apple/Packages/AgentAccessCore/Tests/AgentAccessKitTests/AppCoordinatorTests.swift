@@ -2412,7 +2412,7 @@ private func waitUntil(
     #expect(coordinator.requests.isEmpty)
 }
 
-@Test @MainActor func appCoordinatorTracksDiscoveredLoopbackListenersForPARAndTroubleshootingVisibility() async throws {
+@Test @MainActor func appCoordinatorTracksDiscoveredLoopbackListenersForPAR() async throws {
     let keychain = InMemoryKeychainStore()
     let relay = MockRelayClient()
     let loopbackHandler = MockLoopbackHandler()
@@ -2498,8 +2498,6 @@ private func waitUntil(
     #expect(session.discoveredLoopbackTargets == [expectedTarget])
     #expect(LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: false))
     #expect(!LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: true))
-    #expect(SessionTroubleshootingView.shouldShow(for: session, isLocalMacHost: false, hasForwarderError: false))
-    #expect(!SessionTroubleshootingView.shouldShow(for: session, isLocalMacHost: true, hasForwarderError: false))
 
     let opened = await coordinator.openCapturedLink(link)
     #expect(opened)

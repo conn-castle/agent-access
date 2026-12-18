@@ -77,34 +77,25 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
                 for: url,
                 discoveredTargets: context.discoveredLoopbackTargets
             )
-            if !targets.isEmpty {
-                var started: [LoopbackForwarder] = []
-                do {
-                    for target in targets {
-                        let forwarder = LoopbackForwarder(target: target, context: context)
-                        startingForwarders.append(forwarder)
-                        try await forwarder.start()
-                        guard forwarderGeneration == expectedGeneration else {
-                            forwarder.stop()
-                            throw CancellationError()
-                        }
-                        started.append(forwarder)
-                    }
-                } catch {
-                    for forwarder in startingForwarders {
+            do {
+                for target in targets {
+                    let forwarder = LoopbackForwarder(target: target, context: context)
+                    startingForwarders.append(forwarder)
+                    try await forwarder.start()
+                    guard forwarderGeneration == expectedGeneration else {
                         forwarder.stop()
+                        throw CancellationError()
                     }
-                    startingForwarders.removeAll()
-                    for forwarder in started {
-                        forwarder.stop()
-                    }
-                    if !(error is CancellationError) {
-                        lastForwarderError = error.localizedDescription
-                    }
-                    throw error
                 }
+                activeForwarders = startingForwarders
                 startingForwarders.removeAll()
-                activeForwarders = started
+            } catch {
+                guard forwarderGeneration == expectedGeneration else { throw CancellationError() }
+                stopForwarding()
+                if !(error is CancellationError) {
+                    lastForwarderError = error.localizedDescription
+                }
+                throw error
             }
         }
 
@@ -127,10 +118,8 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
             dismissPresentedSafari(reason: reason, animated: true)
             return
         }
-        if activeForwarders.contains(where: { $0.sessionInstanceID != sessionInstanceID }) {
-            stopForwarding()
-            dismissPresentedSafari(reason: "session_changed", animated: false)
-        } else if startingForwarders.contains(where: { $0.sessionInstanceID != sessionInstanceID }) {
+        if let current = activeForwarders.first ?? startingForwarders.first,
+           current.sessionInstanceID != sessionInstanceID {
             stopForwarding()
             dismissPresentedSafari(reason: "session_changed", animated: false)
         }

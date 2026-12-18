@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"os/exec"
 	"strconv"
@@ -35,21 +34,16 @@ func discoverChildLoopbackListeners(ctx context.Context, rootPID int) ([]discove
 		"-sTCP:LISTEN",
 		"-Fn",
 	)
-	var stdout bytes.Buffer
-	lsofCmd.Stdout = &stdout
-	err = lsofCmd.Run()
+	stdout, err := lsofCmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if stdout.Len() > 0 {
-		return parseLsofNameOutput(stdout.String()), nil
+	// lsof returns status 1 when no sockets match.
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+		err = nil
 	}
 	if err != nil {
-		// lsof exits with status 1 when none of the target PIDs have matching LISTEN sockets.
-		if _, ok := err.(*exec.ExitError); ok {
-			return nil, nil
-		}
 		return nil, err
 	}
-	return nil, nil
+	return parseLsofNameOutput(string(stdout)), nil
 }

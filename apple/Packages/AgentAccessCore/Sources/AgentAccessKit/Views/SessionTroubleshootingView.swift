@@ -4,9 +4,9 @@ import AppKit
 #endif
 
 public struct SessionTroubleshootingView: View {
-    @Bindable private var coordinator: AppCoordinator
-    public let session: ActiveLiveSession
-    public let forwarderError: String?
+    let coordinator: AppCoordinator
+    let session: ActiveLiveSession
+    let forwarderError: String?
 
     @State private var isExpanded = false
     @State private var pastedLoopbackURL = ""
@@ -16,24 +16,6 @@ public struct SessionTroubleshootingView: View {
     #if os(iOS)
     @State private var showClearBrowserConfirmation = false
     #endif
-
-    public init(
-        coordinator: AppCoordinator,
-        session: ActiveLiveSession,
-        forwarderError: String? = nil
-    ) {
-        self.coordinator = coordinator
-        self.session = session
-        self.forwarderError = forwarderError
-    }
-
-    private var isLocalMacHost: Bool {
-        coordinator.isRequestFromLocalMac(session.request)
-    }
-
-    private var effectiveForwarderError: String? {
-        forwarderError ?? session.errorMessage
-    }
 
     public static func shouldShow(
         for session: ActiveLiveSession,
@@ -51,44 +33,7 @@ public struct SessionTroubleshootingView: View {
     }
 
     public var body: some View {
-        let shouldShow = Self.shouldShow(
-            for: session,
-            isLocalMacHost: isLocalMacHost,
-            hasForwarderError: effectiveForwarderError != nil
-        )
-
-        Group {
-            if shouldShow {
-                disclosureContent
-            }
-        }
-        .onAppear {
-            if effectiveForwarderError != nil {
-                isExpanded = true
-            }
-        }
-        .onChange(of: session.sessionInstanceID) { _, _ in
-            resetState()
-        }
-        .onChange(of: session.isCompleted) { _, completed in
-            if completed {
-                resetState()
-            }
-        }
-        .onChange(of: session.isFailed) { _, failed in
-            if failed {
-                resetState()
-            }
-        }
-        .onChange(of: effectiveForwarderError) { _, newError in
-            if newError != nil {
-                isExpanded = true
-            }
-        }
-    }
-
-    private var disclosureContent: some View {
-        let content = DisclosureGroup("Trouble signing in?", isExpanded: $isExpanded) {
+        DisclosureGroup("Trouble signing in?", isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("If the browser shows an error after signing in, copy its address (starting with http://localhost or http://127.0.0.1) and paste it here.")
                     .font(.caption)
@@ -149,7 +94,7 @@ public struct SessionTroubleshootingView: View {
         .foregroundStyle(.secondary)
 
         #if os(iOS)
-        return content.confirmationDialog(
+        .confirmationDialog(
             "Clear browser sign-in data?",
             isPresented: $showClearBrowserConfirmation,
             titleVisibility: .visible
@@ -163,9 +108,10 @@ public struct SessionTroubleshootingView: View {
         } message: {
             Text("This stops any active redirect listener and clears Safari sign-in cookies used by Agent Access so you can sign in with a different account.")
         }
-        #else
-        return content
         #endif
+        .onChange(of: forwarderError, initial: true) { _, error in
+            if error != nil { isExpanded = true }
+        }
     }
 
     @ViewBuilder
@@ -190,17 +136,6 @@ public struct SessionTroubleshootingView: View {
         .help("Paste from clipboard")
         .accessibilityLabel("Paste from clipboard")
         #endif
-    }
-
-    private func resetState() {
-        isExpanded = false
-        #if os(iOS)
-        showClearBrowserConfirmation = false
-        #endif
-        pastedLoopbackURL = ""
-        pastedForwardStatus = nil
-        pastedForwardError = nil
-        isForwardingPastedURL = false
     }
 
     private func submitFallbackLoopbackURL() {
