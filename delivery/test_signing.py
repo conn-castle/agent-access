@@ -12,8 +12,12 @@ import signing
 
 
 UUID = "abcdef12-3456-7890-abcd-ef1234567890"
-PEM = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
 APP_SHA1 = "A9993E364706816ABA3E25717850C26C9CD0D89D"  # SHA-1 of b"abc"
+PEM = (
+    f"SHA-256 hash: {'0' * 64}\n"
+    f"SHA-1 hash: {APP_SHA1}\n"
+    "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+).encode()
 INSTALLER_SHA1 = "B" * 40
 APP = f'  1) {APP_SHA1} "Apple Distribution: Example (TESTTEAM00)"\n'.encode()
 INSTALLER = f'  2) {INSTALLER_SHA1} "3rd Party Mac Developer Installer: Example (TESTTEAM00)"\n'.encode()
@@ -38,8 +42,18 @@ class Signing(unittest.TestCase):
             signing.validate_profile(profile, "TESTTEAM00", True)
 
     def test_distribution_requires_one_matching_certificate_and_valid_identity(self):
+        quoted_app = f'  1) {APP_SHA1} "Apple Distribution: LLC "Example" (TESTTEAM00)"\n'.encode()
+        with patch.object(signing, "run", side_effect=[quoted_app, PEM]):
+            certificates, subjects = signing.verify_identities(
+                Path("private"), store_profile(True), "profile", "TESTTEAM00", True)
+        self.assertEqual(certificates, {"signingCertificate": APP_SHA1})
+        self.assertIn('LLC "Example"', subjects)
+
         wrong_hash = APP.replace(APP_SHA1.encode(), b"0" * 40)
-        for identity, cert in [(b"", PEM), (wrong_hash, PEM), (APP, b""), (APP, PEM * 2)]:
+        untrusted = APP.rstrip() + b" (CSSMERR_TP_NOT_TRUSTED)\n"
+        missing_hash = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+        for identity, cert in [(b"", PEM), (wrong_hash, PEM), (untrusted, PEM),
+                               (APP, b""), (APP, missing_hash), (APP, PEM * 2)]:
             with patch.object(signing, "run", side_effect=[identity, cert]), self.assertRaisesRegex(
                     RuntimeError, "Apple Distribution"):
                 signing.verify_identities(Path("private"), store_profile(True), "profile", "TESTTEAM00", True)

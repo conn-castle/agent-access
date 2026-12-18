@@ -1,6 +1,5 @@
 """Manual App Store archive and export on a clean GitHub-hosted Mac."""
 import base64
-import hashlib
 import json
 import os
 import plistlib
@@ -28,7 +27,9 @@ CERT_PREFIXES = (
     "iPhone Developer",
     "Mac Developer",
 )
-IDENTITY_LINE = re.compile(r'\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*')
+IDENTITY_LINE = re.compile(r'\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*')
+CERT_SHA1 = re.compile(r"^SHA-1 hash:\s*([0-9A-Fa-f]{40})\s*$", re.M)
+PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----[\sA-Za-z0-9+/=]+-----END CERTIFICATE-----")
 DIST_LOG_PATH = re.compile(r'Created bundle at path "([^"]+\.xcdistributionlogs)"')
 TIMESTAMP_PREFIX = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[+-]\d{4})?\s+(?:xcodebuild\[\d+:\d+\]\s+)?"
@@ -277,11 +278,14 @@ def verify_identities(chain, profile, profile_key, team, ios):
     output = run("/usr/bin/security", "find-identity", "-v", chain)
     valid = [match.groups() for line in output.decode(errors="replace").splitlines()
              if (match := IDENTITY_LINE.fullmatch(line))]
-    pem = run("/usr/bin/security", "find-certificate", "-a", "-c", "Apple Distribution:", "-p", chain)
-    if pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
+    cert_output = run("/usr/bin/security", "find-certificate", "-a", "-c", "Apple Distribution:", "-p", "-Z", chain)
+    cert_text = cert_output.decode("ascii")
+    pems = PEM_CERT.findall(cert_text)
+    hashes = CERT_SHA1.findall(cert_text)
+    if len(pems) != 1 or len(hashes) != 1:
         raise RuntimeError("Expected exactly one Apple Distribution certificate in the signing keychain")
-    der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
-    app_sha1 = hashlib.sha1(der, usedforsecurity=False).hexdigest().upper()
+    der = ssl.PEM_cert_to_DER_cert(pems[0])
+    app_sha1 = hashes[0].upper()
     names = [name for sha1, name in valid if name.startswith("Apple Distribution:") and sha1.upper() == app_sha1]
     if len(names) != 1 or der not in profile["DeveloperCertificates"]:
         raise RuntimeError(f"No valid Apple Distribution identity matches {profile_key}")
