@@ -47,19 +47,30 @@ DIST_LOG_NOISE = re.compile(
     r"\[OPTIONAL\]|Failed to find an account with App Store Connect access|"
     r"Starting export with options:|Running step:|^\s*Chain \(|</?IDEDistributionContext\b"
 )
+CERT_CN_PREFIX = re.compile(rf"^((?:{CERT_PREFIX_GROUP}):)\s*")
 CERT_CN_QUOTED = re.compile(
     rf'(?:"((?:{CERT_PREFIX_GROUP}):)\s*[^"\r\n]+"|'
-    rf"'((?:{CERT_PREFIX_GROUP}):)\s*[^'\r\n]+'|"
+    rf"'((?:{CERT_PREFIX_GROUP}):)\s*(?:[^'\r\n]|'(?=[A-Za-z0-9]))+'|"
     rf'\u201c((?:{CERT_PREFIX_GROUP}):)\s*[^\u201d\r\n]+\u201d|'
-    rf'\u2018((?:{CERT_PREFIX_GROUP}):)\s*[^\u2019\r\n]+\u2019)'
+    rf'\u2018((?:{CERT_PREFIX_GROUP}):)\s*(?:[^\u2019\r\n]|\u2019(?=[A-Za-z0-9]))+\u2019)'
 )
-CERT_CN_TEAM = re.compile(rf'(({CERT_PREFIX_GROUP}):)\s*[^"\'\u201d\u2019;\r\n]*?\([A-Z0-9]{{10}}\)')
-CERT_CN_UNQUOTED = re.compile(rf'(({CERT_PREFIX_GROUP}):)(?!\s*<redacted>)\s*[^"\'\u201d\u2019;\r\n]+')
+CERT_CN_TEAM = re.compile(
+    rf'(({CERT_PREFIX_GROUP}):)\s*(?:[^"\'\u201d\u2019;\r\n]|[\'\u2019](?=[A-Za-z0-9]))*?\((?:[A-Z0-9]{{10}}|<redacted>)\)'
+)
+CERT_CN_UNQUOTED = re.compile(
+    rf'(({CERT_PREFIX_GROUP}):)(?!\s*<redacted>)\s*(?:[^"\'\u201d\u2019;\r\n]|[\'\u2019](?=[A-Za-z0-9]))+'
+)
 UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 SHA1_RE = re.compile(r"\b[0-9a-f]{40}\b", re.I)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-QUOTED_PATH_RE = re.compile(r'(["\'\u201c\u2018])(?:~|/(?:Users|private|var|tmp|Library))/[^"\'\u201d\u2019\r\n]+(["\'\u201d\u2019])')
-UNQUOTED_PATH_RE = re.compile(r'(?:~|/(?:Users|private|var|tmp|Library))/[^\s"\'\u201d\u2019),;>]+')
+PATH_START = r"(?:~|/(?:Users|private|var|tmp|Library))/"
+QUOTED_PATH_RE = re.compile(
+    rf'(?:"{PATH_START}[^"\r\n]+"|'
+    rf"'{PATH_START}(?:[^'\r\n]|'(?=[A-Za-z0-9]))+'|"
+    rf'\u201c{PATH_START}[^\u201d\r\n]+\u201d|'
+    rf'\u2018{PATH_START}(?:[^\u2019\r\n]|\u2019(?=[A-Za-z0-9]))+\u2019)'
+)
+UNQUOTED_PATH_RE = re.compile(rf'{PATH_START}(?:[^\s"\'\u201d\u2019),;>]|[\'\u2019](?=[A-Za-z0-9]))+')
 SENSITIVE_FILE_RE = re.compile(
     r'[^\s"\'\u201c\u2018\u201d\u2019),;>]+\.(?:keychain-db|keychain|p12|mobileprovision|provisionprofile|xcdistributionlogs)',
     re.I,
@@ -172,19 +183,13 @@ def generate_project(private, scheme, options):
 
 
 def sanitize_diagnostic(text, redact=(), private=None):
-    cleaned = QUOTED_PATH_RE.sub(r"\1<path>\2", text)
+    cleaned = QUOTED_PATH_RE.sub(lambda m: f"{m.group(0)[0]}<path>{m.group(0)[-1]}", text)
     cleaned = UNQUOTED_PATH_RE.sub("<path>", cleaned)
     if private is not None:
         private_path = Path(private)
         if private_path.is_absolute():
             cleaned = re.sub(re.escape(str(private_path)) + r'[^\s"\'\u201d\u2019),;>]*', "<path>", cleaned)
     cleaned = SENSITIVE_FILE_RE.sub("<path>", cleaned)
-    cleaned = CERT_CN_QUOTED.sub(
-        lambda m: f"{m.group(0)[0]}{next(g for g in m.groups() if g)} <redacted>{m.group(0)[-1]}",
-        cleaned,
-    )
-    cleaned = CERT_CN_TEAM.sub(r"\1 <redacted>", cleaned)
-    cleaned = CERT_CN_UNQUOTED.sub(r"\1 <redacted>", cleaned)
 
     secrets_to_hide = {str(item) for item in redact if item}
     for key in SECRET_ENV_KEYS:
@@ -192,7 +197,16 @@ def sanitize_diagnostic(text, redact=(), private=None):
         if value:
             secrets_to_hide.add(value)
     for item in sorted(secrets_to_hide, key=len, reverse=True):
-        cleaned = cleaned.replace(item, "<redacted>")
+        prefix = CERT_CN_PREFIX.match(item)
+        replacement = f"{prefix.group(1)} <redacted>" if prefix else "<redacted>"
+        cleaned = cleaned.replace(item, replacement)
+
+    cleaned = CERT_CN_QUOTED.sub(
+        lambda m: f"{m.group(0)[0]}{next(g for g in m.groups() if g)} <redacted>{m.group(0)[-1]}",
+        cleaned,
+    )
+    cleaned = CERT_CN_TEAM.sub(r"\1 <redacted>", cleaned)
+    cleaned = CERT_CN_UNQUOTED.sub(r"\1 <redacted>", cleaned)
 
     cleaned = UUID_RE.sub("<uuid>", cleaned)
     cleaned = SHA1_RE.sub("<sha1>", cleaned)

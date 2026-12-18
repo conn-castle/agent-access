@@ -227,6 +227,11 @@ class Signing(unittest.TestCase):
                 "\"productbuild failed with exit code 1\" "
                 "UserInfo={teamID='AB12CD34EF', teamName='Jane Doe'}\n"
             )
+            verified_oconnor_redact = (
+                "AB12CD34EF",
+                *signing.identity_redactions(("Apple Distribution: O'Connor LLC (AB12CD34EF)",)),
+            )
+            default_redact = ("AB12CD34EF", "Jane Doe")
             cases = [
                 (
                     "stderr_certs_and_team",
@@ -237,6 +242,7 @@ class Signing(unittest.TestCase):
                         f"error: exportArchive Developer ID Installer: Jane Doe (AB12CD34EF) not trusted for user@example.com\n"
                     ).encode(),
                     None,
+                    default_redact,
                     "Check the Mac Installer Distribution identity and expiry.",
                     [
                         "No certificate for team '<redacted>' matching '<sha1>' found",
@@ -244,7 +250,37 @@ class Signing(unittest.TestCase):
                         "Profile '<uuid>' mismatched for Mac App Distribution: <redacted>",
                         "Developer ID Installer: <redacted> not trusted for <redacted>",
                     ],
-                    ["AB12CD34EF", sha1, uuid, "O'Connor", "Jane Doe", "user@example.com"],
+                    ["AB12CD34EF", sha1, uuid, "O'Connor", "Connor", "LLC", "Jane Doe", "user@example.com"],
+                ),
+                (
+                    "apostrophe_unquoted_and_single_quoted_with_verified_redact",
+                    (
+                        "error: exportArchive Signing identity Apple Distribution: O'Connor LLC (AB12CD34EF) expired\n"
+                        "error: exportArchive Signing identity 'Apple Distribution: O'Connor LLC (AB12CD34EF)' revoked\n"
+                    ).encode(),
+                    None,
+                    verified_oconnor_redact,
+                    "Check Apple Distribution identity, expiry, keychain access and profile match.",
+                    [
+                        "Signing identity Apple Distribution: <redacted> expired",
+                        "Signing identity 'Apple Distribution: <redacted>' revoked",
+                    ],
+                    ["AB12CD34EF", "O'Connor", "Connor", "LLC"],
+                ),
+                (
+                    "apostrophe_unquoted_and_single_quoted_without_redact",
+                    (
+                        "error: exportArchive Signing identity Apple Distribution: O'Connor LLC (AB12CD34EF) expired\n"
+                        "error: exportArchive Signing identity 'Apple Distribution: O'Connor LLC (AB12CD34EF)' revoked\n"
+                    ).encode(),
+                    None,
+                    (),
+                    "Check Apple Distribution identity, expiry, keychain access and profile match.",
+                    [
+                        "Signing identity Apple Distribution: <redacted> expired",
+                        "Signing identity 'Apple Distribution: <redacted>' revoked",
+                    ],
+                    ["AB12CD34EF", "O'Connor", "Connor", "LLC"],
                 ),
                 (
                     "distribution_log_in_private",
@@ -257,6 +293,7 @@ class Signing(unittest.TestCase):
                         "for \u201c3rd Party Mac Developer Installer: Jane Doe (AB12CD34EF)\u201d in keychain at "
                         "\"/private/tmp/signing.keychain-db\".)\n"
                     ),
+                    default_redact,
                     "Check the Mac Installer Distribution identity and expiry.",
                     [
                         'productbuild: error: Cannot write product to "<path>".',
@@ -273,6 +310,7 @@ class Signing(unittest.TestCase):
                         f'** EXPORT FAILED **\n'
                     ).encode(),
                     None,
+                    default_redact,
                     "Check the Mac Installer Distribution identity and expiry.",
                     [
                         'productbuild failed with exit code 1',
@@ -282,7 +320,7 @@ class Signing(unittest.TestCase):
                     ["AB12CD34EF", "Jane Doe", external_tmp],
                 ),
             ]
-            for label, stderr, dist_log, expected_hint, expected_parts, forbidden in cases:
+            for label, stderr, dist_log, redact, expected_hint, expected_parts, forbidden in cases:
                 with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                     private = Path(tmp)
                     if dist_log is not None:
@@ -293,8 +331,7 @@ class Signing(unittest.TestCase):
                     run.return_value.stdout = b""
                     run.return_value.stderr = stderr
                     with self.assertRaisesRegex(RuntimeError, expected_hint) as failure:
-                        signing.xcodebuild(private, "AgentAccessMac", "-exportArchive",
-                                           redact=("AB12CD34EF", "Jane Doe"))
+                        signing.xcodebuild(private, "AgentAccessMac", "-exportArchive", redact=redact)
                     message = str(failure.exception)
                     for part in expected_parts:
                         self.assertIn(part, message)
