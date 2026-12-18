@@ -25,9 +25,9 @@ INSTALLER = f'  2) {INSTALLER_SHA1} "3rd Party Mac Developer Installer: Example 
 
 def store_profile(ios):
     key = "application-identifier" if ios else "com.apple.application-identifier"
-    grants = {key: "TESTTEAM00.com.conncastle.agentaccess"}
-    if ios:
-        grants["aps-environment"] = "production"
+    aps = "aps-environment" if ios else "com.apple.developer.aps-environment"
+    grants = {key: "TESTTEAM00.com.conncastle.agentaccess", aps: "production",
+              "com.apple.developer.usernotifications.time-sensitive": True}
     return dict(UUID=UUID, Entitlements=grants, TeamIdentifier=["TESTTEAM00"],
                 ExpirationDate=datetime(2099, 1, 1), DeveloperCertificates=[b"abc"])
 
@@ -40,6 +40,20 @@ class Signing(unittest.TestCase):
         profile["UUID"] = "../" + UUID
         with self.assertRaisesRegex(RuntimeError, "UUID"):
             signing.validate_profile(profile, "TESTTEAM00", True)
+
+        for ios, aps_key in ((True, "aps-environment"), (False, "com.apple.developer.aps-environment")):
+            self.assertEqual(signing.validate_profile(store_profile(ios), "TESTTEAM00", ios), UUID)
+            for key, bad_value in ((aps_key, "development"), (aps_key, None),
+                                   ("com.apple.developer.usernotifications.time-sensitive", False),
+                                   ("com.apple.developer.usernotifications.time-sensitive", None)):
+                bad = store_profile(ios)
+                if bad_value is None:
+                    bad["Entitlements"].pop(key)
+                else:
+                    bad["Entitlements"][key] = bad_value
+                with self.subTest(ios=ios, key=key, bad_value=bad_value), self.assertRaisesRegex(
+                        RuntimeError, "capabilities"):
+                    signing.validate_profile(bad, "TESTTEAM00", ios)
 
     def test_distribution_requires_one_matching_certificate_and_valid_identity(self):
         quoted_app = f'  1) {APP_SHA1} "Apple Distribution: LLC "Example" (TESTTEAM00)"\n'.encode()
@@ -137,26 +151,44 @@ class Signing(unittest.TestCase):
                 self.assertFalse(chain.parent.exists())
                 self.assertFalse(list(root.rglob(profile_ext)))
 
-    def test_signed_ios_requires_profile_production_push_and_original_keychain(self):
+    def test_signed_apps_require_profile_production_push_and_original_keychain(self):
         team, bundle = "TESTTEAM00", "com.conncastle.agentaccess"
         info = dict(CFBundleIdentifier=bundle, CFBundleVersion="9", CFBundleShortVersionString="0.2.0")
         app_id = team + "." + bundle
-        entitlements = {"application-identifier": app_id, "keychain-access-groups": [app_id],
-                        "com.apple.developer.team-identifier": team, "aps-environment": "production",
-                        "com.apple.developer.applesignin": ["Default"],
-                        "com.apple.developer.usernotifications.time-sensitive": True}
-        with tempfile.TemporaryDirectory() as tmp, patch.object(signing, "run") as codesign:
-            app = Path(tmp)
-            (app / "Info.plist").write_bytes(plistlib.dumps(info))
-            codesign.return_value = plistlib.dumps(entitlements)
-            with self.assertRaisesRegex(RuntimeError, "embedded"):
-                signing.verify_app(app, True, "0.2.0", 9, team)
-            (app / "embedded.mobileprovision").write_bytes(b"fixture")
-            signing.verify_app(app, True, "0.2.0", 9, team)
-            for key, value in [("keychain-access-groups", ["other"]), ("aps-environment", "development")]:
-                codesign.return_value = plistlib.dumps({**entitlements, key: value})
-                with self.assertRaisesRegex(RuntimeError, key):
-                    signing.verify_app(app, True, "0.2.0", 9, team)
+        cases = [
+            (True, "Info.plist", "embedded.mobileprovision", "aps-environment", {
+                "application-identifier": app_id, "keychain-access-groups": [app_id],
+                "com.apple.developer.team-identifier": team, "aps-environment": "production",
+                "com.apple.developer.applesignin": ["Default"],
+                "com.apple.developer.usernotifications.time-sensitive": True,
+            }),
+            (False, "Contents/Info.plist", "Contents/embedded.provisionprofile",
+             "com.apple.developer.aps-environment", {
+                 "com.apple.application-identifier": app_id, "keychain-access-groups": [app_id],
+                 "com.apple.developer.team-identifier": team,
+                 "com.apple.developer.aps-environment": "production",
+                 "com.apple.developer.applesignin": ["Default"],
+                 "com.apple.developer.usernotifications.time-sensitive": True,
+                 "com.apple.security.app-sandbox": True, "com.apple.security.network.client": True,
+                 "com.apple.security.network.server": True,
+             }),
+        ]
+        for ios, info_rel, profile_rel, aps_key, entitlements in cases:
+            with self.subTest(ios=ios), tempfile.TemporaryDirectory() as tmp, patch.object(signing, "run") as codesign:
+                app = Path(tmp)
+                info_path = app / info_rel
+                info_path.parent.mkdir(parents=True, exist_ok=True)
+                info_path.write_bytes(plistlib.dumps(info))
+                codesign.return_value = plistlib.dumps(entitlements)
+                with self.assertRaisesRegex(RuntimeError, "embedded"):
+                    signing.verify_app(app, ios, "0.2.0", 9, team)
+                (app / profile_rel).write_bytes(b"fixture")
+                signing.verify_app(app, ios, "0.2.0", 9, team)
+                for key, value in [("keychain-access-groups", ["other"]), (aps_key, "development"),
+                                   ("com.apple.developer.usernotifications.time-sensitive", False)]:
+                    codesign.return_value = plistlib.dumps({**entitlements, key: value})
+                    with self.assertRaisesRegex(RuntimeError, key):
+                        signing.verify_app(app, ios, "0.2.0", 9, team)
 
     @patch.dict(os.environ, clear=True, APPLE_SIGNING_PASSWORD="canary", GH_TOKEN="canary")
     @patch("subprocess.run")

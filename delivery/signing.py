@@ -129,11 +129,13 @@ def validate_profile(profile, team, ios):
         raise RuntimeError("Invalid APPLE_TEAM_ID")
     grants = profile["Entitlements"]
     identifier = "application-identifier" if ios else "com.apple.application-identifier"
+    aps = "aps-environment" if ios else "com.apple.developer.aps-environment"
     if (profile["TeamIdentifier"] != [team] or grants.get(identifier) != team + "." + BUNDLE
             or "ProvisionedDevices" in profile or profile.get("ProvisionsAllDevices")
             or grants.get("get-task-allow") or grants.get("com.apple.security.get-task-allow")
             or profile["ExpirationDate"].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
-            or (ios and grants.get("aps-environment") != "production")):
+            or grants.get(aps) != "production"
+            or grants.get("com.apple.developer.usernotifications.time-sensitive") is not True):
         raise RuntimeError("Check App Store profile identity, expiry and capabilities")
     uuid = profile["UUID"]
     if not UUID_RE.fullmatch(uuid):
@@ -400,12 +402,14 @@ def verify_app(signed, ios, version, number, team):
     actual = plistlib.loads(run("/usr/bin/codesign", "-d", "--xml", "--entitlements", "-", signed))
     app_id = team + "." + BUNDLE
     required = {"com.apple.developer.team-identifier": team, "keychain-access-groups": [app_id],
-                "com.apple.developer.applesignin": ["Default"]}
+                "com.apple.developer.applesignin": ["Default"],
+                "com.apple.developer.usernotifications.time-sensitive": True}
     if ios:
-        required.update({"application-identifier": app_id, "aps-environment": "production",
-                         "com.apple.developer.usernotifications.time-sensitive": True})
+        required.update({"application-identifier": app_id, "aps-environment": "production"})
     else:
-        required.update({"com.apple.application-identifier": app_id, "com.apple.security.app-sandbox": True,
+        required.update({"com.apple.application-identifier": app_id,
+                         "com.apple.developer.aps-environment": "production",
+                         "com.apple.security.app-sandbox": True,
                          "com.apple.security.network.client": True, "com.apple.security.network.server": True})
     if actual.get("get-task-allow") or actual.get("com.apple.security.get-task-allow"):
         raise RuntimeError(f"Unexpected debugger access in {signed.name}")

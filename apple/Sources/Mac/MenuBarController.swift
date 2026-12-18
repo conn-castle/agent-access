@@ -261,12 +261,19 @@ public struct MenuBarPopoverView: View {
             if !coordinator.isSignedIn {
                 MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
             } else {
-                RequestListView(
-                    coordinator: coordinator,
-                    onAddHost: { onOpenMainWindow(.addHost) },
-                    onShowPaywall: { onOpenMainWindow(.paywall) }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if coordinator.activeSession == nil && launchAtLoginManager.shouldShowOnboardingPrompt {
+                        LaunchAtLoginPromptBanner(launchAtLoginManager: launchAtLoginManager)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 10)
+                    }
+                    RequestListView(
+                        coordinator: coordinator,
+                        onAddHost: { onOpenMainWindow(.addHost) },
+                        onShowPaywall: { onOpenMainWindow(.paywall) }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
 
             Divider()

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,10 +43,23 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type recordingNotifier struct {
-	mu          sync.Mutex
-	pushEvents  []string
-	clearEvents []string
-	failPush    bool
+	mu           sync.Mutex
+	pushEvents   []string
+	pushTargets  [][]string
+	clearEvents  []string
+	clearTargets [][]string
+	failPush     bool
+}
+
+func deviceIDsSorted(devices []*StoredDevice) []string {
+	ids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if d != nil {
+			ids = append(ids, d.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string, devices []*StoredDevice) MobilePushResult {
@@ -58,6 +72,7 @@ func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string,
 		return MobilePushResult{TransientErr: len(devices)}
 	}
 	n.pushEvents = append(n.pushEvents, reqID)
+	n.pushTargets = append(n.pushTargets, deviceIDsSorted(devices))
 	return MobilePushResult{Sent: len(devices)}
 }
 
@@ -68,6 +83,7 @@ func (n *recordingNotifier) ClearNotifications(_ context.Context, _, reqID strin
 		return
 	}
 	n.clearEvents = append(n.clearEvents, reqID)
+	n.clearTargets = append(n.clearTargets, deviceIDsSorted(devices))
 }
 
 func (n *recordingNotifier) setFailPush(fail bool) {
@@ -80,6 +96,24 @@ func (n *recordingNotifier) counts() (push, clear int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return len(n.pushEvents), len(n.clearEvents)
+}
+
+func (n *recordingNotifier) lastPushDeviceIDs() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.pushTargets) == 0 {
+		return nil
+	}
+	return append([]string(nil), n.pushTargets[len(n.pushTargets)-1]...)
+}
+
+func (n *recordingNotifier) lastClearDeviceIDs() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.clearTargets) == 0 {
+		return nil
+	}
+	return append([]string(nil), n.clearTargets[len(n.clearTargets)-1]...)
 }
 
 func testReqID(n int) string {
@@ -2782,6 +2816,158 @@ func TestClearDeviceAPNsToken(t *testing.T) {
 	if err := store.ClearDeviceAPNsToken(ctx, "user-1", "dev_does_not_exist", "apns-token-iphone", 1, 0); err != nil {
 		t.Fatalf("ClearDeviceAPNsToken on unknown device failed: %v", err)
 	}
+}
+
+func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
+	t.Run("target_selection", func(t *testing.T) {
+		devs := []*StoredDevice{
+			{ID: "ios-1", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IOS, APNSToken: "t1"},
+			{ID: "ipad-1", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IPADOS, APNSToken: "t2"},
+			{ID: "mac-1", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: "t3"},
+			{ID: "mac-2", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: "t4"},
+			{ID: "mac-empty", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, APNSToken: " "},
+		}
+		if got := deviceIDsSorted(apnsDevicesWithTokens(devs)); !slices.Equal(got, []string{"ios-1", "ipad-1", "mac-1", "mac-2"}) {
+			t.Fatalf("apnsDevicesWithTokens=%v", got)
+		}
+		for _, tc := range []struct {
+			name   string
+			active []*WSMacRecord
+			want   []string
+		}{
+			{"all_offline", nil, []string{"ios-1", "ipad-1", "mac-1", "mac-2"}},
+			{"unlocked_excluded", []*WSMacRecord{{DeviceID: "mac-1", Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED}}, []string{"ios-1", "ipad-1", "mac-2"}},
+			{"locked_sleeping_excluded", []*WSMacRecord{{DeviceID: "mac-1", Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED}, {DeviceID: "mac-2", Status: pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING}}, []string{"ios-1", "ipad-1"}},
+		} {
+			if got := deviceIDsSorted(escalationAPNsTargets(devs, tc.active)); !slices.Equal(got, tc.want) {
+				t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("offline_and_connected_mac_escalation_and_clear", func(t *testing.T) {
+		srv, _, clk, notif, userToken, mac1ID, mac1Token, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		ctx := context.Background()
+
+		// PUT /v1/devices/{id}/apns-token works for DEVICE_PLATFORM_MACOS.
+		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+mac1ID+"/apns-token", mac1Token, &pb.UpdateAPNsTokenRequest{ApnsToken: "tok-mac-1"}, nil); code != http.StatusNoContent {
+			t.Fatalf("put mac1 token status %d", code)
+		}
+		regDev := func(name string, plat pb.DevicePlatform, tok string) string {
+			var resp pb.RegisterDeviceResponse
+			if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", userToken, &pb.RegisterDeviceRequest{Name: name, Platform: plat, ApnsToken: &tok}, &resp); code != http.StatusCreated {
+				t.Fatalf("register %s status %d", name, code)
+			}
+			return resp.Device.Id
+		}
+		mac2ID := regDev("Offline Studio", pb.DevicePlatform_DEVICE_PLATFORM_MACOS, "tok-mac-2")
+		ipadID := regDev("iPad", pb.DevicePlatform_DEVICE_PLATFORM_IPADOS, "tok-ipad")
+		allAPNs := []string{iosID, ipadID, mac1ID, mac2ID}
+		withoutMac1 := []string{iosID, ipadID, mac2ID}
+		slices.Sort(allAPNs)
+		slices.Sort(withoutMac1)
+
+		createReq := func(n int) string {
+			id := testReqID(n)
+			if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, hostKey, id, hostID)}, nil); code != http.StatusCreated {
+				t.Fatalf("create %s status %d", id, code)
+			}
+			return id
+		}
+
+		// Offline Macs receive alert push on escalation and clear push on snooze/deny.
+		reqOff := createReq(930)
+		if got := notif.lastPushDeviceIDs(); !slices.Equal(got, allAPNs) {
+			t.Fatalf("offline push=%v, want %v", got, allAPNs)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqOff+"/snooze", mac1Token, &pb.SnoozeRequest{DurationSeconds: 60}, nil); code != http.StatusOK {
+			t.Fatalf("snooze status %d", code)
+		}
+		if got := notif.lastClearDeviceIDs(); !slices.Equal(got, allAPNs) {
+			t.Fatalf("snooze clear=%v, want %v", got, allAPNs)
+		}
+		clk.Advance(61 * time.Second)
+		srv.FireDueTimers(ctx)
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqOff+"/deny", mac1Token, &pb.DenyRequestRequest{}, nil); code != http.StatusOK {
+			t.Fatalf("deny status %d", code)
+		}
+		if got := notif.lastClearDeviceIDs(); !slices.Equal(got, allAPNs) {
+			t.Fatalf("deny clear=%v, want %v", got, allAPNs)
+		}
+
+		// Connected Mac 1 (ONLINE_UNLOCKED, LOCKED, SLEEPING) is excluded from alert fanout;
+		// offline Mac 2 + iOS/iPadOS still receive alerts; all 4 receive silent clear pushes.
+		macConn := connectMacWS(t, ts.URL, mac1Token, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+		defer macConn.CloseNow()
+
+		reqOnline := createReq(931)
+		_, _ = readSocketFrame(t, macConn, 3*time.Second)
+		clk.Advance(11 * time.Second)
+		srv.FireDueTimers(ctx)
+		if got := notif.lastPushDeviceIDs(); !slices.Equal(got, withoutMac1) {
+			t.Fatalf("online-unlocked push=%v, want %v", got, withoutMac1)
+		}
+		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqOnline+"/deny", mac1Token, &pb.DenyRequestRequest{}, nil); code != http.StatusOK {
+			t.Fatalf("deny status %d", code)
+		}
+		_, _ = readSocketFrame(t, macConn, 3*time.Second)
+		if got := notif.lastClearDeviceIDs(); !slices.Equal(got, allAPNs) {
+			t.Fatalf("terminal clear=%v, want %v", got, allAPNs)
+		}
+
+		for i, status := range []pb.MacPresenceStatus{pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_SLEEPING} {
+			sendSocketFrame(t, macConn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_MacPresenceUpdate{MacPresenceUpdate: &pb.MacPresenceUpdate{Status: status}}})
+			if f, err := readSocketFrame(t, macConn, 3*time.Second); err != nil || f.GetSocketPong() == nil {
+				t.Fatalf("pong %v: frame=%+v err=%v", status, f, err)
+			}
+			_ = createReq(932 + i)
+			if got := notif.lastPushDeviceIDs(); !slices.Equal(got, withoutMac1) {
+				t.Fatalf("%v push=%v, want %v", status, got, withoutMac1)
+			}
+		}
+	})
+
+	t.Run("mac_410_unregistered_clears_token", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
+		store := NewMemoryStore()
+		_, esPEM := generateTestES256PEM(t)
+		apnsTS := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"reason":"Unregistered","timestamp":1900000000000}`))
+		}))
+		apnsTS.EnableHTTP2 = true
+		apnsTS.StartTLS()
+		defer apnsTS.Close()
+
+		notifier, err := NewAPNsNotifier(APNsConfig{
+			Topic: "com.conncastle.agentaccess", TeamID: "TEAM123456", KeyID: "APNSKEY123",
+			PrivateKeyPEM: esPEM, EndpointOverride: apnsTS.URL, TLSClientConfig: testTLSConfigForServer(t, apnsTS), Clock: clk,
+			OnUnregistered: func(cbCtx context.Context, uid, did, tok string, gen uint64, tsMs int64) {
+				_ = store.ClearDeviceAPNsToken(cbCtx, uid, did, tok, gen, tsMs)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAPNsNotifier: %v", err)
+		}
+		ctx := context.Background()
+		_ = store.EnsureAccount(ctx, "u-mac", clk.Now().Add(time.Hour), clk.Now())
+		_, tokHash, _ := e2ee.GenerateOpaqueToken()
+		_ = store.CreateDevice(ctx, &StoredDevice{ID: "dev-mac", UserID: "u-mac", Name: "Mac", Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS, CreatedAt: clk.Now()}, tokHash)
+		if err := store.UpdateDeviceAPNsToken(ctx, "u-mac", "dev-mac", "dead-mac-tok", clk.Now()); err != nil {
+			t.Fatalf("UpdateDeviceAPNsToken: %v", err)
+		}
+		srv := NewServer(store, clk, notifier, nil, DefaultConfig())
+		reqID := testReqID(940)
+		_ = store.CreateRequest(ctx, &pb.AuthRequestRecord{Id: reqID, UserId: "u-mac", HostId: "h1", State: pb.RequestState_REQUEST_STATE_PENDING, CreatedAt: clk.Now().Unix(), TriggerAt: clk.Now().Unix(), EscalateAt: clk.Now().Add(5 * time.Minute).Unix(), ExpiresAt: clk.Now().Add(time.Hour).Unix()})
+		if err := srv.EvaluateRequest(ctx, reqID, clk.Now()); err != nil {
+			t.Fatalf("EvaluateRequest: %v", err)
+		}
+		if devs, _, err := store.ListDevicesAndHosts(ctx, "u-mac"); err != nil || len(devs) != 1 || devs[0].APNSToken != "" {
+			t.Fatalf("expected macOS APNs token cleared on 410, got devs=%+v err=%v", devs, err)
+		}
+	})
 }
 
 func TestAppStoreVerifyRequiresTokenReconcilesAndRestoreRejectsInactive(t *testing.T) {

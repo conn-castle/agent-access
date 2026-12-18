@@ -34,18 +34,49 @@ func (noopNotifier) NotifyMobilePush(context.Context, string, string, []*StoredD
 }
 func (noopNotifier) ClearNotifications(context.Context, string, string, []*StoredDevice) {}
 
-func mobileDevicesWithTokens(devs []*StoredDevice) []*StoredDevice {
-	var mobile []*StoredDevice
+// apnsDevicesWithTokens returns all iOS, iPadOS, and macOS devices with a
+// non-empty APNs token (used for silent notification collapse/clearing).
+func apnsDevicesWithTokens(devs []*StoredDevice) []*StoredDevice {
+	var targets []*StoredDevice
 	for _, d := range devs {
-		if d == nil {
+		if d == nil || strings.TrimSpace(d.APNSToken) == "" {
 			continue
 		}
-		if (d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IOS || d.Platform == pb.DevicePlatform_DEVICE_PLATFORM_IPADOS) &&
-			strings.TrimSpace(d.APNSToken) != "" {
-			mobile = append(mobile, d)
+		switch d.Platform {
+		case pb.DevicePlatform_DEVICE_PLATFORM_IOS,
+			pb.DevicePlatform_DEVICE_PLATFORM_IPADOS,
+			pb.DevicePlatform_DEVICE_PLATFORM_MACOS:
+			targets = append(targets, d)
 		}
 	}
-	return mobile
+	return targets
+}
+
+// escalationAPNsTargets selects APNs alert push targets on escalation:
+// all iOS/iPadOS devices with tokens, plus any macOS device with a token that
+// does not currently have an active parked Mac WebSocket connection (WSMacRecord).
+func escalationAPNsTargets(devs []*StoredDevice, activeMacs []*WSMacRecord) []*StoredDevice {
+	connectedMacs := make(map[string]struct{}, len(activeMacs))
+	for _, m := range activeMacs {
+		if m != nil && m.DeviceID != "" {
+			connectedMacs[m.DeviceID] = struct{}{}
+		}
+	}
+	var targets []*StoredDevice
+	for _, d := range devs {
+		if d == nil || strings.TrimSpace(d.APNSToken) == "" {
+			continue
+		}
+		switch d.Platform {
+		case pb.DevicePlatform_DEVICE_PLATFORM_IOS, pb.DevicePlatform_DEVICE_PLATFORM_IPADOS:
+			targets = append(targets, d)
+		case pb.DevicePlatform_DEVICE_PLATFORM_MACOS:
+			if _, connected := connectedMacs[d.ID]; !connected {
+				targets = append(targets, d)
+			}
+		}
+	}
+	return targets
 }
 
 func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID string) {
@@ -56,11 +87,11 @@ func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID
 	if err != nil {
 		return
 	}
-	mobile := mobileDevicesWithTokens(devs)
-	if len(mobile) == 0 {
+	targets := apnsDevicesWithTokens(devs)
+	if len(targets) == 0 {
 		return
 	}
-	s.notifier.ClearNotifications(ctx, userID, requestID, mobile)
+	s.notifier.ClearNotifications(ctx, userID, requestID, targets)
 }
 
 // NotifyRequestTerminal runs the shared post-terminal side effects after any
@@ -368,9 +399,13 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			if err != nil {
 				return err
 			}
+			activeMacs, listActiveErr := s.store.ListWSMacs(ctx, meta.Record.UserId, evalTime)
+			if listActiveErr != nil {
+				return listActiveErr
+			}
 			var result MobilePushResult
-			if mobile := mobileDevicesWithTokens(devs); len(mobile) > 0 {
-				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, mobile)
+			if targets := escalationAPNsTargets(devs, activeMacs); len(targets) > 0 {
+				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, targets)
 			}
 			if result.Sent == 0 && result.TransientErr > 0 {
 				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
@@ -378,7 +413,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 					return err
 				}
 			} else {
-				// Nothing to retry, including when there are no mobile tokens.
+				// Nothing to retry, including when there are no APNs targets.
 				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID); err != nil {
 					return err
 				}

@@ -208,8 +208,8 @@ func extractAPNsTargets(userID string, mobileDevices []*StoredDevice) []apnsTarg
 }
 
 // NotifyMobilePush sends generic Time-Sensitive APNs alert notifications
-// concurrently to registered iOS/iPadOS devices under a 5s overall timeout,
-// with zero request/host/command/URL metadata.
+// concurrently to registered iOS/iPadOS and offline macOS devices under a 5s
+// overall timeout, with zero request/host/command/URL metadata.
 func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID string, mobileDevices []*StoredDevice) MobilePushResult {
 	targets := extractAPNsTargets(userID, mobileDevices)
 	if len(targets) == 0 {
@@ -277,7 +277,8 @@ func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID s
 }
 
 // ClearNotifications sends a silent background collapse notification
-// concurrently to the user's mobile devices under a 5s overall timeout.
+// concurrently to all APNs-registered devices (iOS, iPadOS, and macOS) under a
+// 5s overall timeout.
 func (n *APNsNotifier) ClearNotifications(ctx context.Context, userID, requestID string, mobileDevices []*StoredDevice) {
 	targets := extractAPNsTargets(userID, mobileDevices)
 	if len(targets) == 0 {

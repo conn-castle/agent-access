@@ -619,7 +619,7 @@ func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs
 		_ = s.postSocketFrame(ctx, mac.ConnID, closed)
 		_ = s.gateway.DeleteConnection(ctx, mac.ConnID)
 	}
-	mobile := mobileDevicesWithTokens(devs)
+	targets := apnsDevicesWithTokens(devs)
 	for _, m := range metas {
 		if m.HostConnID != "" {
 			_ = s.postSocketFrame(ctx, m.HostConnID, closed)
@@ -629,8 +629,8 @@ func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs
 			_ = s.postSocketFrame(ctx, m.AppConnID, closed)
 			_ = s.gateway.DeleteConnection(ctx, m.AppConnID)
 		}
-		if m.MobileEscalated && len(mobile) > 0 && s.notifier != nil {
-			s.notifier.ClearNotifications(ctx, userID, m.Record.Id, mobile)
+		if m.MobileEscalated && len(targets) > 0 && s.notifier != nil {
+			s.notifier.ClearNotifications(ctx, userID, m.Record.Id, targets)
 		}
 	}
 }
