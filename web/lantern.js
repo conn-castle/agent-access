@@ -11,13 +11,14 @@
 
   function resolveCampaign() {
     const params = new URL(window.location.href).searchParams;
-    const source = params.get("utm_source") || "";
-    const campaign = params.get("utm_campaign") || "";
+    const normalize = (name) => (params.get(name) || "").toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+    const source = normalize("utm_source");
+    const campaign = normalize("utm_campaign");
     const raw = source && !campaign.startsWith(source + "_")
       ? source + "_" + (campaign || "referral")
       : campaign;
-    const token = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "_")
-      .replace(/^_+/, "").slice(0, 40).replace(/_+$/, "");
+    const token = raw.slice(0, 40).replace(/_+$/, "");
 
     const storageKey = "app_store_campaign";
     try {
@@ -55,7 +56,7 @@
   }
 
   document.addEventListener("click", (event) => {
-    const link = event.target.closest("a[href]");
+    const link = event.target?.closest?.("a[href]");
     if (!link) return;
     if (link.href.startsWith(appStore)) {
       const placement = link.closest(".app-download") ? "hero"
@@ -73,7 +74,8 @@
   });
 
   document.addEventListener("copy", (event) => {
-    const text = window.getSelection()?.toString() || event.target.closest("code, pre")?.textContent;
+    const target = event.target?.nodeType === 3 ? event.target.parentElement : event.target;
+    const text = window.getSelection()?.toString() || target?.closest?.("code, pre")?.textContent;
     if (text?.includes("brew install conn-castle/tap/agent-access") || text?.includes("agent-access init")) {
       window.posthog?.capture?.("cli_install_copied", { page: window.location.pathname });
     }
