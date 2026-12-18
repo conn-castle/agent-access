@@ -125,12 +125,6 @@ outputStyle = "Concise"
 [agents.claude.agent_specific.env]
 CLAUDE_CODE_AUTO_CONNECT_IDE = "false"
 ENABLE_CLAUDEAI_MCP_SERVERS = "false"
-
-[[instructions.imports]]
-repository = "https://github.com/nicholasjconn/skills.git"
-selectors = ["instructions/rules.md"]
-order = 0
-
 [[instructions.local]]
 selectors = ["conventions.md"]
 order = 40
@@ -138,8 +132,6 @@ order = 40
 [[skills.imports]]
 repository = "https://github.com/nicholasjconn/skills.git"
 selectors = [
-  'skills/tools/tavily-web',
-  'skills/tools/playwright',
   'skills/tools/find-docs',
   'skills/development/implement',
   'skills/development/ship-pr',
@@ -150,12 +142,3 @@ selectors = [
   'skills/development/interface-audit',
   'skills/tools/request-human-auth',
 ]
-
-[[skills.imports]]
-repository = "https://github.com/nicholasjconn/skills.git"
-selectors = [
-  "skills/development/request-human-code-review",
-  "skills/tools/request-human-html-review",
-]
-write_policy = "branch"
-push_branch = "sync/agent-access"

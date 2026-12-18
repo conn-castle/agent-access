@@ -86,18 +86,6 @@
       "tree_hash": "sha256:44f279806a10d9bddba58d1746c67554282b21759c3451017100c1dc674f04ad"
     },
     {
-      "name": "playwright",
-      "repository": "https://github.com/nicholasjconn/skills.git",
-      "selector": "skills/tools/playwright",
-      "selected_path": "skills/tools/playwright",
-      "configured_ref": "",
-      "resolved_ref": "main",
-      "ref_kind": "branch",
-      "tracking": "tracked",
-      "commit": "c468b9bcd5c1deb5d4563d196db96d53f2c6e0a0",
-      "tree_hash": "sha256:245b096f5ecd5e9e124a4e085e2562f848e5dc7d5227cd0e849eae070cd82abd"
-    },
-    {
       "name": "request-human-auth",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/tools/request-human-auth",
@@ -110,30 +98,6 @@
       "tree_hash": "sha256:f74c69dd548e765f4884863608b1f2fc728bb85a04f067cfc64dc2f5c9531d6d"
     },
     {
-      "name": "request-human-code-review",
-      "repository": "https://github.com/nicholasjconn/skills.git",
-      "selector": "skills/development/request-human-code-review",
-      "selected_path": "skills/development/request-human-code-review",
-      "configured_ref": "",
-      "resolved_ref": "main",
-      "ref_kind": "branch",
-      "tracking": "tracked",
-      "commit": "c468b9bcd5c1deb5d4563d196db96d53f2c6e0a0",
-      "tree_hash": "sha256:9e850453c9b49a0beb172c481d026f5cb72a105e8c254cd47d198335f8f3ff69"
-    },
-    {
-      "name": "request-human-html-review",
-      "repository": "https://github.com/nicholasjconn/skills.git",
-      "selector": "skills/tools/request-human-html-review",
-      "selected_path": "skills/tools/request-human-html-review",
-      "configured_ref": "",
-      "resolved_ref": "main",
-      "ref_kind": "branch",
-      "tracking": "tracked",
-      "commit": "c468b9bcd5c1deb5d4563d196db96d53f2c6e0a0",
-      "tree_hash": "sha256:4f614ca6c06f3c7f9ec512a469cb5345903bbb42096f9af89f3119eee800099d"
-    },
-    {
       "name": "ship-pr",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/development/ship-pr",
@@ -144,18 +108,6 @@
       "tracking": "tracked",
       "commit": "c468b9bcd5c1deb5d4563d196db96d53f2c6e0a0",
       "tree_hash": "sha256:c7345be50f3b126a6debb48bd422563b577a9b7535b0e7229378045ab8fb5bb4"
-    },
-    {
-      "name": "tavily-web",
-      "repository": "https://github.com/nicholasjconn/skills.git",
-      "selector": "skills/tools/tavily-web",
-      "selected_path": "skills/tools/tavily-web",
-      "configured_ref": "",
-      "resolved_ref": "main",
-      "ref_kind": "branch",
-      "tracking": "tracked",
-      "commit": "c468b9bcd5c1deb5d4563d196db96d53f2c6e0a0",
-      "tree_hash": "sha256:a5baf8246bf3fcdca14d80a883334aec4d49730ca03bf2ed4340c881a276a9a3"
     }
   ]
 }
