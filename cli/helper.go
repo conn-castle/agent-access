@@ -670,6 +670,12 @@ func (p *attemptLoopbackPolicy) SetDiscoveredListeners(targets []discoveredLoopb
 	}
 }
 
+func (p *attemptLoopbackPolicy) NeedsLiveDiscoveredVerification() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.observedDiscoveredTargets
+}
+
 func normalizeLoopbackPath(p string) string {
 	if p == "" {
 		return "/"
@@ -1749,7 +1755,16 @@ func runPTYAttempt(
 						lbStart := time.Now()
 						var lbResp *pb.LoopbackHTTPResponse
 						rejected := false
-						dialHosts, allowErr := lbPolicy.Authorize(reqCopy)
+						var dialHosts []string
+						var allowErr error
+						if lbPolicy.NeedsLiveDiscoveredVerification() {
+							if verifyErr := listenerWatcher.VerifyNow(attemptCtx); verifyErr != nil {
+								allowErr = fmt.Errorf("loopback replay rejected: unable to verify active child loopback listener: %w", verifyErr)
+							}
+						}
+						if allowErr == nil {
+							dialHosts, allowErr = lbPolicy.Authorize(reqCopy)
+						}
 						if allowErr != nil {
 							rejected = true
 							lbResp = &pb.LoopbackHTTPResponse{

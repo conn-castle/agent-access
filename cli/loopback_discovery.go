@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"net/url"
@@ -301,9 +302,14 @@ func isExternalNonLoopbackURL(rawURL string) bool {
 	return host != "localhost" && host != "127.0.0.1" && host != "::1"
 }
 
+type watcherVerifyReq struct {
+	reply chan error
+}
+
 type childLoopbackWatcher struct {
 	cancel    context.CancelFunc
 	refreshCh chan chan struct{}
+	verifyCh  chan watcherVerifyReq
 	doneCh    chan struct{}
 	stopOnce  sync.Once
 }
@@ -317,6 +323,7 @@ func startChildLoopbackWatcher(
 	w := &childLoopbackWatcher{
 		cancel:    cancel,
 		refreshCh: make(chan chan struct{}, 4),
+		verifyCh:  make(chan watcherVerifyReq),
 		doneCh:    make(chan struct{}),
 	}
 	if rootPID <= 0 {
@@ -328,15 +335,24 @@ func startChildLoopbackWatcher(
 		defer close(w.doneCh)
 		var last []discoveredLoopbackTarget
 
-		pollOnce := func() {
+		pollOnce := func() error {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, loopbackDiscoveryPollTimeout)
 			targets, err := discoverChildLoopbackListenersFn(pCtx, rootPID)
 			pCancel()
-			if err != nil || ctx.Err() != nil {
-				return
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if len(last) > 0 {
+					last = nil
+					if onChange != nil {
+						onChange(nil)
+					}
+				}
+				return err
 			}
 			normalized := normalizeDiscoveredTargets(targets)
 			if !slices.Equal(normalized, last) {
@@ -345,6 +361,7 @@ func startChildLoopbackWatcher(
 					onChange(slices.Clone(normalized))
 				}
 			}
+			return nil
 		}
 
 		interval := loopbackDiscoveryPollInterval
@@ -358,17 +375,44 @@ func startChildLoopbackWatcher(
 			select {
 			case <-ctx.Done():
 				return
+			case req := <-w.verifyCh:
+				req.reply <- pollOnce()
 			case ack := <-w.refreshCh:
-				pollOnce()
+				_ = pollOnce()
 				if ack != nil {
 					close(ack)
 				}
 			case <-ticker.C:
-				pollOnce()
+				_ = pollOnce()
 			}
 		}
 	}()
 	return w
+}
+
+// VerifyNow performs a serialized live discovery pass and returns any
+// inspection failure so callers fail closed before replaying to a discovered
+// loopback target.
+func (w *childLoopbackWatcher) VerifyNow(ctx context.Context) error {
+	if w == nil {
+		return errors.New("child loopback listener watcher is unavailable")
+	}
+	reply := make(chan error, 1)
+	select {
+	case <-w.doneCh:
+		return errors.New("child loopback listener watcher stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	case w.verifyCh <- watcherVerifyReq{reply: reply}:
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-w.doneCh:
+		return errors.New("child loopback listener watcher stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // RefreshNow requests an immediate serialized discovery pass and waits up to

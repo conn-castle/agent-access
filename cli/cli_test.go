@@ -1233,17 +1233,36 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 }
 
 func TestLoopbackDiscoveryHelperProcess(t *testing.T) {
-	if os.Getenv("AGENT_ACCESS_TEST_CHILD_LISTENER") != "1" {
+	mode := os.Getenv("AGENT_ACCESS_TEST_CHILD_LISTENER")
+	if mode != "1" && mode != "http" {
 		return
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		os.Exit(2)
 	}
-	fmt.Fprintf(os.Stdout, "%d\n", ln.Addr().(*net.TCPAddr).Port)
+	port := ln.Addr().(*net.TCPAddr).Port
+	var srv *http.Server
+	if mode == "http" {
+		srv = &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "CHILD_OK")
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		fmt.Fprintf(os.Stdout, "PORT=%d\n", port)
+		fmt.Fprintln(os.Stdout, "https://circleci.com/oauth/authorize?request_uri=urn:example")
+	} else {
+		fmt.Fprintf(os.Stdout, "%d\n", port)
+	}
 	reader := bufio.NewReader(os.Stdin)
 	_, _ = reader.ReadString('\n')
-	_ = ln.Close()
+	if srv != nil {
+		_ = srv.Close()
+	} else {
+		_ = ln.Close()
+	}
 	fmt.Fprintln(os.Stdout, "closed")
 	_, _ = reader.ReadString('\n')
 	os.Exit(0)
@@ -1351,6 +1370,288 @@ func TestChildLoopbackDiscovery(t *testing.T) {
 	if p6 := parseProcNetTCP(tcp6, true, inodes); len(p6) != 1 || p6[0] != (discoveredLoopbackTarget{host: "::1", port: 0xC005}) {
 		t.Fatalf("unexpected /proc/net/tcp6 parse: %+v", p6)
 	}
+}
+
+func TestDiscoveredLoopbackRecheckRejectsPortTakeoverAndInspectionFailure(t *testing.T) {
+	t.Run("InspectionFailureWithdrawsStaleTargetsWithoutFallback", func(t *testing.T) {
+		origDiscover := discoverChildLoopbackListenersFn
+		origInterval := loopbackDiscoveryPollInterval
+		defer func() {
+			discoverChildLoopbackListenersFn = origDiscover
+			loopbackDiscoveryPollInterval = origInterval
+		}()
+
+		var failInspection atomic.Bool
+		discoverChildLoopbackListenersFn = func(context.Context, int) ([]discoveredLoopbackTarget, error) {
+			if failInspection.Load() {
+				return nil, errors.New("socket inspection failed")
+			}
+			return []discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}}, nil
+		}
+		loopbackDiscoveryPollInterval = 10 * time.Second
+
+		pol := newAttemptLoopbackPolicy()
+		pol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
+		var changesMu sync.Mutex
+		var updates [][]discoveredLoopbackTarget
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w := startChildLoopbackWatcher(ctx, os.Getpid(), func(targets []discoveredLoopbackTarget) {
+			pol.SetDiscoveredListeners(targets)
+			changesMu.Lock()
+			updates = append(updates, targets)
+			changesMu.Unlock()
+		})
+		defer w.Stop()
+
+		if err := w.VerifyNow(ctx); err != nil {
+			t.Fatalf("initial VerifyNow: %v", err)
+		}
+		req := &pb.LoopbackHTTPRequest{
+			CorrelationId: "c-live",
+			Port:          49152,
+			Method:        "GET",
+			PathAndQuery:  "/callback?code=ok",
+			HostHeader:    "127.0.0.1:49152",
+		}
+		if err := pol.Allows(req); err != nil {
+			t.Fatalf("expected active discovered target to be allowed: %v", err)
+		}
+
+		// Inspection error must fail VerifyNow, withdraw stale targets, and NOT re-enable one-shot pasted fallback.
+		failInspection.Store(true)
+		if err := w.VerifyNow(ctx); err == nil {
+			t.Fatal("expected VerifyNow to fail when inspection fails")
+		}
+		if err := pol.Allows(req); err == nil {
+			t.Fatal("expected stale discovered target to be rejected after inspection failure (without fallback)")
+		}
+		changesMu.Lock()
+		gotUpdates := len(updates)
+		lastEmpty := gotUpdates >= 2 && len(updates[gotUpdates-1]) == 0
+		changesMu.Unlock()
+		if !lastEmpty {
+			t.Fatalf("expected stale targets to be withdrawn via onChange(nil), updates=%+v", updates)
+		}
+	})
+
+	t.Run("PortTakeoverByUnrelatedListenerRejectedBeforeNextPoll", func(t *testing.T) {
+		origInterval := loopbackDiscoveryPollInterval
+		loopbackDiscoveryPollInterval = 10 * time.Second
+		defer func() { loopbackDiscoveryPollInterval = origInterval }()
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		t.Setenv("AGENT_ACCESS_TEST_CHILD_LISTENER", "http")
+
+		hostKey := make([]byte, e2ee.KeySize)
+		if _, err := rand.Read(hostKey); err != nil {
+			t.Fatalf("rand hostKey: %v", err)
+		}
+		const reqID = "req_0123456789abcdef0123456789abcde9"
+		var (
+			childPort     uint32
+			unrelatedHits atomic.Int32
+			takeoverDone  = make(chan struct{})
+			testErrCh     = make(chan error, 1)
+		)
+		var unrelatedLn net.Listener
+		var unrelatedSrv *http.Server
+		defer func() {
+			if unrelatedSrv != nil {
+				_ = unrelatedSrv.Close()
+			}
+			if unrelatedLn != nil {
+				_ = unrelatedLn.Close()
+			}
+		}()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, hostNonce := acceptTestHostSession(t, w, r, reqID)
+			if conn == nil {
+				return
+			}
+			defer conn.CloseNow()
+			appNonce := make([]byte, protocol.SessionNonceSize)
+			_, _ = rand.Read(appNonce)
+			appCipher, err := e2ee.NewSessionCipher(hostKey, reqID, 1, pb.FrameDirection_FRAME_DIRECTION_APP_TO_HOST, hostNonce, appNonce)
+			if err != nil {
+				testErrCh <- err
+				return
+			}
+			sendApp := func(sf *pb.SessionFrame) error {
+				wf, err := appCipher.Seal(sf, pb.CommandOutcome_COMMAND_OUTCOME_UNSPECIFIED)
+				if err != nil {
+					return err
+				}
+				return writeSocketFrame(r.Context(), conn, &pb.RelaySocketFrame{
+					Kind: &pb.RelaySocketFrame_WireFrame{WireFrame: wf},
+				})
+			}
+			if err := sendApp(&pb.SessionFrame{
+				Payload: &pb.SessionFrame_StartCommand{
+					StartCommand: &pb.StartCommand{
+						Cols:                      80,
+						Rows:                      24,
+						HostNonce:                 hostNonce,
+						AppNonce:                  appNonce,
+						SupportsLoopbackListeners: true,
+					},
+				},
+			}); err != nil {
+				testErrCh <- err
+				return
+			}
+
+			var termBuf strings.Builder
+			sentFirstCB := false
+			sentClose := false
+			sentTakeoverCB := false
+			sawRevoked := false
+			for {
+				sockFrame, err := readTestRelaySocketFrame(r.Context(), conn)
+				if err != nil {
+					testErrCh <- err
+					return
+				}
+				wf := sockFrame.GetWireFrame()
+				if wf == nil {
+					continue
+				}
+				sf, err := appCipher.Open(wf)
+				if err != nil {
+					testErrCh <- err
+					return
+				}
+				switch p := sf.Payload.(type) {
+				case *pb.SessionFrame_LoopbackListeners:
+					if len(p.LoopbackListeners.Targets) == 1 && childPort == 0 {
+						childPort = p.LoopbackListeners.Targets[0].Port
+					} else if len(p.LoopbackListeners.Targets) == 0 && sentTakeoverCB {
+						sawRevoked = true
+					}
+				case *pb.SessionFrame_CapturedUrl:
+					if !sentFirstCB && childPort != 0 {
+						sentFirstCB = true
+						_ = sendApp(&pb.SessionFrame{
+							Payload: &pb.SessionFrame_LoopbackHttpRequest{
+								LoopbackHttpRequest: &pb.LoopbackHTTPRequest{
+									CorrelationId: "cb-child",
+									Port:          childPort,
+									Method:        "GET",
+									PathAndQuery:  "/callback?code=child",
+									HostHeader:    fmt.Sprintf("127.0.0.1:%d", childPort),
+								},
+							},
+						})
+					}
+				case *pb.SessionFrame_TerminalOutput:
+					termBuf.Write(p.TerminalOutput.Data)
+					if sentClose && !sentTakeoverCB && strings.Contains(termBuf.String(), "closed") {
+						// Bind an unrelated listener in this test process on the exact same port.
+						addr := fmt.Sprintf("127.0.0.1:%d", childPort)
+						var bindErr error
+						for range 20 {
+							unrelatedLn, bindErr = net.Listen("tcp", addr)
+							if bindErr == nil {
+								break
+							}
+							time.Sleep(15 * time.Millisecond)
+						}
+						if bindErr != nil {
+							testErrCh <- fmt.Errorf("bind unrelated listener on %s: %w", addr, bindErr)
+							return
+						}
+						unrelatedSrv = &http.Server{
+							Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+								unrelatedHits.Add(1)
+								w.WriteHeader(http.StatusOK)
+								_, _ = io.WriteString(w, "UNRELATED_HIJACK")
+							}),
+						}
+						go func() { _ = unrelatedSrv.Serve(unrelatedLn) }()
+						sentTakeoverCB = true
+						_ = sendApp(&pb.SessionFrame{
+							Payload: &pb.SessionFrame_LoopbackHttpRequest{
+								LoopbackHttpRequest: &pb.LoopbackHTTPRequest{
+									CorrelationId: "cb-takeover",
+									Port:          childPort,
+									Method:        "GET",
+									PathAndQuery:  "/callback?code=hijack",
+									HostHeader:    fmt.Sprintf("127.0.0.1:%d", childPort),
+								},
+							},
+						})
+					}
+				case *pb.SessionFrame_LoopbackHttpResponse:
+					switch p.LoopbackHttpResponse.CorrelationId {
+					case "cb-child":
+						if p.LoopbackHttpResponse.StatusCode != 200 || string(p.LoopbackHttpResponse.Body) != "CHILD_OK" {
+							testErrCh <- fmt.Errorf("unexpected child callback response: status=%d body=%q err=%q",
+								p.LoopbackHttpResponse.StatusCode, string(p.LoopbackHttpResponse.Body), p.LoopbackHttpResponse.ErrorMessage)
+							return
+						}
+						sentClose = true
+						_ = sendApp(&pb.SessionFrame{
+							Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("close\n")}},
+						})
+					case "cb-takeover":
+						if strings.TrimSpace(p.LoopbackHttpResponse.ErrorMessage) == "" || p.LoopbackHttpResponse.StatusCode != 0 {
+							testErrCh <- fmt.Errorf("expected takeover callback to be rejected, got status=%d body=%q err=%q",
+								p.LoopbackHttpResponse.StatusCode, string(p.LoopbackHttpResponse.Body), p.LoopbackHttpResponse.ErrorMessage)
+							return
+						}
+						_ = sendApp(&pb.SessionFrame{
+							Payload: &pb.SessionFrame_StdinInput{StdinInput: &pb.StdinInput{Data: []byte("exit\n")}},
+						})
+					}
+				case *pb.SessionFrame_CommandExited:
+					if !sawRevoked {
+						testErrCh <- errors.New("expected empty LoopbackListeners revocation frame after port takeover")
+						return
+					}
+					close(takeoverDone)
+					return
+				}
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(srv.URL, "tok")
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		hs, err := dialAndJoinHostSession(ctx, client, reqID, 1)
+		if err != nil {
+			t.Fatalf("dialAndJoinHostSession: %v", err)
+		}
+		defer hs.closeNormal()
+
+		var highest uint32
+		var nextGen atomic.Uint64
+		nextGen.Store(1)
+		_, _, _ = serveHostConnection(
+			ctx, hs, &nextGen, nil, hostKey, reqID,
+			[]string{exe, "-test.run=^TestLoopbackDiscoveryHelperProcess$"},
+			&highest, 0, 0,
+		)
+
+		select {
+		case err := <-testErrCh:
+			t.Fatal(err)
+		case <-takeoverDone:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for port takeover verification test")
+		}
+		if hits := unrelatedHits.Load(); hits != 0 {
+			t.Fatalf("unrelated listener received %d callback(s), want 0", hits)
+		}
+	})
 }
 
 func acceptTestHostSession(t *testing.T, w http.ResponseWriter, r *http.Request, wantReqID string) (*websocket.Conn, []byte) {
