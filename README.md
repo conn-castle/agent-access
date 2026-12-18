@@ -1,65 +1,90 @@
-# Agent Access
+<p align="center">
+  <img src="web/images/agent-access.svg" width="80" alt="">
+</p>
 
-Hosted cross-device authentication relay for AI agents ([agent-access.dev](https://agent-access.dev)).
+<h1 align="center">Agent Access</h1>
 
-Agent Access solves a recurring problem when running coding agents: short-lived CLI logins (`gh auth login`, `aws sso login`, `gcloud auth login`, OAuth browser flows, device-code flows) expire before a human sees them.
+<p align="center">Start your AI agent’s CLI login from your Mac, iPhone, or iPad when you’re ready.</p>
 
-- **For agents (`agent-access` CLI):** submit a durable auth request with clear context, wait safely without losing progress on timeouts, and receive an unambiguous terminal state.
-- **For humans (native macOS, iPhone, and iPad app):** get calm, non-disruptive notifications when an agent needs authentication, review the exact command and reason, and finish the login in seconds—even away from your desk.
+<p align="center">
+  <a href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072"><img src="web/images/app-store.svg" height="48" alt="Download on the App Store for iPhone and iPad"></a>
+</p>
 
-## Install
+<p align="center">
+  <a href="https://agent-access.dev">Website</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#2-install-the-cli-and-pair-a-host">Install the CLI</a> ·
+  <a href="https://github.com/conn-castle/agent-access/releases">Releases</a>
+</p>
 
-### CLI (macOS & Linux)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/images/mac-request-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="web/images/mac-request.webp">
+    <img src="web/images/mac-request.webp" width="294" alt="Mac panel showing why the agent needs GitHub access and the gh auth login --web command">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/images/iphone-request-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="web/images/iphone-request.webp">
+    <img src="web/images/iphone-request.webp" width="155" alt="GitHub login request on iPhone with Start, Snooze, and Deny controls">
+  </picture>
+</p>
 
-Install via Homebrew:
+## How it works
 
-```bash
-brew install conn-castle/tap/agent-access
-```
-
-To move an existing Cask install, run `brew update`, then
-`brew uninstall --cask agent-access`, then the install command above. Keep
-your configuration and credentials by omitting `--zap`.
-
-Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.txt` are also published on [GitHub Releases](https://github.com/conn-castle/agent-access/releases). Install standalone binaries into a user-writable directory such as `~/.local/bin/agent-access` so automatic CLI updates work without `sudo`.
-
-The CLI automatically checks the relay for newer releases on `init` and `request` and updates itself seamlessly (set `AGENT_ACCESS_NO_AUTO_UPDATE=1` to disable).
-
-### Apple App (macOS, iPhone & iPad)
-
-Pairing a host requires the Agent Access app. See [pricing and app availability](https://agent-access.dev/#pricing).
+When your agent needs to sign in, it sends you the command and the reason. Review both, tap **Start**, and finish signing in. The command runs on the agent’s machine only after you tap **Start**, so a short-lived login link won’t expire while you’re away.
 
 ## Quickstart
 
-### 1. Pair a host
+### 1. Get the Apple app
 
-On each machine where your AI agents run:
+[Download Agent Access on the App Store](https://apps.apple.com/us/app/agent-access-human-auth/id6846289072) for iPhone and iPad. Mac testers can update through TestFlight. See [pricing and availability](https://agent-access.dev/#pricing).
+
+### 2. Install the CLI and pair a host
+
+On each Mac or Linux machine where your agents run, use Homebrew. If you previously installed the cask, [migrate it first](#installation-notes).
 
 ```bash
+brew install conn-castle/tap/agent-access
 agent-access init
 ```
 
-Open **Agent Access** on your Mac, iPhone, or iPad → **Devices → Add Host**, and scan the QR code (or paste the pairing code).
+In Agent Access, open **Devices → Add Host** and scan the QR code or paste the pairing code.
 
-### 2. Request authentication (called by an agent)
+### 3. Request a login and wait for Start
+
+For example, an agent that needs GitHub access can run the following with the GitHub CLI installed on the host.
 
 ```bash
 REQ_ID=$(agent-access request \
-  --reason "Create a pull request and inspect CI status" \
+  --reason "Open a pull request on GitHub." \
   --account "work-github" \
   --harness "claude" \
   --model "fable" \
   -- gh auth login --web)
+
+agent-access wait --timeout 60s "$REQ_ID"
 ```
 
-`agent-access request` immediately returns the request ID and spawns a detached local helper that stays ready to run the command inside a PTY once you tap **Start** in the Apple app.
+Tap **Start** in the app to run `gh auth login --web`, then complete the GitHub login. If `wait` times out, the request stays active. Run `wait` again with the same ID.
 
-### 3. Wait for completion or check status
+## CLI reference
+
+### Installation notes
+
+To move an existing Cask install, run `brew update`, then
+`brew uninstall --cask agent-access`, then the [Homebrew install command](#2-install-the-cli-and-pair-a-host). Keep
+your configuration and credentials by omitting `--zap`.
+
+Prebuilt release tarballs (macOS `arm64`, Linux `amd64`/`arm64`) and `checksums.txt` are also published on [GitHub Releases](https://github.com/conn-castle/agent-access/releases). Install standalone binaries into a user-writable directory such as `~/.local/bin/agent-access` so automatic CLI updates work without `sudo`.
+
+The CLI automatically checks the relay for newer releases on `init` and `request` and updates itself (set `AGENT_ACCESS_NO_AUTO_UPDATE=1` to disable).
+
+### Wait for completion or check status
+
+`agent-access request` immediately returns a request ID and launches a detached local helper. The helper waits for **Start** before running the command in a pseudoterminal (PTY).
 
 ```bash
-# Wait up to 60s (timeouts do NOT cancel the request)
-agent-access wait --timeout 60s "$REQ_ID"
-
 # Check current state immediately
 agent-access wait --timeout 0 "$REQ_ID"
 
@@ -69,7 +94,7 @@ agent-access wait --timeout 60s --json "$REQ_ID"
 
 With CLI and Apple app 0.2.0 or later, when you deny a request in the Apple app you can optionally type a short reason (for example, "wrong AWS account, retry with the prod profile"). The reason is end-to-end encrypted and returned to the agent: `wait` prints `denied (reason=<text>)`, or `"deny_reason": "<text>"` with `--json`. A denial without a reason prints plain `denied` and omits `deny_reason`.
 
-### 4. Cancel an active request
+### Cancel an active request
 
 ```bash
 agent-access cancel "$REQ_ID"
@@ -92,7 +117,7 @@ Run `agent-access <command> --help` for full flag details.
 
 ## Security & Zero-Trust Architecture
 
-Agent Access is designed so the hosted relay (`https://relay.agent-access.dev`) never sees plaintext commands, reasons, OAuth URLs, authorization codes, or credentials:
+The hosted relay uses `https://api.agent-access.dev` for requests and `wss://ws.agent-access.dev` for live sessions. End-to-end encryption keeps commands, reasons, OAuth URLs, authorization codes, and provider credentials private from the relay.
 
 - **End-to-End Encryption (E2EE):** A 32-byte Account Key is generated on your Apple device and synced only via iCloud Keychain. Each paired host receives a unique HKDF-derived host key sealed over MITM-resistant HPKE during pairing.
 - **Authenticated Session Framing:** Live PTY output, stdin, captured URLs, and tunneled `127.0.0.1` OAuth loopback callbacks are encrypted end-to-end with per-request, per-direction counter nonces and associated data (AAD).
@@ -106,7 +131,7 @@ Agent Access is designed so the hosted relay (`https://relay.agent-access.dev`) 
 - `protocol/` — Canonical Protobuf wire schema (`agentaccess.proto`) and generated Go/Swift types
 - `internal/e2ee/` — Shared Go E2EE primitives (cross-verified with Swift interop tests)
 - `apple/` — Native SwiftUI/AppKit macOS app, iOS/iPadOS app, and `AgentAccessCore` Swift package
-- `infra/` — AWS CDK (TypeScript) infrastructure stack (Fargate, ALB, DynamoDB, CloudWatch)
+- `infra/` — AWS CDK (TypeScript) for API Gateway, Lambda, DynamoDB, CloudWatch, and the legacy Fargate relay
 - `web/` — Static site and Cloudflare Pages Function for `agent-access.dev`
 
 ## Development
