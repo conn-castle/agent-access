@@ -158,6 +158,10 @@ public final class LoopbackForwarder: @unchecked Sendable {
         }
     }
 
+    public func stopAndWait() async {
+        await stopAndWaitForCancellation()
+    }
+
     private func detachActiveResources() -> ([NWListener], [NWConnection], [Task<Void, Never>]) {
         lock.withLock {
             isStarted = false

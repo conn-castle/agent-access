@@ -1117,10 +1117,12 @@ struct MacLoopbackHandlerTests {
         return true
     })
 
-    func context(local: Bool) -> LoopbackForwardContext {
+    let localSessionID = UUID()
+    let remoteSessionID = UUID()
+    func context(local: Bool, sessionID: UUID, targets: [LoopbackTarget]) -> LoopbackForwardContext {
         LoopbackForwardContext(
-            requestID: "req-par", attempt: 1, hostID: "host-par",
-            isLocalMacHost: local, discoveredLoopbackTargets: discovered
+            requestID: "req-par", attempt: 1, sessionInstanceID: sessionID, hostID: "host-par",
+            isLocalMacHost: local, discoveredLoopbackTargets: targets
         ) { req in
             recorder.recordForwardedRequest(req)
             var resp = Agentaccess_V1_LoopbackHTTPResponse()
@@ -1131,14 +1133,22 @@ struct MacLoopbackHandlerTests {
         }
     }
 
-    try await handler.openCapturedURL(parURL, context: context(local: true))
+    // Same-machine Mac host never binds a forwarder on open or reconcile.
+    try await handler.openCapturedURL(parURL, context: context(local: true, sessionID: localSessionID, targets: discovered))
+    try await handler.reconcileLoopbackListeners(context: context(local: true, sessionID: localSessionID, targets: discovered))
     #expect(recorder.openedURLs == [parURL])
     #expect(await handler.activeForwarderCount == 0)
 
-    let remoteCtx = context(local: false)
-    try await handler.openCapturedURL(parURL, context: remoteCtx)
+    // Opening PAR URL before discovery completes opens the browser once with 0 forwarders;
+    // a subsequent listener advertisement starts forwarding without reopening the browser.
+    try await handler.openCapturedURL(parURL, context: context(local: false, sessionID: remoteSessionID, targets: []))
+    #expect(recorder.openedURLs.count == 2)
+    #expect(await handler.activeForwarderCount == 0)
+
+    try await handler.reconcileLoopbackListeners(context: context(local: false, sessionID: remoteSessionID, targets: discovered))
+    #expect(recorder.openedURLs.count == 2)
     #expect(await handler.activeForwarderCount == 1)
-    #expect(await handler.hasActiveForwarder(for: remoteCtx.sessionInstanceID))
+    #expect(await handler.hasActiveForwarder(for: remoteSessionID))
 
     let urlSession = URLSession(configuration: .ephemeral)
     defer { urlSession.invalidateAndCancel() }
@@ -1149,8 +1159,18 @@ struct MacLoopbackHandlerTests {
     #expect(recorder.forwardedRequests[0].port == UInt32(port))
     #expect(recorder.forwardedRequests[0].pathAndQuery == "/callback?code=par-ok")
 
-    await handler.cancelActiveListeners()
+    // Withdrawing listeners releases the bound port without reopening the browser.
+    try await handler.reconcileLoopbackListeners(context: context(local: false, sessionID: remoteSessionID, targets: []))
+    #expect(recorder.openedURLs.count == 2)
     #expect(await handler.activeForwarderCount == 0)
+    #expect(await !handler.hasActiveForwarder(for: remoteSessionID))
+
+    let rebindCheck = LoopbackForwarder(
+        target: discovered[0],
+        context: context(local: false, sessionID: remoteSessionID, targets: discovered)
+    )
+    try await rebindCheck.start()
+    await rebindCheck.stopAndWait()
 }
 }
 

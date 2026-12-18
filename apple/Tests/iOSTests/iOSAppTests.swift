@@ -576,24 +576,56 @@ struct iOSAppTests {
         #expect(controller.activeForwarder == nil)
         #expect(!fourthForwarder.isListening)
 
-        // Opaque PAR URL (no redirect_uri) starts forwarder from host-advertised discoveredLoopbackTargets.
+        // Opaque PAR URL opened before discovery completes reconciles late targets and withdrawals
+        // without re-presenting Safari.
         let parPort = try await findAvailableLoopbackPort()
         let parTarget = LoopbackTarget(port: parPort, expectedPath: nil, host: "127.0.0.1")
-        let parCtx = LoopbackForwardContext(
-            requestID: "req-par",
-            attempt: 1,
-            sessionInstanceID: UUID(),
-            hostID: "host-1",
-            isLocalMacHost: false,
-            discoveredLoopbackTargets: [parTarget]
-        ) { _ in Agentaccess_V1_LoopbackHTTPResponse() }
+        let parSessionID = UUID()
+        let parRecorded = RecordedForwardRequests()
+        func makeParContext(targets: [LoopbackTarget]) -> LoopbackForwardContext {
+            LoopbackForwardContext(
+                requestID: "req-par",
+                attempt: 1,
+                sessionInstanceID: parSessionID,
+                hostID: "host-1",
+                isLocalMacHost: false,
+                discoveredLoopbackTargets: targets
+            ) { req in
+                await parRecorded.append(req)
+                var resp = Agentaccess_V1_LoopbackHTTPResponse()
+                resp.correlationID = req.correlationID
+                resp.statusCode = 200
+                resp.body = Data("IOS PAR OK".utf8)
+                return resp
+            }
+        }
         let parURL = URL(string: "https://circleci.com/oauth/authorize?request_uri=urn:example")!
-        try await controller.openCapturedURL(parURL, context: parCtx)
+        try await controller.openCapturedURL(parURL, context: makeParContext(targets: []))
+        let presentationsAfterOpen = controller.presentationCount
+        #expect(controller.activeForwarders.isEmpty)
+
+        try await controller.reconcileLoopbackListeners(context: makeParContext(targets: [parTarget]))
+        #expect(controller.presentationCount == presentationsAfterOpen)
         let parForwarder = try #require(controller.activeForwarder)
         #expect(parForwarder.target == parTarget)
         #expect(parForwarder.isListening)
-        controller.stopForwarding()
-        #expect(controller.activeForwarder == nil)
+
+        let parReply = try await sendRawTCPHTTPRequest(
+            host: .ipv4(.loopback),
+            port: parPort,
+            request: "GET /callback?code=ios-late HTTP/1.1\r\nHost: 127.0.0.1:\(parPort)\r\n\r\n"
+        )
+        #expect(String(decoding: parReply, as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(await parRecorded.requests.count == 1)
+
+        try await controller.reconcileLoopbackListeners(context: makeParContext(targets: []))
+        #expect(controller.presentationCount == presentationsAfterOpen)
+        #expect(controller.activeForwarders.isEmpty)
+        #expect(!parForwarder.isListening)
+        let rebindProbe = LoopbackForwarder(target: parTarget, context: makeParContext(targets: [parTarget]))
+        try await rebindProbe.start()
+        await rebindProbe.stopAndWait()
+        controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false)
     }
 
     @Test

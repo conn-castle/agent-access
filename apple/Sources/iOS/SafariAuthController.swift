@@ -14,8 +14,10 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     public private(set) var lastForwarderError: String?
 
     private weak var presentedSafariController: SFSafariViewController?
+    private var activeOpenedSession: (sessionInstanceID: UUID, url: URL)?
     private var startingForwarders: [LoopbackForwarder] = []
     private var forwarderGeneration: UInt64 = 0
+    private(set) var presentationCount: Int = 0
     nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
     nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
 
@@ -68,8 +70,10 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     }
 
     public func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws {
-        stopForwarding()
-        let expectedGeneration = forwarderGeneration
+        let expectedGeneration = await stopForwardingAndWait(clearOpenedSession: true)
+        guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
+            throw CancellationError()
+        }
         lastForwarderError = nil
 
         if !context.isLocalMacHost {
@@ -82,7 +86,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
                     let forwarder = LoopbackForwarder(target: target, context: context)
                     startingForwarders.append(forwarder)
                     try await forwarder.start()
-                    guard forwarderGeneration == expectedGeneration else {
+                    guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
                         forwarder.stop()
                         throw CancellationError()
                     }
@@ -100,11 +104,118 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         }
 
         lastOpenedURL = url
-        try await presentSafariViewController(url: url)
+        do {
+            try await presentSafariViewController(url: url, expectedGeneration: expectedGeneration)
+        } catch {
+            if forwarderGeneration == expectedGeneration {
+                stopForwarding()
+            }
+            throw error
+        }
+
+        activeOpenedSession = (sessionInstanceID: context.sessionInstanceID, url: url)
+    }
+
+    public func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws {
+        guard presentedSafariController != nil,
+              let activeOpenedSession,
+              activeOpenedSession.sessionInstanceID == context.sessionInstanceID else {
+            return
+        }
+
+        if context.isLocalMacHost {
+            await stopForwardingAndWait(clearOpenedSession: true)
+            lastForwarderError = nil
+            return
+        }
+
+        let desiredTargets = LoopbackForwarder.resolveTargets(
+            for: activeOpenedSession.url,
+            discoveredTargets: context.discoveredLoopbackTargets
+        )
+        if desiredTargets.isEmpty {
+            await stopForwardingAndWait(clearOpenedSession: false)
+            lastForwarderError = nil
+            return
+        }
+
+        let desiredSet = Set(desiredTargets)
+        var keptByTarget: [LoopbackTarget: LoopbackForwarder] = [:]
+        var removed: [LoopbackForwarder] = []
+        for forwarder in activeForwarders {
+            if forwarder.sessionInstanceID == context.sessionInstanceID,
+               desiredSet.contains(forwarder.target),
+               forwarder.isListening,
+               keptByTarget[forwarder.target] == nil {
+                keptByTarget[forwarder.target] = forwarder
+            } else {
+                removed.append(forwarder)
+            }
+        }
+
+        let targetsToStart = desiredTargets.filter { keptByTarget[$0] == nil }
+        if removed.isEmpty && targetsToStart.isEmpty {
+            lastForwarderError = nil
+            return
+        }
+
+        forwarderGeneration &+= 1
+        let expectedGeneration = forwarderGeneration
+        let staleStarting = startingForwarders
+        startingForwarders.removeAll()
+        activeForwarders = desiredTargets.compactMap { keptByTarget[$0] }
+
+        for forwarder in staleStarting + removed {
+            await forwarder.stopAndWait()
+        }
+
+        guard forwarderGeneration == expectedGeneration,
+              !Task.isCancelled,
+              presentedSafariController != nil else {
+            throw CancellationError()
+        }
+
+        var startedByTarget: [LoopbackTarget: LoopbackForwarder] = [:]
+        do {
+            for target in targetsToStart {
+                let forwarder = LoopbackForwarder(target: target, context: context)
+                startingForwarders.append(forwarder)
+                try await forwarder.start()
+                guard forwarderGeneration == expectedGeneration,
+                      !Task.isCancelled,
+                      presentedSafariController != nil else {
+                    forwarder.stop()
+                    throw CancellationError()
+                }
+                startedByTarget[target] = forwarder
+            }
+            startingForwarders.removeAll()
+            activeForwarders = desiredTargets.compactMap { keptByTarget[$0] ?? startedByTarget[$0] }
+            lastForwarderError = nil
+        } catch {
+            guard forwarderGeneration == expectedGeneration else {
+                for forwarder in startedByTarget.values {
+                    forwarder.stop()
+                }
+                throw CancellationError()
+            }
+            for forwarder in startingForwarders {
+                forwarder.stop()
+            }
+            startingForwarders.removeAll()
+            for forwarder in startedByTarget.values {
+                forwarder.stop()
+            }
+            if !(error is CancellationError) {
+                lastForwarderError = error.localizedDescription
+            }
+            throw error
+        }
     }
 
     public func clearBrowserSession() async throws {
         DiagnosticLog.info("ios.safari", "clear_browser_session")
+        activeOpenedSession = nil
         stopForwarding()
         lastForwarderError = nil
         dismissPresentedSafari(reason: "clear_browser_session", animated: false)
@@ -113,13 +224,17 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
 
     public func syncActiveSession(sessionInstanceID: UUID?, isCompleted: Bool, isFailed: Bool = false) {
         guard let sessionInstanceID, !isCompleted, !isFailed else {
+            activeOpenedSession = nil
             stopForwarding()
             let reason = isCompleted ? "completed" : (isFailed ? "failed" : "ended")
             dismissPresentedSafari(reason: reason, animated: true)
             return
         }
-        if let current = activeForwarders.first ?? startingForwarders.first,
-           current.sessionInstanceID != sessionInstanceID {
+        let currentSessionID = activeOpenedSession?.sessionInstanceID
+            ?? activeForwarders.first?.sessionInstanceID
+            ?? startingForwarders.first?.sessionInstanceID
+        if let currentSessionID, currentSessionID != sessionInstanceID {
+            activeOpenedSession = nil
             stopForwarding()
             dismissPresentedSafari(reason: "session_changed", animated: false)
         }
@@ -178,7 +293,23 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         activeForwarders.removeAll()
     }
 
-    private func presentSafariViewController(url: URL) async throws {
+    @discardableResult
+    private func stopForwardingAndWait(clearOpenedSession: Bool) async -> UInt64 {
+        forwarderGeneration &+= 1
+        let expectedGeneration = forwarderGeneration
+        if clearOpenedSession {
+            activeOpenedSession = nil
+        }
+        let toStop = startingForwarders + activeForwarders
+        startingForwarders.removeAll()
+        activeForwarders.removeAll()
+        for forwarder in toStop {
+            await forwarder.stopAndWait()
+        }
+        return expectedGeneration
+    }
+
+    private func presentSafariViewController(url: URL, expectedGeneration: UInt64) async throws {
         if let existing = presentedSafariController {
             presentedSafariController = nil
             if existing.presentingViewController != nil {
@@ -188,6 +319,9 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
                     }
                 }
             }
+        }
+        guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
+            throw CancellationError()
         }
         try presentNewSafariViewController(url: url)
     }
@@ -212,6 +346,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         safariVC.dismissButtonStyle = .done
         safariVC.modalPresentationStyle = .pageSheet
         presentedSafariController = safariVC
+        presentationCount += 1
         DiagnosticLog.info("ios.safari", "safari_present", fields: [
             "has_forwarder": activeForwarders.isEmpty ? "false" : "true",
         ])
@@ -243,6 +378,7 @@ extension SafariAuthController: SFSafariViewControllerDelegate {
             if self.presentedSafariController === controller {
                 DiagnosticLog.info("ios.safari", "safari_dismiss_user")
                 self.presentedSafariController = nil
+                self.activeOpenedSession = nil
                 self.stopForwarding()
             }
         }

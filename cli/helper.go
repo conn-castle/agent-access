@@ -668,7 +668,7 @@ func (p *attemptLoopbackPolicy) SetDiscoveredListeners(targets []discoveredLoopb
 func (p *attemptLoopbackPolicy) NeedsListenerCheck() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.sawChildListener
+	return p.capturedCount > 0 && len(p.allowedTargets) == 0 && p.pastedFallbackEligible && p.sawChildListener
 }
 
 func normalizeLoopbackPath(p string) string {
@@ -703,7 +703,14 @@ func (p *attemptLoopbackPolicy) RecordCapturedURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	vals, hasRedirectURI := q["redirect_uri"]
+	var vals []string
+	hasRedirectURI := false
+	for k, v := range q {
+		if strings.EqualFold(k, "redirect_uri") {
+			hasRedirectURI = true
+			vals = append(vals, v...)
+		}
+	}
 	if !hasRedirectURI {
 		p.pastedFallbackEligible = true
 		return false
@@ -757,6 +764,9 @@ func (p *attemptLoopbackPolicy) Authorize(req *pb.LoopbackHTTPRequest) ([]string
 		}
 		return nil, nil
 	}
+	if !p.pastedFallbackEligible {
+		return nil, errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
+	}
 	if p.sawChildListener {
 		var dialHosts []string
 		for _, host := range loopbackDialHosts(authHost) {
@@ -769,17 +779,14 @@ func (p *attemptLoopbackPolicy) Authorize(req *pb.LoopbackHTTPRequest) ([]string
 		}
 		return nil, fmt.Errorf("loopback replay rejected: host %q port %d is not an active child loopback listener", authHost, req.Port)
 	}
-	if p.pastedFallbackEligible && !p.pastedFallbackUsed {
+	if !p.pastedFallbackUsed {
 		if req.Method != "GET" && req.Method != "POST" {
 			return nil, fmt.Errorf("loopback replay rejected: pasted fallback method %q not permitted", req.Method)
 		}
 		p.pastedFallbackUsed = true
 		return nil, nil
 	}
-	if p.pastedFallbackUsed {
-		return nil, errors.New("loopback replay rejected: pasted fallback already used")
-	}
-	return nil, errors.New("loopback replay rejected: no eligible loopback target or pasted fallback")
+	return nil, errors.New("loopback replay rejected: pasted fallback already used")
 }
 
 const maxCommandExitedRetries = 3

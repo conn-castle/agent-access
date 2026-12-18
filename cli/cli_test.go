@@ -1170,14 +1170,37 @@ func TestAttemptLoopbackPolicy(t *testing.T) {
 	}
 
 	t.Run("DiscoveredChildListeners", func(t *testing.T) {
-		pol := newAttemptLoopbackPolicy()
-		pol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
-		pol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
 		request := func(host string, port uint32) *pb.LoopbackHTTPRequest {
 			return &pb.LoopbackHTTPRequest{
 				Method: "GET", PathAndQuery: "/callback?code=abc",
 				Port: port, HostHeader: fmt.Sprintf("%s:%d", host, port),
 			}
+		}
+
+		ineligibleURLs := []string{
+			"https://auth.example.com/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+			"https://auth.example.com/authorize?REDIRECT_URI=https%3A%2F%2Fapp.example.com%2Fcb",
+			"https://auth.example.com/authorize?redirect_uri=",
+			"https://auth.example.com/authorize?redirect_uri=%3A%2F%2Fbad",
+			"mailto:user@example.com",
+		}
+		for _, rawURL := range ineligibleURLs {
+			rejectedPol := newAttemptLoopbackPolicy()
+			rejectedPol.RecordCapturedURL(rawURL)
+			rejectedPol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+			if rejectedPol.NeedsListenerCheck() {
+				t.Fatalf("ineligible URL %q must not request discovered listener check", rawURL)
+			}
+			if err := rejectedPol.Allows(request("127.0.0.1", 49152)); err == nil {
+				t.Fatalf("ineligible URL %q must not authorize discovered child listener", rawURL)
+			}
+		}
+
+		pol := newAttemptLoopbackPolicy()
+		pol.RecordCapturedURL("https://circleci.com/oauth/authorize?request_uri=urn:example")
+		pol.SetDiscoveredListeners([]discoveredLoopbackTarget{{host: "127.0.0.1", port: 49152}})
+		if !pol.NeedsListenerCheck() {
+			t.Fatal("eligible opaque URL with discovered child listener must require live listener check")
 		}
 		for _, host := range []string{"127.0.0.1", "localhost"} {
 			dial, err := pol.Authorize(request(host, 49152))

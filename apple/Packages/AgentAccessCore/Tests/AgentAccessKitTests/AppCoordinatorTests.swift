@@ -234,11 +234,18 @@ private final class MockSubscriptionController: SubscriptionControlling, @unchec
 private final class MockLoopbackHandler: LoopbackSessionHandling, @unchecked Sendable {
     private let lock = NSLock()
     var openedContexts: [(url: URL, context: LoopbackForwardContext)] = []
+    var reconciledContexts: [LoopbackForwardContext] = []
     var clearedCount = 0
 
     func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws {
         lock.withLock {
             openedContexts.append((url, context))
+        }
+    }
+
+    func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws {
+        lock.withLock {
+            reconciledContexts.append(context)
         }
     }
 
@@ -2469,7 +2476,32 @@ private func waitUntil(
     }
     #expect(sc.supportsLoopbackListeners)
 
-    // Host advertises child loopback listener and opaque OAuth PAR URL.
+    // Opaque PAR URL arrives and is opened before listener discovery completes.
+    let parURLString = "https://circleci.com/oauth/authorize?request_uri=urn:example"
+    var captured = Agentaccess_V1_CapturedURL()
+    captured.url = parURLString
+    captured.source = "terminal"
+    var urlFrame = Agentaccess_V1_SessionFrame()
+    urlFrame.payload = .capturedURL(captured)
+    socket.pushInbound(try hostCipher.seal(urlFrame, outcome: .unspecified))
+
+    await waitUntil {
+        coordinator.activeSession?.links.count == 1
+    }
+
+    let initialSession = try #require(coordinator.activeSession)
+    let link = try #require(initialSession.links.first)
+    #expect(initialSession.discoveredLoopbackTargets.isEmpty)
+
+    let opened = await coordinator.openCapturedLink(link)
+    #expect(opened)
+    #expect(loopbackHandler.openedContexts.count == 1)
+    let openedCtx = try #require(loopbackHandler.openedContexts.last)
+    #expect(openedCtx.url.absoluteString == parURLString)
+    #expect(!openedCtx.context.isLocalMacHost)
+    #expect(openedCtx.context.discoveredLoopbackTargets.isEmpty)
+
+    // Late listener advertisement reconciles the active handler without reopening the browser.
     var protoTarget = Agentaccess_V1_LoopbackTarget()
     protoTarget.host = "127.0.0.1"
     protoTarget.port = 49152
@@ -2479,41 +2511,30 @@ private func waitUntil(
     listenersFrame.payload = .loopbackListeners(listenersMsg)
     socket.pushInbound(try hostCipher.seal(listenersFrame, outcome: .unspecified))
 
-    let parURLString = "https://circleci.com/oauth/authorize?request_uri=urn:example"
-    var captured = Agentaccess_V1_CapturedURL()
-    captured.url = parURLString
-    captured.source = "terminal"
-    var urlFrame = Agentaccess_V1_SessionFrame()
-    urlFrame.payload = .capturedURL(captured)
-    socket.pushInbound(try hostCipher.seal(urlFrame, outcome: .unspecified))
-
     let expectedTarget = LoopbackTarget(port: 49152, expectedPath: nil, host: "127.0.0.1")
     await waitUntil {
         coordinator.activeSession?.discoveredLoopbackTargets == [expectedTarget]
-            && coordinator.activeSession?.links.count == 1
+            && loopbackHandler.reconciledContexts.count == 1
     }
 
     let session = try #require(coordinator.activeSession)
-    let link = try #require(session.links.first)
     #expect(session.discoveredLoopbackTargets == [expectedTarget])
     #expect(LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: false))
     #expect(!LiveSessionView<EmptyView>.showsAutomaticCallbackForwarding(for: session, primaryLink: link, isLocalMacHost: true))
+    #expect(loopbackHandler.openedContexts.count == 1)
+    #expect(loopbackHandler.reconciledContexts.last?.discoveredLoopbackTargets == [expectedTarget])
 
-    let opened = await coordinator.openCapturedLink(link)
-    #expect(opened)
-    let openedCtx = try #require(loopbackHandler.openedContexts.last)
-    #expect(openedCtx.url.absoluteString == parURLString)
-    #expect(!openedCtx.context.isLocalMacHost)
-    #expect(openedCtx.context.discoveredLoopbackTargets == [expectedTarget])
-
-    // Host revoking listener clears discoveredLoopbackTargets.
+    // Host revoking listener clears discoveredLoopbackTargets and reconciles empty targets without reopening.
     var emptyListenersFrame = Agentaccess_V1_SessionFrame()
     emptyListenersFrame.payload = .loopbackListeners(Agentaccess_V1_LoopbackListeners())
     socket.pushInbound(try hostCipher.seal(emptyListenersFrame, outcome: .unspecified))
     await waitUntil {
         coordinator.activeSession?.discoveredLoopbackTargets.isEmpty == true
+            && loopbackHandler.reconciledContexts.count == 2
     }
     #expect(coordinator.activeSession?.discoveredLoopbackTargets.isEmpty == true)
+    #expect(loopbackHandler.openedContexts.count == 1)
+    #expect(loopbackHandler.reconciledContexts.last?.discoveredLoopbackTargets.isEmpty == true)
 
     await coordinator.abortActiveSession()
 }

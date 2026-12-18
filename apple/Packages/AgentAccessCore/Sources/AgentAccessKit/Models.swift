@@ -339,7 +339,12 @@ public struct LoopbackForwardContext: Sendable {
 
 public protocol LoopbackSessionHandling: Sendable {
     func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws
+    func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws
     func clearBrowserSession() async throws
+}
+
+public extension LoopbackSessionHandling {
+    func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws {}
 }
 
 public struct DefaultLoopbackSessionHandler: LoopbackSessionHandling {

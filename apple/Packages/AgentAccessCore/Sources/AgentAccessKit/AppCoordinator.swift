@@ -123,8 +123,11 @@ public final class AppCoordinator {
     private var activeScanner: ANSIURLScanner?
     private var activeTerminalBuffer: TerminalTextBuffer?
     private var activeSessionInstanceID: UUID?
+    private var hasOpenedLinkInActiveSession: Bool = false
+    private var openLinkGeneration: UInt64 = 0
     private var sessionReceiveTask: Task<Void, Never>?
     private var urlWrapFlushTask: Task<Void, Never>?
+    private var loopbackReconcileTask: Task<Void, Never>?
     private var testSessionTask: Task<Void, Never>?
     private var completedAutoDismissTask: Task<Void, Never>?
     private var transactionListenerTask: Task<Void, Never>?
@@ -619,6 +622,7 @@ public final class AppCoordinator {
         let sessionInstanceID = UUID()
         completedAutoDismissTask?.cancel()
         completedAutoDismissTask = nil
+        resetOpenedLinkState()
         if activeSession?.isFailed == true {
             activeSession = nil
         }
@@ -812,6 +816,7 @@ public final class AppCoordinator {
             socket.close(reason: "failed to initialize session")
             if self.activeSessionInstanceID == sessionInstanceID {
                 revertRequestToPending(requestID: requestID)
+                resetOpenedLinkState()
                 activeSocket = nil
                 activeCipher = nil
                 activeFrameSender = nil
@@ -871,6 +876,7 @@ public final class AppCoordinator {
         if session.isTestSession {
             testSessionTask?.cancel()
             testSessionTask = nil
+            resetOpenedLinkState()
             activeSession = nil
             activeSessionInstanceID = nil
             return
@@ -908,6 +914,7 @@ public final class AppCoordinator {
         sessionReceiveTask = nil
         urlWrapFlushTask?.cancel()
         urlWrapFlushTask = nil
+        resetOpenedLinkState()
         activeSocket = nil
         activeCipher = nil
         activeFrameSender = nil
@@ -932,6 +939,7 @@ public final class AppCoordinator {
         completedAutoDismissTask = nil
         testSessionTask?.cancel()
         testSessionTask = nil
+        resetOpenedLinkState()
         activeSession = nil
         activeSessionInstanceID = nil
     }
@@ -941,6 +949,7 @@ public final class AppCoordinator {
         DiagnosticLog.info("session", "session_failed_dismiss", fields: [
             "attempt": "\(activeSession?.attempt ?? 0)",
         ])
+        resetOpenedLinkState()
         activeSession = nil
         activeSessionInstanceID = nil
         lastError = nil
@@ -980,20 +989,96 @@ public final class AppCoordinator {
             return true
         }
 
-        let isLocalMacHost = isRequestFromLocalMac(session.request)
-        let requestID = session.request.id
-        let attempt = session.attempt
         let sessionInstanceID = session.sessionInstanceID
-        let hostID = session.request.hostID
-        let discoveredLoopbackTargets = session.discoveredLoopbackTargets
+        let isLocalMacHost = isRequestFromLocalMac(session.request)
+        if platform == .macos && !isLocalMacHost && LoopbackForwarder.buildDirectLoopbackRequest(from: link.url) != nil {
+            let context = makeLoopbackForwardContext(for: session)
+            DiagnosticLog.info("session", "session_open_link", fields: [
+                "attempt": "\(session.attempt)",
+                "source": link.source,
+                "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
+                "discovered_targets": "\(session.discoveredLoopbackTargets.count)",
+                "is_local_mac": "false",
+            ])
+            do {
+                try await loopbackHandler.openCapturedURL(link.url, context: context)
+                return true
+            } catch {
+                DiagnosticLog.warning("session", "session_open_link_error", fields: [
+                    "attempt": "\(session.attempt)",
+                    "error": error.localizedDescription,
+                ])
+                guard activeSessionInstanceID == sessionInstanceID else { return false }
+                activeSession?.errorMessage = error.localizedDescription
+                lastError = error.localizedDescription
+                return false
+            }
+        }
 
-        let context = LoopbackForwardContext(
-            requestID: requestID,
-            attempt: attempt,
+        openLinkGeneration &+= 1
+        let expectedOpenGeneration = openLinkGeneration
+        hasOpenedLinkInActiveSession = false
+        let pendingReconcile = loopbackReconcileTask
+        loopbackReconcileTask = nil
+        pendingReconcile?.cancel()
+        await pendingReconcile?.value
+
+        guard activeSessionInstanceID == sessionInstanceID,
+              openLinkGeneration == expectedOpenGeneration,
+              let currentSession = activeSession,
+              !currentSession.isCompleted,
+              !currentSession.isFailed else {
+            return false
+        }
+
+        let attempt = currentSession.attempt
+        let initialTargets = currentSession.discoveredLoopbackTargets
+        let context = makeLoopbackForwardContext(for: currentSession)
+
+        DiagnosticLog.info("session", "session_open_link", fields: [
+            "attempt": "\(attempt)",
+            "source": link.source,
+            "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
+            "discovered_targets": "\(initialTargets.count)",
+            "is_local_mac": isRequestFromLocalMac(currentSession.request) ? "true" : "false",
+        ])
+
+        do {
+            try await loopbackHandler.openCapturedURL(link.url, context: context)
+            guard activeSessionInstanceID == sessionInstanceID,
+                  openLinkGeneration == expectedOpenGeneration,
+                  let updatedSession = activeSession,
+                  !updatedSession.isCompleted,
+                  !updatedSession.isFailed else {
+                return true
+            }
+            hasOpenedLinkInActiveSession = true
+            if updatedSession.discoveredLoopbackTargets != initialTargets {
+                scheduleLoopbackListenerReconciliation(sessionInstanceID: sessionInstanceID)
+            }
+            return true
+        } catch {
+            DiagnosticLog.warning("session", "session_open_link_error", fields: [
+                "attempt": "\(attempt)",
+                "error": error.localizedDescription,
+            ])
+            guard activeSessionInstanceID == sessionInstanceID,
+                  openLinkGeneration == expectedOpenGeneration else { return false }
+            activeSession?.errorMessage = error.localizedDescription
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    private func makeLoopbackForwardContext(for session: ActiveLiveSession) -> LoopbackForwardContext {
+        let sessionInstanceID = session.sessionInstanceID
+        return LoopbackForwardContext(
+            requestID: session.request.id,
+            attempt: session.attempt,
             sessionInstanceID: sessionInstanceID,
-            hostID: hostID,
-            isLocalMacHost: isLocalMacHost,
-            discoveredLoopbackTargets: discoveredLoopbackTargets
+            hostID: session.request.hostID,
+            isLocalMacHost: isRequestFromLocalMac(session.request),
+            discoveredLoopbackTargets: session.discoveredLoopbackTargets
         ) { [weak self] loopbackReq in
             guard let self else {
                 throw AppCoordinatorError.noActiveSession
@@ -1003,27 +1088,68 @@ public final class AppCoordinator {
                 expectedSessionInstanceID: sessionInstanceID
             )
         }
+    }
 
-        DiagnosticLog.info("session", "session_open_link", fields: [
-            "attempt": "\(attempt)",
-            "source": link.source,
-            "has_loopback": link.hasLoopbackRedirect ? "true" : "false",
-            "discovered_targets": "\(discoveredLoopbackTargets.count)",
-            "is_local_mac": isLocalMacHost ? "true" : "false",
-        ])
+    private func resetOpenedLinkState() {
+        openLinkGeneration &+= 1
+        hasOpenedLinkInActiveSession = false
+        loopbackReconcileTask?.cancel()
+        loopbackReconcileTask = nil
+    }
 
-        do {
-            try await loopbackHandler.openCapturedURL(link.url, context: context)
-            return true
-        } catch {
-            DiagnosticLog.warning("session", "session_open_link_error", fields: [
-                "attempt": "\(attempt)",
-                "error": error.localizedDescription,
-            ])
-            guard activeSessionInstanceID == sessionInstanceID else { return false }
-            activeSession?.errorMessage = error.localizedDescription
-            lastError = error.localizedDescription
-            return false
+    private func scheduleLoopbackListenerReconciliation(sessionInstanceID: UUID) {
+        guard activeSessionInstanceID == sessionInstanceID,
+              let session = activeSession,
+              !session.isCompleted,
+              !session.isFailed,
+              hasOpenedLinkInActiveSession else {
+            return
+        }
+
+        let previousTask = loopbackReconcileTask
+        previousTask?.cancel()
+        let expectedOpenGeneration = openLinkGeneration
+
+        loopbackReconcileTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.activeSessionInstanceID == sessionInstanceID,
+                  self.openLinkGeneration == expectedOpenGeneration,
+                  let currentSession = self.activeSession,
+                  !currentSession.isCompleted,
+                  !currentSession.isFailed,
+                  self.hasOpenedLinkInActiveSession else {
+                return
+            }
+
+            let context = self.makeLoopbackForwardContext(for: currentSession)
+            do {
+                try await self.loopbackHandler.reconcileLoopbackListeners(context: context)
+                guard !Task.isCancelled,
+                      self.activeSessionInstanceID == sessionInstanceID,
+                      self.openLinkGeneration == expectedOpenGeneration else {
+                    return
+                }
+                if let prevErr = self.activeSession?.errorMessage, self.lastError == prevErr {
+                    self.lastError = nil
+                }
+                self.activeSession?.errorMessage = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.activeSessionInstanceID == sessionInstanceID,
+                      self.openLinkGeneration == expectedOpenGeneration else {
+                    return
+                }
+                DiagnosticLog.warning("session", "session_reconcile_loopback_error", fields: [
+                    "attempt": "\(currentSession.attempt)",
+                    "error": error.localizedDescription,
+                ])
+                self.activeSession?.errorMessage = error.localizedDescription
+                self.lastError = error.localizedDescription
+            }
         }
     }
 
@@ -1042,6 +1168,7 @@ public final class AppCoordinator {
     }
 
     public func clearBrowserSession() async {
+        resetOpenedLinkState()
         do {
             try await loopbackHandler.clearBrowserSession()
         } catch {
@@ -1570,11 +1697,15 @@ public final class AppCoordinator {
             let targets = listeners.targets.map {
                 LoopbackTarget(port: UInt16($0.port), expectedPath: nil, host: $0.host)
             }
+            let previousTargets = activeSession?.discoveredLoopbackTargets ?? []
             activeSession?.discoveredLoopbackTargets = targets
             DiagnosticLog.info("session", "session_loopback_listeners", fields: [
                 "attempt": "\(activeSession?.attempt ?? 0)",
                 "count": "\(targets.count)",
             ])
+            if targets != previousTargets {
+                scheduleLoopbackListenerReconciliation(sessionInstanceID: sessionInstanceID)
+            }
         case .commandExited(let exited):
             let durationMs = activeSession.map { Int((clock().timeIntervalSince($0.startedAt) * 1000).rounded()) } ?? 0
             let termChars = activeSession?.terminalText.count ?? 0
@@ -1655,6 +1786,7 @@ public final class AppCoordinator {
     ) {
         guard activeSessionInstanceID == expectedSessionInstanceID else { return }
         activeSession?.discoveredLoopbackTargets = []
+        resetOpenedLinkState()
         let senderToClose = activeFrameSender
         activeFrameSender = nil
         if let senderToClose {
@@ -1685,6 +1817,7 @@ public final class AppCoordinator {
         sessionReceiveTask = nil
         urlWrapFlushTask?.cancel()
         urlWrapFlushTask = nil
+        resetOpenedLinkState()
         testSessionTask?.cancel()
         testSessionTask = nil
         completedAutoDismissTask?.cancel()
@@ -1936,6 +2069,7 @@ public final class AppCoordinator {
             sessionReceiveTask = nil
             urlWrapFlushTask?.cancel()
             urlWrapFlushTask = nil
+            resetOpenedLinkState()
             testSessionTask?.cancel()
             testSessionTask = nil
             if let sender = activeFrameSender {
@@ -2026,6 +2160,7 @@ public final class AppCoordinator {
         )
         session.terminalText += "Open verification link: \(testURL.absoluteString)\n"
         session.links.append(CapturedLink(url: testURL, source: "test"))
+        resetOpenedLinkState()
         self.activeSessionInstanceID = sessionInstanceID
         self.activeSession = session
 
