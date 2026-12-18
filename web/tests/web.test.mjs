@@ -291,6 +291,63 @@ test("robots.txt and sitemap.xml are valid and reference all published URLs", ()
   }
 });
 
+function runLantern({
+  overrideKey, href = "https://agent-access.dev/", pt, links = [], readyState = "complete",
+  sessionStorage = { getItem: () => null, setItem: () => {} },
+}) {
+  const listeners = {};
+  const events = [];
+  const appended = [];
+  const initCalls = [];
+  const ownerCalls = [];
+  const registered = [];
+  const replacedUrls = [];
+  const windowObj = {
+    location: new URL(href),
+    __AGENT_ACCESS_APP_STORE_PT__: pt,
+    sessionStorage,
+    getSelection: () => "",
+    history: {
+      replaceState: (_state, _title, nextUrl) => replacedUrls.push(nextUrl),
+    },
+  };
+  if (overrideKey !== undefined) {
+    windowObj.__AGENT_ACCESS_POSTHOG_KEY__ = overrideKey;
+  }
+  const context = {
+    URL,
+    window: windowObj,
+    document: {
+      readyState,
+      addEventListener: (type, listener) => { listeners[type] = listener; },
+      querySelectorAll: (selector) => links.filter((link) => link.closest(selector)),
+      createElement: (tag) => ({ tagName: tag.toUpperCase() }),
+      head: {
+        appendChild: (el) => {
+          appended.push(el);
+          if (typeof el.onload === "function") {
+            windowObj.posthog = {
+              capture: (name, props) => events.push([name, { ...props }]),
+              init: (key, opts) => {
+                initCalls.push({ key, opts });
+                if (typeof opts.loaded === "function") {
+                  opts.loaded({
+                    setInternalOrTestUser: () => ownerCalls.push(true),
+                    register: (props) => registered.push(props),
+                  });
+                }
+              },
+            };
+            el.onload();
+          }
+        },
+      },
+    },
+  };
+  vm.runInNewContext(readWebFile("lantern.js"), context);
+  return { windowObj, listeners, events, appended, initCalls, ownerCalls, registered, replacedUrls };
+}
+
 test("lantern.js uses standard Conn Castle Sites PostHog config and supports ?owner=1 tagging", () => {
   const code = readWebFile("lantern.js");
   assert.doesNotThrow(() => new vm.Script(code, { filename: "lantern.js" }));
@@ -311,56 +368,11 @@ test("lantern.js uses standard Conn Castle Sites PostHog config and supports ?ow
   assert.ok(code.includes("capture_exceptions: false"));
   assert.ok(code.includes("advanced_disable_flags: true"));
 
-  const runWith = ({ overrideKey, href = "https://agent-access.dev/" }) => {
-    const appended = [];
-    const initCalls = [];
-    const ownerCalls = [];
-    const registered = [];
-    const replacedUrls = [];
-    const windowObj = {
-      location: { href },
-      history: {
-        replaceState: (_state, _title, nextUrl) => replacedUrls.push(nextUrl),
-      },
-    };
-    if (overrideKey !== undefined) {
-      windowObj.__AGENT_ACCESS_POSTHOG_KEY__ = overrideKey;
-    }
-    const context = {
-      URL,
-      window: windowObj,
-      document: {
-        createElement: (tag) => ({ tagName: tag.toUpperCase() }),
-        head: {
-          appendChild: (el) => {
-            appended.push(el);
-            if (typeof el.onload === "function") {
-              windowObj.posthog = {
-                init: (key, opts) => {
-                  initCalls.push({ key, opts });
-                  if (typeof opts.loaded === "function") {
-                    opts.loaded({
-                      setInternalOrTestUser: () => ownerCalls.push(true),
-                      register: (props) => registered.push(props),
-                    });
-                  }
-                },
-              };
-              el.onload();
-            }
-          },
-        },
-      },
-    };
-    vm.runInNewContext(code, context);
-    return { appended, initCalls, ownerCalls, registered, replacedUrls };
-  };
-
-  const emptyResult = runWith({ overrideKey: "" });
+  const emptyResult = runLantern({ overrideKey: "" });
   assert.equal(emptyResult.appended.length, 0);
   assert.equal(emptyResult.initCalls.length, 0);
 
-  const normalResult = runWith({ overrideKey: "test_key_placeholder", href: "https://agent-access.dev/docs" });
+  const normalResult = runLantern({ overrideKey: "test_key_placeholder", href: "https://agent-access.dev/docs" });
   assert.equal(normalResult.appended.length, 1);
   assert.equal(normalResult.appended[0].src, "/lantern/static/array.js");
   assert.equal(normalResult.appended[0].async, true);
@@ -385,13 +397,102 @@ test("lantern.js uses standard Conn Castle Sites PostHog config and supports ?ow
   assert.equal(normalResult.ownerCalls.length, 0);
   assert.equal(normalResult.replacedUrls.length, 0);
 
-  const ownerResult = runWith({
+  const ownerResult = runLantern({
     overrideKey: "test_key_placeholder",
     href: "https://agent-access.dev/?owner=1&ref=test#pricing",
   });
   assert.equal(ownerResult.ownerCalls.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(ownerResult.registered)), [{ is_owner: true }]);
   assert.deepEqual(JSON.parse(JSON.stringify(ownerResult.replacedUrls)), ["/?ref=test#pricing"]);
+});
+
+const apple = "https://apps.apple.com/us/app/example/id123?lang=en#details";
+const github = "https://github.com/conn-castle/agent-access";
+
+function anchor(href, placement) {
+  return {
+    href,
+    closest(selector) {
+      return selector === "a[href]" || selector === placement ? this : null;
+    },
+  };
+}
+
+test("lantern.js captures only relevant clicks and command copies, even from nested targets", () => {
+  const { listeners, events, windowObj } = runLantern({ href: "https://agent-access.dev/docs" });
+  const click = (link) => listeners.click({ target: { closest: (selector) => link.closest(selector) } });
+  const hero = anchor(apple, ".app-download");
+  click(hero);
+  assert.equal(hero.href, apple);
+  click(anchor(github, "header"));
+  click(anchor(github, "footer"));
+  click(anchor(github + "/releases"));
+  click(anchor(github + "-other"));
+  click(anchor("https://apps.apple.com.example.org/"));
+  const target = { closest: (selector) => selector === "code, pre" ? { textContent: "agent-access init" } : null };
+  listeners.copy({ target });
+  windowObj.getSelection = () => "$ brew install conn-castle/tap/agent-access";
+  listeners.copy({ target: { closest: () => null } });
+  windowObj.getSelection = () => "unrelated";
+  listeners.copy({ target });
+  assert.deepEqual(events, [
+    ["app_store_clicked", { placement: "hero", campaign_token: null }],
+    ["github_link_clicked", { placement: "header" }],
+    ["github_link_clicked", { placement: "footer" }],
+    ["github_link_clicked", { placement: "docs" }],
+    ["cli_install_copied", { page: "/docs" }],
+    ["cli_install_copied", { page: "/docs" }],
+  ]);
+
+  delete windowObj.posthog;
+  click(hero);
+  click(anchor(github));
+  windowObj.getSelection = () => "agent-access init";
+  listeners.copy({ target });
+});
+
+test("lantern.js adds Apple campaign parameters only with a provider token", () => {
+  for (const [query, expected] of [
+    ["utm_source=News&utm_campaign=Spring+Sale", "news_spring_sale"],
+    ["utm_source=feed&utm_campaign=feed_launch", "feed_launch"],
+    ["utm_source=Blog", "blog_referral"],
+    ["utm_campaign=__A!!++B-C___", "a_b-c"],
+    ["utm_campaign=" + "X".repeat(45), "x".repeat(40)],
+    ["", "agentaccess_direct"],
+  ]) {
+    const link = anchor(apple, ".availability");
+    const other = anchor(github);
+    const href = "https://agent-access.dev/?" + query;
+    const { listeners, events } = runLantern({ href, pt: "123", links: [link, other] });
+    assert.equal(link.href, `https://apps.apple.com/us/app/example/id123?lang=en&pt=123&ct=${expected}&mt=8#details`);
+    assert.equal(other.href, github);
+    listeners.click({ target: link });
+    assert.deepEqual(events, [["app_store_clicked", { placement: "pricing", campaign_token: expected }]]);
+    const unchanged = anchor(apple);
+    runLantern({ href, pt: "", links: [unchanged] });
+    assert.equal(unchanged.href, apple);
+  }
+});
+
+test("lantern.js retains the first campaign from docs and handles blocked storage", () => {
+  const data = new Map();
+  const sessionStorage = { getItem: data.get.bind(data), setItem: data.set.bind(data) };
+  const href = "https://agent-access.dev/docs?utm_source=blog";
+  runLantern({ sessionStorage, pt: "123" });
+  runLantern({ sessionStorage, pt: "123", href });
+  for (const query of ["", "?utm_campaign=later"]) {
+    const link = anchor(apple);
+    const { listeners } = runLantern({
+      sessionStorage, pt: "123", links: [link], readyState: "loading", href: "https://agent-access.dev/" + query,
+    });
+    assert.equal(link.href, apple);
+    listeners.DOMContentLoaded();
+    assert.equal(new URL(link.href).searchParams.get("ct"), "blog_referral");
+  }
+  const link = anchor(apple);
+  sessionStorage.getItem = () => { throw new Error("blocked"); };
+  runLantern({ href, sessionStorage, pt: "123", links: [link] });
+  assert.equal(new URL(link.href).searchParams.get("ct"), "blog_referral");
 });
 
 test("static HTML pages have valid structure, zero external CDNs, lantern wiring, and resolvable internal links", () => {

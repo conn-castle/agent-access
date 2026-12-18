@@ -5,9 +5,79 @@
   const overrideKey =
     typeof window !== "undefined" ? window.__AGENT_ACCESS_POSTHOG_KEY__ : undefined;
   const key = (typeof overrideKey === "string" ? overrideKey : POSTHOG_KEY).trim();
+  const APP_STORE_PROVIDER_TOKEN = "";
+  const providerToken = (window.__AGENT_ACCESS_APP_STORE_PT__ ?? APP_STORE_PROVIDER_TOKEN).trim();
+  const appStore = "https://apps.apple.com/";
+
+  function resolveCampaign() {
+    const params = new URL(window.location.href).searchParams;
+    const source = params.get("utm_source") || "";
+    const campaign = params.get("utm_campaign") || "";
+    const raw = source && !campaign.startsWith(source + "_")
+      ? source + "_" + (campaign || "referral")
+      : campaign;
+    const token = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^_+/, "").slice(0, 40).replace(/_+$/, "");
+
+    const storageKey = "app_store_campaign";
+    try {
+      const saved = window.sessionStorage.getItem(storageKey);
+      if (saved) return saved;
+      if (token) window.sessionStorage.setItem(storageKey, token);
+    } catch {
+      // Storage may be disabled. Use this page's attribution.
+    }
+    return token || "agentaccess_direct";
+  }
+
+  const campaignToken = resolveCampaign();
+  function updateAppStoreLinks() {
+    for (const link of document.querySelectorAll("a[href]")) {
+      if (!link.href.startsWith(appStore)) continue;
+      const url = new URL(link.href);
+      url.searchParams.set("pt", providerToken);
+      url.searchParams.set("ct", campaignToken);
+      url.searchParams.set("mt", "8");
+      link.href = url.href;
+    }
+  }
+
+  if (providerToken) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", updateAppStoreLinks);
+    } else {
+      updateAppStoreLinks();
+    }
+  }
+
   if (!key) {
     return;
   }
+
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("a[href]");
+    if (!link) return;
+    if (link.href.startsWith(appStore)) {
+      const placement = link.closest(".app-download") ? "hero"
+        : link.closest(".availability") ? "pricing" : "other";
+      window.posthog?.capture?.("app_store_clicked", {
+        placement,
+        campaign_token: new URL(link.href).searchParams.get("ct") || null,
+      });
+    } else if (/^https:\/\/github\.com\/conn-castle\/agent-access(?:[/?#]|$)/.test(link.href)) {
+      const placement = link.closest("header") ? "header"
+        : link.closest("footer") ? "footer"
+        : /^\/docs\/?$/.test(window.location.pathname) ? "docs" : "other";
+      window.posthog?.capture?.("github_link_clicked", { placement });
+    }
+  });
+
+  document.addEventListener("copy", (event) => {
+    const text = window.getSelection()?.toString() || event.target.closest("code, pre")?.textContent;
+    if (text?.includes("brew install conn-castle/tap/agent-access") || text?.includes("agent-access init")) {
+      window.posthog?.capture?.("cli_install_copied", { page: window.location.pathname });
+    }
+  });
 
   const tagOwnerVisit = (ph) => {
     if (typeof window === "undefined" || !window.location || !window.location.href) {
