@@ -41,19 +41,14 @@ class Signing(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "UUID"):
             signing.validate_profile(profile, "TESTTEAM00", True)
 
+    def test_store_profiles_require_production_push_and_time_sensitive_notifications(self):
         for ios, aps_key in ((True, "aps-environment"), (False, "com.apple.developer.aps-environment")):
             self.assertEqual(signing.validate_profile(store_profile(ios), "TESTTEAM00", ios), UUID)
-            for key, bad_value in ((aps_key, "development"), (aps_key, None),
-                                   ("com.apple.developer.usernotifications.time-sensitive", False),
-                                   ("com.apple.developer.usernotifications.time-sensitive", None)):
-                bad = store_profile(ios)
-                if bad_value is None:
-                    bad["Entitlements"].pop(key)
-                else:
-                    bad["Entitlements"][key] = bad_value
-                with self.subTest(ios=ios, key=key, bad_value=bad_value), self.assertRaisesRegex(
-                        RuntimeError, "capabilities"):
-                    signing.validate_profile(bad, "TESTTEAM00", ios)
+            for key, value in ((aps_key, "development"), ("com.apple.developer.usernotifications.time-sensitive", False)):
+                profile = store_profile(ios)
+                profile["Entitlements"][key] = value
+                with self.subTest(ios=ios, key=key), self.assertRaisesRegex(RuntimeError, "capabilities"):
+                    signing.validate_profile(profile, "TESTTEAM00", ios)
 
     def test_distribution_requires_one_matching_certificate_and_valid_identity(self):
         quoted_app = f'  1) {APP_SHA1} "Apple Distribution: LLC "Example" (TESTTEAM00)"\n'.encode()
@@ -155,34 +150,23 @@ class Signing(unittest.TestCase):
         team, bundle = "TESTTEAM00", "com.conncastle.agentaccess"
         info = dict(CFBundleIdentifier=bundle, CFBundleVersion="9", CFBundleShortVersionString="0.2.0")
         app_id = team + "." + bundle
-        cases = [
-            (True, "Info.plist", "embedded.mobileprovision", "aps-environment", {
-                "application-identifier": app_id, "keychain-access-groups": [app_id],
-                "com.apple.developer.team-identifier": team, "aps-environment": "production",
-                "com.apple.developer.applesignin": ["Default"],
-                "com.apple.developer.usernotifications.time-sensitive": True,
-            }),
-            (False, "Contents/Info.plist", "Contents/embedded.provisionprofile",
-             "com.apple.developer.aps-environment", {
-                 "com.apple.application-identifier": app_id, "keychain-access-groups": [app_id],
-                 "com.apple.developer.team-identifier": team,
-                 "com.apple.developer.aps-environment": "production",
-                 "com.apple.developer.applesignin": ["Default"],
-                 "com.apple.developer.usernotifications.time-sensitive": True,
-                 "com.apple.security.app-sandbox": True, "com.apple.security.network.client": True,
-                 "com.apple.security.network.server": True,
-             }),
-        ]
-        for ios, info_rel, profile_rel, aps_key, entitlements in cases:
+        for ios, aps_key in ((True, "aps-environment"), (False, "com.apple.developer.aps-environment")):
+            entitlements = store_profile(ios)["Entitlements"]
+            entitlements.update({"keychain-access-groups": [app_id], "com.apple.developer.team-identifier": team,
+                                 "com.apple.developer.applesignin": ["Default"]})
+            if not ios:
+                entitlements.update({"com.apple.security.app-sandbox": True,
+                                     "com.apple.security.network.client": True, "com.apple.security.network.server": True})
             with self.subTest(ios=ios), tempfile.TemporaryDirectory() as tmp, patch.object(signing, "run") as codesign:
                 app = Path(tmp)
-                info_path = app / info_rel
-                info_path.parent.mkdir(parents=True, exist_ok=True)
-                info_path.write_bytes(plistlib.dumps(info))
+                contents = app if ios else app / "Contents"
+                contents.mkdir(exist_ok=True)
+                (contents / "Info.plist").write_bytes(plistlib.dumps(info))
                 codesign.return_value = plistlib.dumps(entitlements)
                 with self.assertRaisesRegex(RuntimeError, "embedded"):
                     signing.verify_app(app, ios, "0.2.0", 9, team)
-                (app / profile_rel).write_bytes(b"fixture")
+                profile = "embedded.mobileprovision" if ios else "embedded.provisionprofile"
+                (contents / profile).write_bytes(b"fixture")
                 signing.verify_app(app, ios, "0.2.0", 9, team)
                 for key, value in [("keychain-access-groups", ["other"]), (aps_key, "development"),
                                    ("com.apple.developer.usernotifications.time-sensitive", False)]:

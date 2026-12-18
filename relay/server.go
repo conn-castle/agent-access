@@ -619,7 +619,7 @@ func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs
 		_ = s.postSocketFrame(ctx, mac.ConnID, closed)
 		_ = s.gateway.DeleteConnection(ctx, mac.ConnID)
 	}
-	targets := apnsDevicesWithTokens(devs)
+	targets := apnsTargets(devs, nil)
 	for _, m := range metas {
 		if m.HostConnID != "" {
 			_ = s.postSocketFrame(ctx, m.HostConnID, closed)

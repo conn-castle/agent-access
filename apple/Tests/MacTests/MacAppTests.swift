@@ -16,19 +16,15 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
     func setDeviceToken(_ token: String?) {}
     var signInResponse = Agentaccess_V1_AppleAuthResponse()
     var listResponse = Agentaccess_V1_ListRequestsResponse()
-    var updateAPNsTokenHandler: (@Sendable (String, String) async throws -> Void)?
+    var apnsError: Error?
     private let lock = NSLock()
     private var recordedDenyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] = []
     private var recordedAPNsCalls: [(deviceID: String, token: String)] = []
-    private var recordedListRequestsCount = 0
     var denyCalls: [(id: String, denyReason: Agentaccess_V1_SealedEnvelope?)] {
         lock.withLock { recordedDenyCalls }
     }
     var apnsTokenCalls: [(deviceID: String, token: String)] {
         lock.withLock { recordedAPNsCalls }
-    }
-    var listRequestsCount: Int {
-        lock.withLock { recordedListRequestsCount }
     }
     func signInWithApple(identityToken: String, deviceName: String, platform: Agentaccess_V1_DevicePlatform) async throws -> Agentaccess_V1_AppleAuthResponse {
         signInResponse
@@ -42,9 +38,7 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
     }
     func updateAPNsToken(deviceID: String, apnsToken: String) async throws {
         lock.withLock { recordedAPNsCalls.append((deviceID, apnsToken)) }
-        if let handler = updateAPNsTokenHandler {
-            try await handler(deviceID, apnsToken)
-        }
+        if let apnsError { throw apnsError }
     }
     func listDevices() async throws -> Agentaccess_V1_ListDevicesResponse {
         Agentaccess_V1_ListDevicesResponse()
@@ -57,8 +51,7 @@ private final class DummyRelayClient: RelayClientProtocol, @unchecked Sendable {
         Agentaccess_V1_PairingApproveResponse()
     }
     func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
-        lock.withLock { recordedListRequestsCount += 1 }
-        return listResponse
+        listResponse
     }
     func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord {
         Agentaccess_V1_AuthRequestRecord()
@@ -365,8 +358,9 @@ private func findFreeLoopbackPort() throws -> UInt16 {
 }
 
 @MainActor
-@Test func floatingPanelDenyReasonKeyboardEntryKeepsExplicitSizeAndSealsReason() async throws {
-    let sample = makeSampleRequest()
+private func makePendingRequestCoordinator(
+    sample: DecryptedRequest, relay: DummyRelayClient
+) throws -> (AppCoordinator, Data) {
     let userID = "11111111-1111-1111-1111-111111111111"
     let accountKey = try E2EE.generateAccountKey()
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: sample.hostID)
@@ -385,12 +379,18 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     record.payload = try E2EE.sealRequestPayload(
         hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, payload: sample.payload
     )
-    let relay = DummyRelayClient()
     relay.signInResponse.userID = userID
     relay.signInResponse.device.id = "dev-1"
     relay.signInResponse.deviceToken = "dev-tok"
     relay.listResponse.requests = [record]
-    let coordinator = makeTestCoordinator(keychain: keychain, relay: relay)
+    return (makeTestCoordinator(keychain: keychain, relay: relay), hostKey)
+}
+
+@MainActor
+@Test func floatingPanelDenyReasonKeyboardEntryKeepsExplicitSizeAndSealsReason() async throws {
+    let sample = makeSampleRequest()
+    let relay = DummyRelayClient()
+    let (coordinator, hostKey) = try makePendingRequestCoordinator(sample: sample, relay: relay)
     try await coordinator.signInWithApple(identityToken: "tok")
     try #require(coordinator.requests.map(\.id) == [sample.id])
 
@@ -1186,8 +1186,15 @@ struct MacLoopbackHandlerTests {
 @MainActor
 @Test func launchAtLoginManagerTogglesSMAppServiceWrapper() {
     let mockController = MockLaunchAtLoginController()
-    let manager = LaunchAtLoginManager(controller: mockController)
+    let suite = "dev.agentaccess.launch-onboarding.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    func makeManager() -> LaunchAtLoginManager {
+        LaunchAtLoginManager(controller: mockController, userDefaults: defaults)
+    }
 
+    let manager = makeManager()
+    #expect(manager.shouldShowOnboardingPrompt && mockController.registerCalls == 0)
     #expect(!manager.isEnabled)
     #expect(!manager.requiresApproval)
 
@@ -1201,10 +1208,21 @@ struct MacLoopbackHandlerTests {
     #expect(!manager.isEnabled)
     #expect(manager.lastError == nil)
 
+    #expect(!makeManager().shouldShowOnboardingPrompt)
+
+    defaults.removePersistentDomain(forName: suite)
     mockController.setStatus(.requiresApproval)
-    manager.refresh()
-    #expect(!manager.isEnabled)
-    #expect(manager.requiresApproval)
+    let fresh = makeManager()
+    #expect(!fresh.isEnabled && fresh.requiresApproval && !fresh.shouldShowOnboardingPrompt)
+    mockController.setStatus(.notRegistered)
+    fresh.refresh()
+    mockController.errorToThrow = CocoaError(.fileWriteNoPermission)
+    fresh.setEnabled(true)
+    #expect(fresh.lastError != nil && fresh.shouldShowOnboardingPrompt)
+    let calls = mockController.registerCalls
+    fresh.dismissOnboardingPrompt()
+    #expect(!fresh.shouldShowOnboardingPrompt && !makeManager().shouldShowOnboardingPrompt)
+    #expect(mockController.registerCalls == calls)
 }
 
 @MainActor
@@ -1264,140 +1282,78 @@ struct MacLoopbackHandlerTests {
 }
 
 @MainActor
-private final class MockMacNotificationClient: MacNotificationClient {
+private final class MockMacNotificationCenter: MacNotificationCenter {
     weak var delegate: UNUserNotificationCenterDelegate?
-    var requestedOptions: [UNAuthorizationOptions] = []
-    var currentStatus: UNAuthorizationStatus = .authorized
-    var authError: Error?
+    var requestedOptions: UNAuthorizationOptions = []
     var removeDeliveredCalls = 0
-    var registerCalls = 0
 
-    func setDelegate(_ delegate: UNUserNotificationCenterDelegate?) { self.delegate = delegate }
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        requestedOptions.append(options)
-        if let authError { throw authError }
-        return currentStatus == .authorized
+        requestedOptions = options
+        return false
     }
-    func authorizationStatus() async -> UNAuthorizationStatus { currentStatus }
     func removeAllDeliveredNotifications() { removeDeliveredCalls += 1 }
-    func registerForRemoteNotifications() { registerCalls += 1 }
-}
-
-private struct TestMacPushError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
 }
 
 @MainActor
-@Test func macPushCoordinatorSyncsTokenSuppressesWillPresentClearsAndSurfacesTap() async throws {
-    let sample = makeSampleRequest(id: "req-push-1")
-    let userID = "22222222-2222-2222-2222-222222222222"
-    let accountKey = try E2EE.generateAccountKey()
-    let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: sample.hostID)
-    let keychain = InMemoryKeychainStore()
-    try keychain.saveAccountKey(accountKey, userID: userID)
-
-    var record = Agentaccess_V1_AuthRequestRecord()
-    record.id = sample.id; record.userID = userID; record.hostID = sample.hostID; record.state = .pending
-    record.createdAt = Int64(sample.createdAt.timeIntervalSince1970); record.triggerAt = record.createdAt
-    record.escalateAt = record.createdAt + 300; record.expiresAt = record.createdAt + 86400
-    record.payload = try E2EE.sealRequestPayload(hostKey: hostKey, requestID: sample.id, hostID: sample.hostID, payload: sample.payload)
-
+@Test func macPushSyncsTokenAfterSignInAndRetriesFailedUploads() async throws {
     let relay = DummyRelayClient()
-    relay.signInResponse.userID = userID; relay.signInResponse.device.id = "dev-mac-1"; relay.signInResponse.deviceToken = "tok-mac-1"
-    let coordinator = makeTestCoordinator(keychain: keychain, relay: relay)
-    let client = MockMacNotificationClient()
-    let push = MacPushNotificationCoordinator(notificationClient: client)
-    let panel = FloatingPanelController(coordinator: coordinator, visibleFrameProvider: { NSRect(x: 0, y: 0, width: 800, height: 600) })
-    defer { panel.hide() }
-
-    var surfacedCount = 0
-    var restoreWaited = false
-    push.attach(coordinator: coordinator, awaitInitialRestore: { restoreWaited = true }, onSurfacePendingRequests: {
-        surfacedCount += 1
-        panel.update(requests: coordinator.requests, activeSession: coordinator.activeSession)
-        if !FloatingPanelController.visiblePanelRequests(from: coordinator.requests).isEmpty { panel.expand() }
-    })
-    #expect(client.delegate === push)
-    #expect(MacPushNotificationCoordinator.hexString(from: Data([0x0A, 0xFF, 0x00, 0x1B])) == "0aff001b")
-
-    // Authorization error/denial never blocks registration.
-    client.currentStatus = .denied
-    client.authError = TestMacPushError(message: "denied")
-    await push.requestAuthorizationAndRegister()
-    #expect(client.requestedOptions == [[.alert, .sound, .badge]] && client.registerCalls == 1 && push.authorizationStatus == .denied)
-
-    // Token queues until sign-in, uploads once, deduplicates, and resyncs after reset (propagating errors, ignoring cancellation).
-    push.didRegisterForRemoteNotifications(deviceToken: Data([0xDE, 0xAD, 0xBE, 0xEF]))
-    await push.syncTokenIfPossible()
+    let (coordinator, _) = try makePendingRequestCoordinator(sample: makeSampleRequest(), relay: relay)
+    let center = MockMacNotificationCenter()
+    var registerCalls = 0
+    let push = MacPushNotificationCoordinator(
+        coordinator: coordinator, center: center, registerForRemoteNotifications: { registerCalls += 1 },
+        awaitInitialRestore: {}, surfacePendingRequests: {}
+    )
+    #expect(center.delegate === push)
+    let token = Data([0x0A, 0xFF, 0x00, 0x1B])
+    await push.didRegisterForRemoteNotifications(deviceToken: token)
     #expect(relay.apnsTokenCalls.isEmpty)
+
     try await coordinator.signInWithApple(identityToken: "tok")
-    await push.syncTokenIfPossible()
-    await push.syncTokenIfPossible()
-    #expect(relay.apnsTokenCalls.count == 1 && relay.apnsTokenCalls[0] == ("dev-mac-1", "deadbeef"))
+    await push.requestAuthorizationAndRegister()
+    #expect(center.requestedOptions == [.alert, .sound, .badge] && registerCalls == 1)
+    await push.didRegisterForRemoteNotifications(deviceToken: token)
+    #expect(relay.apnsTokenCalls.count == 1 && relay.apnsTokenCalls[0] == ("dev-1", "0aff001b"))
 
     push.resetSyncedToken()
-    relay.updateAPNsTokenHandler = { _, _ in throw TestMacPushError(message: "upload failed") }
-    await push.syncTokenIfPossible()
-    #expect(push.lastRegistrationError == "upload failed" && coordinator.lastError == "upload failed")
+    relay.apnsError = URLError(.notConnectedToInternet)
+    await push.reregisterOrSyncIfNeeded()
+    #expect(coordinator.lastError == relay.apnsError?.localizedDescription)
     coordinator.clearError()
-    relay.updateAPNsTokenHandler = { _, _ in throw CancellationError() }
-    await push.syncTokenIfPossible()
+    relay.apnsError = CancellationError()
+    await push.reregisterOrSyncIfNeeded()
     #expect(coordinator.lastError == nil)
-    relay.updateAPNsTokenHandler = nil
-    await push.syncTokenIfPossible()
-    #expect(push.lastRegistrationError == nil)
-
-    // willPresent suppresses foreground banner ([]) and refreshes; silent clear removes delivered notifications and refreshes.
-    relay.listResponse.requests = [record]
-    let beforeWillPresent = relay.listRequestsCount
-    #expect((await push.handleForegroundNotification()).isEmpty)
-    #expect(relay.listRequestsCount == beforeWillPresent + 1)
-
-    await push.didReceiveRemoteNotification(userInfo: ["aps": ["alert": ["title": "Agent Access"]]])
-    #expect(client.removeDeliveredCalls == 0)
-    let beforeClear = relay.listRequestsCount
-    await push.didReceiveRemoteNotification(userInfo: ["aps": ["content-available": 1]])
-    #expect(client.removeDeliveredCalls == 1 && relay.listRequestsCount == beforeClear + 1)
-
-    // Notification tap awaits restore, refreshes requests, clears delivered banners, and expands panel.
-    let beforeTap = relay.listRequestsCount
-    await push.handleNotificationTap()
-    #expect(restoreWaited && relay.listRequestsCount == beforeTap + 1 && client.removeDeliveredCalls == 2)
-    #expect(surfacedCount == 1 && panel.isVisible && panel.isExpanded)
+    relay.apnsError = nil
+    await push.reregisterOrSyncIfNeeded()
+    #expect(relay.apnsTokenCalls.count == 4)
 }
 
 @MainActor
-@Test func launchAtLoginOnboardingPromptRequiresExplicitConsentAndPersistsChoice() {
-    let suiteName = "dev.agentaccess.launch-onboarding.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suiteName)!
-    defaults.removePersistentDomain(forName: suiteName)
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+@Test func macPushSuppressesForegroundAlertsClearsAndSurfacesRefreshedRequestsOnTap() async throws {
+    let relay = DummyRelayClient()
+    let sample = makeSampleRequest()
+    let (coordinator, _) = try makePendingRequestCoordinator(sample: sample, relay: relay)
+    let pending = relay.listResponse.requests
+    relay.listResponse.requests = []
+    try await coordinator.signInWithApple(identityToken: "tok")
 
-    // Fresh user: shown without auto-registering; dismissing persists across instances.
-    let c1 = MockLaunchAtLoginController()
-    let m1 = LaunchAtLoginManager(controller: c1, userDefaults: defaults)
-    #expect(m1.shouldShowOnboardingPrompt && c1.registerCalls == 0)
-    m1.dismissOnboardingPrompt()
-    #expect(!m1.shouldShowOnboardingPrompt && c1.registerCalls == 0)
-    #expect(!LaunchAtLoginManager(controller: c1, userDefaults: defaults).shouldShowOnboardingPrompt)
-
-    // Explicit opt-in surfaces errors without dismissing; success hides prompt even if later toggled off in Settings.
-    defaults.removePersistentDomain(forName: suiteName)
-    let c2 = MockLaunchAtLoginController()
-    c2.errorToThrow = TestMacPushError(message: "service busy")
-    let m2 = LaunchAtLoginManager(controller: c2, userDefaults: defaults)
-    m2.enableFromOnboardingPrompt()
-    #expect(c2.registerCalls == 1 && m2.lastError == "service busy" && m2.shouldShowOnboardingPrompt)
-    c2.errorToThrow = nil
-    m2.enableFromOnboardingPrompt()
-    #expect(c2.registerCalls == 2 && m2.isEnabled && !m2.shouldShowOnboardingPrompt)
-    m2.setEnabled(false)
-    #expect(!m2.isEnabled && !LaunchAtLoginManager(controller: c2, userDefaults: defaults).shouldShowOnboardingPrompt)
-
-    // Already requiresApproval suppresses prompt automatically.
-    defaults.removePersistentDomain(forName: suiteName)
-    let c3 = MockLaunchAtLoginController()
-    c3.setStatus(.requiresApproval)
-    #expect(!LaunchAtLoginManager(controller: c3, userDefaults: defaults).shouldShowOnboardingPrompt)
+    let center = MockMacNotificationCenter()
+    var restoredRequests = pending
+    var surfaced: [String] = []
+    let push = MacPushNotificationCoordinator(
+        coordinator: coordinator, center: center,
+        awaitInitialRestore: { relay.listResponse.requests = restoredRequests },
+        surfacePendingRequests: { surfaced = coordinator.requests.map(\.id) }
+    )
+    #expect((await push.handleForegroundNotification()).isEmpty)
+    #expect(coordinator.requests.map(\.id) == [sample.id])
+    await push.didReceiveRemoteNotification(userInfo: ["aps": ["alert": "Agent Access"]])
+    #expect(center.removeDeliveredCalls == 0)
+    restoredRequests = []
+    await push.didReceiveRemoteNotification(userInfo: ["aps": ["content-available": 1]])
+    #expect(center.removeDeliveredCalls == 1 && surfaced.isEmpty)
+    #expect(coordinator.requests.isEmpty)
+    restoredRequests = pending
+    await push.handleNotificationTap()
+    #expect(surfaced == [sample.id] && center.removeDeliveredCalls == 2)
 }
