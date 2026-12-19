@@ -2,40 +2,31 @@ import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
-import { AgentAccessStack } from '../lib/agent-access-stack.js';
+import { AgentAccessStack, type AgentAccessStackProps } from '../lib/agent-access-stack.js';
 
-function synthStack(overrides: Partial<ConstructorParameters<typeof AgentAccessStack>[2]> = {}): Template {
-  const app = new cdk.App();
-  const stack = new AgentAccessStack(app, 'TestAgentAccessStack', {
+function synthStack(props: AgentAccessStackProps): Template {
+  const stack = new AgentAccessStack(new cdk.App(), 'TestAgentAccessStack', {
     env: { account: '000000000000', region: 'us-east-1' },
-    artifactKey: 'releases/' + 'b'.repeat(40) + '.zip',
-    artifactSha256: 'c'.repeat(64),
-    releaseRevision: 'b'.repeat(40),
-    minimum: '0.3.0',
-    ...overrides,
+    ...props,
   });
   return Template.fromStack(stack);
 }
 
-test('synthesized stack is 100% serverless with zero legacy ECS, VPC, ALB, or legacy outputs/params', () => {
-  const template = synthStack();
-  const json = template.toJSON();
-  const resourceTypes = Object.values(json.Resources).map((r: any) => String(r.Type));
+const rev = 'b'.repeat(40);
+const sha = 'c'.repeat(64);
+const pins = { artifactKey: `releases/${rev}.zip`, artifactSha256: sha, releaseRevision: rev, minimum: '0.3.0' };
+const template = synthStack(pins);
 
-  for (const forbiddenPrefix of ['AWS::ECS::', 'AWS::EC2::', 'AWS::ElasticLoadBalancingV2::']) {
-    assert.deepEqual(
-      resourceTypes.filter((t) => t.startsWith(forbiddenPrefix)),
-      [],
-      `template must contain zero ${forbiddenPrefix}* resources`,
-    );
+test('only serverless resources, certificate parameter and outputs remain', () => {
+  const json = template.toJSON();
+  for (const { Type } of Object.values<{ Type: string }>(json.Resources)) {
+    assert.doesNotMatch(Type, /^AWS::(ECS|EC2|ElasticLoadBalancingV2)::/);
   }
   template.resourceCountIs('AWS::Lambda::Function', 1);
   template.resourceCountIs('AWS::Logs::LogGroup', 1);
-
-  assert.equal(json.Parameters?.AcmCertificateArn, undefined, 'legacy AcmCertificateArn parameter must be removed');
-  assert.ok(json.Parameters?.ServerlessAcmCertificateArn, 'ServerlessAcmCertificateArn parameter must be preserved');
-
-  const expectedOutputs = [
+  assert.equal(json.Parameters?.AcmCertificateArn, undefined);
+  template.hasParameter('ServerlessAcmCertificateArn', { Type: 'String' });
+  assert.deepEqual(Object.keys(json.Outputs).sort(), [
     'AlertTopicArn',
     'DynamoTableName',
     'RelayArtifactBucketName',
@@ -48,25 +39,16 @@ test('synthesized stack is 100% serverless with zero legacy ECS, VPC, ALB, or le
     'ServerlessWebSocketApiCustomDomainTarget',
     'ServerlessWebSocketApiUrl',
     'TimerMachineArn',
-  ];
-  assert.deepEqual(Object.keys(json.Outputs ?? {}).sort(), expectedOutputs);
-
-  const serialized = JSON.stringify(json);
-  assert.equal(serialized.includes('--dev-auth'), false, 'template must never contain --dev-auth');
-  assert.equal(serialized.includes('/ecs/agent-access-relay'), false, 'legacy ECS log group must be removed');
+  ]);
+  assert.doesNotMatch(JSON.stringify(json), /--dev-auth|\/ecs\/agent-access-relay/);
 });
 
+const retained = { DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain' };
+
 test('preserves RelayTable, encrypted S3 buckets, and serverless log group with Retain policies', () => {
-  const template = synthStack();
-  const json = template.toJSON();
-
-  const tableIds = Object.keys(json.Resources).filter((k) => json.Resources[k].Type === 'AWS::DynamoDB::Table');
-  assert.equal(tableIds.length, 1);
-  assert.ok(tableIds[0].startsWith('RelayTable'), `expected RelayTable logical ID, got ${tableIds[0]}`);
-
+  assert.equal(template.getResourceId('AWS::DynamoDB::Table'), 'RelayTable2227AAF8');
   template.hasResource('AWS::DynamoDB::Table', {
-    DeletionPolicy: 'Retain',
-    UpdateReplacePolicy: 'Retain',
+    ...retained,
     Properties: {
       BillingMode: 'PAY_PER_REQUEST',
       TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
@@ -75,11 +57,13 @@ test('preserves RelayTable, encrypted S3 buckets, and serverless log group with 
         { AttributeName: 'pk', KeyType: 'HASH' },
         { AttributeName: 'sk', KeyType: 'RANGE' },
       ],
-      GlobalSecondaryIndexes: Match.arrayWith([
-        Match.objectLike({ IndexName: 'GSI1', KeySchema: [{ AttributeName: 'gsi1_pk', KeyType: 'HASH' }, { AttributeName: 'gsi1_sk', KeyType: 'RANGE' }] }),
-        Match.objectLike({ IndexName: 'GSI2', KeySchema: [{ AttributeName: 'gsi2_pk', KeyType: 'HASH' }, { AttributeName: 'gsi2_sk', KeyType: 'RANGE' }] }),
-        Match.objectLike({ IndexName: 'GSI3', KeySchema: [{ AttributeName: 'gsi3_pk', KeyType: 'HASH' }, { AttributeName: 'gsi3_sk', KeyType: 'RANGE' }] }),
-      ]),
+      GlobalSecondaryIndexes: Match.arrayWith([1, 2, 3].map((i) => Match.objectLike({
+        IndexName: `GSI${i}`,
+        KeySchema: [
+          { AttributeName: `gsi${i}_pk`, KeyType: 'HASH' },
+          { AttributeName: `gsi${i}_sk`, KeyType: 'RANGE' },
+        ],
+      }))),
     },
   });
 
@@ -88,31 +72,28 @@ test('preserves RelayTable, encrypted S3 buckets, and serverless log group with 
     PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true },
   };
   template.hasResource('AWS::S3::Bucket', {
-    DeletionPolicy: 'Retain',
-    UpdateReplacePolicy: 'Retain',
+    ...retained,
     Properties: {
       ...secureBucket,
-      LifecycleConfiguration: { Rules: Match.arrayWith([Match.objectLike({ Id: 'ExpireE2EEBlobsAfter1Day', Status: 'Enabled', ExpirationInDays: 1 })]) },
+      LifecycleConfiguration: {
+        Rules: Match.arrayWith([
+          Match.objectLike({ Id: 'ExpireE2EEBlobsAfter1Day', Status: 'Enabled', ExpirationInDays: 1 }),
+        ]),
+      },
     },
   });
   template.hasResource('AWS::S3::Bucket', {
-    DeletionPolicy: 'Retain',
-    UpdateReplacePolicy: 'Retain',
+    ...retained,
     Properties: { ...secureBucket, VersioningConfiguration: { Status: 'Enabled' } },
   });
 
   template.hasResource('AWS::Logs::LogGroup', {
-    DeletionPolicy: 'Retain',
-    UpdateReplacePolicy: 'Retain',
+    ...retained,
     Properties: { LogGroupName: '/aws/lambda/agent-access-relay', RetentionInDays: 30 },
   });
 });
 
 test('configures ARM64 RelayFunction, immutable Version, live Alias, APIs, and 2-state TimerMachine', () => {
-  const template = synthStack();
-  const rev = 'b'.repeat(40);
-  const sha = 'c'.repeat(64);
-
   template.hasResourceProperties('AWS::Lambda::Function', {
     Runtime: 'provided.al2023',
     Architectures: ['arm64'],
@@ -138,8 +119,7 @@ test('configures ARM64 RelayFunction, immutable Version, live Alias, APIs, and 2
   });
 
   template.hasResource('AWS::Lambda::Version', {
-    DeletionPolicy: 'Retain',
-    UpdateReplacePolicy: 'Retain',
+    ...retained,
     Properties: {
       CodeSha256: Buffer.from(sha, 'hex').toString('base64'),
       Description: `cdk rev:${rev} min:0.3.0 sha256:${sha}`,
@@ -151,7 +131,7 @@ test('configures ARM64 RelayFunction, immutable Version, live Alias, APIs, and 2
   });
 
   // Floor-only change with same artifact mutates Version description to force PublishVersion.
-  const floorOnly = synthStack({ minimum: '0.4.0' });
+  const floorOnly = synthStack({ ...pins, minimum: '0.4.0' });
   floorOnly.hasResourceProperties('AWS::Lambda::Version', {
     Description: `cdk rev:${rev} min:0.4.0 sha256:${sha}`,
   });
@@ -175,9 +155,6 @@ test('configures ARM64 RelayFunction, immutable Version, live Alias, APIs, and 2
 });
 
 test('configures only DynamoDB and serverless CloudWatch alarms routed to AlertTopic', () => {
-  const template = synthStack();
-  const alertTopicAction = [{ Ref: Match.stringLikeRegexp('^AlertTopic') }];
-
   template.hasResourceProperties('AWS::SNS::Topic', { DisplayName: 'Agent Access Relay Alerts' });
   template.resourceCountIs('AWS::CloudWatch::Alarm', 7);
   template.resourceCountIs('AWS::Logs::MetricFilter', 2);
@@ -206,29 +183,18 @@ test('configures only DynamoDB and serverless CloudWatch alarms routed to AlertT
       MetricName,
       Threshold,
       ComparisonOperator: 'GreaterThanOrEqualToThreshold',
-      AlarmActions: alertTopicAction,
+      AlarmActions: [{ Ref: Match.stringLikeRegexp('^AlertTopic') }],
     });
   }
 });
 
 test('RelayFunction IAM policy grants least-privilege ManageConnections, SFN StartExecution, and all 8 SSM paths', () => {
-  const template = synthStack();
   const sfnArn = {
     'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':states:us-east-1:000000000000:stateMachine:agent-access-relay-timer']],
   };
   const ssmArn = (name: string) => ({
-    'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, `:ssm:us-east-1:000000000000:parameter/${name}`]],
+    'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, `:ssm:us-east-1:000000000000:parameter/agent-access/prod/${name}`]],
   });
-  const expectedSsmPaths = [
-    'agent-access/prod/apns-key-p8',
-    'agent-access/prod/apns-key-id',
-    'agent-access/prod/apple-team-id',
-    'agent-access/prod/appstore-key-p8',
-    'agent-access/prod/appstore-key-id',
-    'agent-access/prod/appstore-issuer-id',
-    'agent-access/prod/siwa-key-p8',
-    'agent-access/prod/siwa-key-id',
-  ];
   template.hasResourceProperties('AWS::IAM::Policy', {
     PolicyDocument: {
       Statement: Match.arrayWith([
@@ -237,7 +203,11 @@ test('RelayFunction IAM policy grants least-privilege ManageConnections, SFN Sta
         Match.objectLike({
           Action: ['ssm:GetParameters', 'ssm:GetParameter'],
           Effect: 'Allow',
-          Resource: expectedSsmPaths.map(ssmArn),
+          Resource: [
+            ssmArn('apns-key-p8'), ssmArn('apns-key-id'), ssmArn('apple-team-id'),
+            ssmArn('appstore-key-p8'), ssmArn('appstore-key-id'), ssmArn('appstore-issuer-id'),
+            ssmArn('siwa-key-p8'), ssmArn('siwa-key-id'),
+          ],
         }),
       ]),
     },
@@ -245,14 +215,7 @@ test('RelayFunction IAM policy grants least-privilege ManageConnections, SFN Sta
 });
 
 test('bootstrapBucketsOnly stages stateful storage and alerts before RelayFunction creation', () => {
-  const template = synthStack({
-    bootstrapBucketsOnly: true,
-    artifactKey: undefined,
-    artifactSha256: undefined,
-    releaseRevision: undefined,
-    minimum: undefined,
-  });
-
+  const template = synthStack({ bootstrapBucketsOnly: true });
   template.resourceCountIs('AWS::DynamoDB::Table', 1);
   template.resourceCountIs('AWS::S3::Bucket', 2);
   template.resourceCountIs('AWS::SNS::Topic', 1);

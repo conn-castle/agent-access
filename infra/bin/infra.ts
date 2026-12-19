@@ -26,20 +26,11 @@ const {
 
 const bootstrapBucketsOnly = RELAY_BOOTSTRAP_BUCKETS_ONLY === '1';
 if (!bootstrapBucketsOnly) {
-  if (
-    !RELAY_ARTIFACT_KEY ||
-    !artifactKeyRe.test(RELAY_ARTIFACT_KEY) ||
-    RELAY_ARTIFACT_KEY.includes('..') ||
-    !RELAY_ARTIFACT_SHA256 ||
-    !sha256HexRe.test(RELAY_ARTIFACT_SHA256) ||
-    !RELEASE_REVISION ||
-    !sha1Re.test(RELEASE_REVISION) ||
-    MIN_CLI_VERSION === undefined ||
-    (MIN_CLI_VERSION !== '' && !semverRe.test(MIN_CLI_VERSION))
-  ) {
-    throw new Error(
-      'Pin live RELAY_ARTIFACT_KEY, RELAY_ARTIFACT_SHA256, RELEASE_REVISION and MIN_CLI_VERSION before synth (or set RELAY_BOOTSTRAP_BUCKETS_ONLY=1 for first-deploy bucket staging). See RELEASE.md.',
-    );
+  if (!RELAY_ARTIFACT_KEY || !artifactKeyRe.test(RELAY_ARTIFACT_KEY) || RELAY_ARTIFACT_KEY.includes('..') ||
+      !RELAY_ARTIFACT_SHA256 || !sha256HexRe.test(RELAY_ARTIFACT_SHA256) ||
+      !RELEASE_REVISION || !sha1Re.test(RELEASE_REVISION) ||
+      MIN_CLI_VERSION === undefined || (MIN_CLI_VERSION !== '' && !semverRe.test(MIN_CLI_VERSION))) {
+    throw new Error('Pin live RELAY_ARTIFACT_KEY, RELAY_ARTIFACT_SHA256, RELEASE_REVISION and MIN_CLI_VERSION before synth (or set RELAY_BOOTSTRAP_BUCKETS_ONLY=1 for first-deploy bucket staging). See RELEASE.md.');
   }
 }
 

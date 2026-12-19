@@ -21,11 +21,7 @@ export interface AgentAccessStackProps extends cdk.StackProps {
    * When omitted, reads SERVERLESS_ACM_CERTIFICATE_ARN from env or creates a CfnParameter.
    */
   readonly serverlessCertificateArn?: string;
-  /**
-   * One-time fresh-stack staging mode: creates stateful storage and alerts
-   * (RelayTable, AlertTopic, RelayArtifactBucket, RelayBlobBucket) so the
-   * operator can upload the pinned Lambda zip before creating RelayFunction.
-   */
+  /** Stage storage and alerts on a new stack before uploading the first Lambda zip. */
   readonly bootstrapBucketsOnly?: boolean;
   /** Serverless Lambda pins (required unless bootstrapBucketsOnly is true). */
   readonly artifactKey?: string;
@@ -205,6 +201,7 @@ export class AgentAccessStack extends cdk.Stack {
     });
 
     const wsStageName = 'prod';
+    const ssmPrefix = 'agent-access/prod';
     const artifactCodeSha256Base64 = Buffer.from(artifactSha256, 'hex').toString('base64');
     // Distinct CDK prefix + full pinned metadata (rev, min, sha256) guarantees
     // CloudFormation mutates $LATEST configuration before PublishVersion even
@@ -235,23 +232,12 @@ export class AgentAccessStack extends cdk.Stack {
         RELAY_BLOB_BUCKET: blobBucket.bucketName,
         RELAY_WS_ENDPOINT: `https://${webSocketApi.apiId}.execute-api.${this.region}.${this.urlSuffix}/${wsStageName}`,
         RELAY_TIMER_STATE_MACHINE_ARN: timerStateMachineArn,
-        SSM_PARAM_PREFIX: '/agent-access/prod',
+        SSM_PARAM_PREFIX: `/${ssmPrefix}`,
         APPLE_BUNDLE_ID: 'com.conncastle.agentaccess',
         APPLE_PRODUCT_ID: 'com.conncastle.agentaccess.pro.yearly',
       },
     });
     this.relayFunction = relayFunction;
-
-    const ssmParameterNames = [
-      '/agent-access/prod/apns-key-p8',
-      '/agent-access/prod/apns-key-id',
-      '/agent-access/prod/apple-team-id',
-      '/agent-access/prod/appstore-key-p8',
-      '/agent-access/prod/appstore-key-id',
-      '/agent-access/prod/appstore-issuer-id',
-      '/agent-access/prod/siwa-key-p8',
-      '/agent-access/prod/siwa-key-id',
-    ];
 
     // Least-privilege IAM for RelayFunction (no VPC, no artifact bucket access, scoped SSM/SFN/WS/S3/DDB).
     table.grantReadWriteData(relayFunction);
@@ -282,11 +268,15 @@ export class AgentAccessStack extends cdk.Stack {
     relayFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['ssm:GetParameters', 'ssm:GetParameter'],
-        resources: ssmParameterNames.map((parameterName) =>
+        resources: [
+          'apns-key-p8', 'apns-key-id', 'apple-team-id',
+          'appstore-key-p8', 'appstore-key-id', 'appstore-issuer-id',
+          'siwa-key-p8', 'siwa-key-id',
+        ].map((name) =>
           this.formatArn({
             service: 'ssm',
             resource: 'parameter',
-            resourceName: parameterName.replace(/^\//, ''),
+            resourceName: `${ssmPrefix}/${name}`,
           }),
         ),
       }),

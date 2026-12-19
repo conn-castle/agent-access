@@ -156,28 +156,21 @@ on both platforms before promotion. Offline tests cannot prove store acceptance.
 
 ## Relay setup and infrastructure changes
 
-`AgentAccessStack` runs the Go relay entirely on AWS Serverless:
-- Endpoints: `https://api.agent-access.dev` (API Gateway HTTP API) and
-  `wss://ws.agent-access.dev` (API Gateway WebSocket API), sharing a single ACM
-  certificate (`ServerlessAcmCertificateArn` / `SERVERLESS_ACM_CERTIFICATE_ARN`).
-- Stateful and compute resources: `RelayTable` (DynamoDB, `PAY_PER_REQUEST`,
-  PITR, TTL, `RemovalPolicy.RETAIN`), `RelayBlobBucket` (SSE-S3 E2EE blob
-  storage with 1-day expiration), `RelayArtifactBucket` (versioned Lambda zip
-  artifacts), `RelayFunction` + `RelayLiveAlias` (`live`), `ServerlessRelayLogGroup`
-  (`/aws/lambda/agent-access-relay`), `TimerMachine` (2-state Step Functions
-  Standard state machine), and `AlertTopic` with CloudWatch alarms.
-- Required CDK synth pins: `RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`,
-  `RELEASE_REVISION`, `MIN_CLI_VERSION`, and `SERVERLESS_ACM_CERTIFICATE_ARN`.
-- Scope the delivery OIDC role to its own `iam:GetRole`,
-  `cloudformation:DescribeStacks` on `AgentAccessStack`, `s3:PutObject` on
-  `RelayArtifactBucket` (`releases/*`), `lambda:GetFunctionConfiguration` on
-  both `RelayFunction` and `RelayFunction:*` (required for qualified version
-  verification via `--qualifier`), and `lambda:GetAlias`,
-  `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`,
-  `lambda:PublishVersion`, and `lambda:UpdateAlias` on `RelayFunction` in
-  `us-east-1`. No bootstrap roles, shared asset writes or CloudFormation writes.
-  Review all workflow and Lambda artifact inputs as production code with access
-  to relay data and SSM secrets.
+`AgentAccessStack` runs the Go relay on Lambda behind API Gateway.
+The HTTP API (`https://api.agent-access.dev`) and WebSocket API
+(`wss://ws.agent-access.dev`) share one ACM certificate
+(`ServerlessAcmCertificateArn` / `SERVERLESS_ACM_CERTIFICATE_ARN`).
+
+Scope the delivery OIDC role to its own `iam:GetRole`,
+`cloudformation:DescribeStacks` on `AgentAccessStack`, and `s3:PutObject` on
+`RelayArtifactBucket` (`releases/*`). In `us-east-1`, grant `lambda:GetAlias`,
+`lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`,
+`lambda:PublishVersion`, and `lambda:UpdateAlias` on `RelayFunction`.
+Delivery needs `lambda:GetFunctionConfiguration` on both `RelayFunction`
+and `RelayFunction:*` to verify published versions with `--qualifier`.
+No bootstrap roles, shared asset writes or CloudFormation writes. Review all
+workflow and Lambda artifact inputs as production code with access to relay
+data and SSM secrets.
 
 ### First serverless deployment (bootstrap sequence)
 
@@ -196,10 +189,9 @@ Delivery is paused:
    `RELAY_ARTIFACT_SHA256`, then upload the zip:
    `aws s3 cp bin/relay-lambda.zip "s3://<RelayArtifactBucketName>/<RELAY_ARTIFACT_KEY>"`.
 3. **Create the serverless relay stack and DNS records:** Deploy `AgentAccessStack`
-   without `RELAY_BOOTSTRAP_BUCKETS_ONLY`, pinning the serverless vars from
-   step 2 (`RELAY_ARTIFACT_KEY`, `RELAY_ARTIFACT_SHA256`, `RELEASE_REVISION`,
-   `MIN_CLI_VERSION`, `SERVERLESS_ACM_CERTIFICATE_ARN`). Point Cloudflare CNAME
-   records for `api.agent-access.dev` and `ws.agent-access.dev` to
+   without `RELAY_BOOTSTRAP_BUCKETS_ONLY`. Pin the three values from step 2
+   plus `MIN_CLI_VERSION` and `SERVERLESS_ACM_CERTIFICATE_ARN`. Point Cloudflare
+   CNAME records for `api.agent-access.dev` and `ws.agent-access.dev` to
    `ServerlessHttpApiCustomDomainTarget` and
    `ServerlessWebSocketApiCustomDomainTarget`, then verify
    `https://api.agent-access.dev/healthz` and `/v1/cli/version`.
