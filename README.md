@@ -131,7 +131,7 @@ The hosted relay uses `https://api.agent-access.dev` for requests and `wss://ws.
 - `protocol/` — Canonical Protobuf wire schema (`agentaccess.proto`) and generated Go/Swift types
 - `internal/e2ee/` — Shared Go E2EE primitives (cross-verified with Swift interop tests)
 - `apple/` — Native SwiftUI/AppKit macOS app, iOS/iPadOS app, and `AgentAccessCore` Swift package
-- `infra/` — AWS CDK (TypeScript) for API Gateway, Lambda, DynamoDB, CloudWatch, and the legacy Fargate relay
+- `infra/` — AWS CDK (TypeScript) for API Gateway, Lambda, Step Functions, S3, DynamoDB, and CloudWatch
 - `web/` — Static site and Cloudflare Pages Function for `agent-access.dev`
 
 ## Development
