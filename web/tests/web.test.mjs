@@ -291,7 +291,8 @@ test("robots.txt, sitemap.xml, and llms.txt are valid and reference all canonica
   }
 
   const llms = readWebFile("llms.txt");
-  assert.ok(llms.includes("https://api.agent-access.dev"), "llms.txt missing serverless API URL");
+  const llmsUrls = [...llms.matchAll(/https?:\/\/[^\s`<>")]+/g)].map((m) => new URL(m[0]).origin);
+  assert.ok(llmsUrls.includes("https://api.agent-access.dev"), "llms.txt missing serverless API URL");
   assert.ok(llms.includes("brew install conn-castle/tap/agent-access"), "llms.txt missing Homebrew install");
 });
 
