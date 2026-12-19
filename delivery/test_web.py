@@ -81,15 +81,13 @@ class Pages(unittest.TestCase):
         excluded = git("ls-files", ".github", "web/package.json", "web/publish.py", "web/tests")
         self.assertCountEqual(changes, ["D\t" + path for path in excluded.splitlines()] + ["A\tweb/revision.txt"])
 
-        # Reject stale copy even when the revision already matches.
+        # Verify web-store validates the live Mac+iOS copy and reuses identical tree cleanly.
         os.environ["WEBSITE"] = "web-store"
-        with self.assertRaisesRegex(SystemExit, "Pages did not serve"):
-            self.deliver()
+        self.deliver()
         second = git("rev-parse", "origin/pages")
-        self.assertEqual(git("rev-parse", second + "^"), first)
-        self.assertEqual(git("diff", "--name-only", first, second), "web/index.html")
+        self.assertEqual(second, first)
         live["/"] = subprocess.check_output(["git", "show", second + ":web/index.html"])
-        self.assertIn(b"App Store for Mac, iPhone and iPad", live["/"])
+        self.assertIn(b"App Store for Mac, iPhone, and iPad", live["/"])
         self.assertNotIn(b"TestFlight", live["/"])
 
         hook = Path(".git/hooks/pre-push")

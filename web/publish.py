@@ -18,13 +18,8 @@ def git(*args, **kwargs):
 
 
 def store_home(html):
-    old = "App Store for iPhone and iPad"
-    new = "App Store for Mac, iPhone and iPad"
-    beta = "<p>Mac testers can update through TestFlight.</p>"
-    if html.count(old) != 1 or html.count(beta) != 1:
-        raise SystemExit("Expected the iOS listing and Mac TestFlight notice before store activation")
-    html = html.replace(old, new).replace(beta, "")
-    if html.count(new) != 1 or old in html or "TestFlight" in html:
+    expected = "App Store for Mac, iPhone, and iPad"
+    if expected not in html or "TestFlight" in html:
         raise SystemExit("Check the activated store listing and remove stale TestFlight copy")
     return html
 
@@ -36,7 +31,7 @@ def site_tree(source, website):
         env = dict(os.environ, GIT_INDEX_FILE=tmp + "/index")
         git("restore", "--staged", "--source", source, "--",
             "web/404.html", "web/index.html", "web/styles.css", "web/lantern.js",
-            "web/sitemap.xml", "web/robots.txt", "web/_routes.json", "web/functions",
+            "web/sitemap.xml", "web/robots.txt", "web/llms.txt", "web/_routes.json", "web/functions",
             "web/docs", "web/fonts", "web/images", "web/privacy", "web/support", "web/terms", env=env)
         files = {"web/revision.txt": source + "\n"}
         if website == "web-store":

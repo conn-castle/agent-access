@@ -272,23 +272,27 @@ test("lantern proxy rejects path traversal, dot segments, and scheme bypasses wi
   assert.equal(called, false);
 });
 
-test("robots.txt and sitemap.xml are valid and reference all published URLs", () => {
+test("robots.txt, sitemap.xml, and llms.txt are valid and reference all canonical published URLs", () => {
   const robots = readWebFile("robots.txt");
   assert.match(robots, /User-agent:\s*\*/);
   assert.match(robots, /Allow:\s*\//);
   assert.match(robots, /Sitemap:\s*https:\/\/agent-access\.dev\/sitemap\.xml/);
 
   const sitemap = readWebFile("sitemap.xml");
-  for (const route of ["/", "/docs", "/support", "/privacy", "/terms"]) {
+  for (const route of ["/", "/docs/", "/support/", "/privacy/", "/terms/"]) {
     assert.ok(
       fs.existsSync(resolveRouteToFile(route)),
       `Expected published route ${route} to exist on disk`,
     );
     assert.ok(
       sitemap.includes(`<loc>https://agent-access.dev${route}</loc>`),
-      `sitemap.xml missing ${route}`,
+      `sitemap.xml missing canonical ${route}`,
     );
   }
+
+  const llms = readWebFile("llms.txt");
+  assert.ok(llms.includes("https://api.agent-access.dev"), "llms.txt missing serverless API URL");
+  assert.ok(llms.includes("brew install conn-castle/tap/agent-access"), "llms.txt missing Homebrew install");
 });
 
 function runLantern({
@@ -471,7 +475,7 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
   ];
 
   const homepage = readWebFile("index.html");
-  for (const route of ["/docs", "/support", "/privacy", "/terms"]) {
+  for (const route of ["/docs/", "/support/", "/privacy/", "/terms/"]) {
     assert.ok(homepage.includes(`href="${route}"`), `Homepage missing footer/nav link to ${route}`);
   }
 
@@ -490,9 +494,9 @@ test("static HTML pages have valid structure, zero external CDNs, lantern wiring
       `${rel} missing /lantern.js script tag`,
     );
 
-    // Zero external CDN scripts, stylesheets, or images
+    // Zero external CDN scripts, stylesheets, or images (canonical links on agent-access.dev are allowed)
     const externalAssetMatches = html.matchAll(
-      /<(?:script|img)\b[^>]*\bsrc=["'](https?:\/\/[^"']+)["']|<link\b[^>]*\bhref=["'](https?:\/\/[^"']+)["']/gi,
+      /<(?:script|img)\b[^>]*\bsrc=["'](https?:\/\/[^"']+)["']|<link\b(?![^>]*\brel=["']canonical["'])[^>]*\bhref=["'](https?:\/\/[^"']+)["']/gi,
     );
     for (const match of externalAssetMatches) {
       const externalUrl = match[1] || match[2];
@@ -552,38 +556,43 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
     "Apple silicon Mac",
     "brew install conn-castle/tap/agent-access",
     "agent-access init",
-    'href="/docs#install"',
+    'href="/docs/#install"',
     "$12/year",
     "($1/month)",
     "14-day free trial",
     "PolyForm Perimeter License 1.0.1",
     "iCloud Keychain",
     "HKDF",
-    'href="/docs"',
-    'href="/support"',
-    'href="/privacy"',
-    'href="/terms"',
+    'href="/docs/"',
+    'href="/support/"',
+    'href="/privacy/"',
+    'href="/terms/"',
     "end-to-end encrypted",
+    'rel="canonical" href="https://agent-access.dev/"',
+    'property="og:image" content="https://agent-access.dev/images/og-card.png"',
+    '"@type": "SoftwareApplication"',
   ]) {
     assert.ok(normalizedIndex.includes(snippet), `index.html missing required content: ${snippet}`);
   }
   assert.ok(!normalizedIndex.includes("brew install --cask"));
-  const appStoreLink = normalizedIndex.match(
-    /<a\b[^>]*\shref=["']([^"']+)["'][^>]*>[^<]*App Store for iPhone and iPad\s*<\/a>/,
+  assert.ok(
+    normalizedIndex.includes("App Store for Mac, iPhone, and iPad"),
+    "index.html should advertise Mac, iPhone, and iPad on the App Store",
   );
-  assert.equal(appStoreLink?.[1], "https://apps.apple.com/us/app/agent-access-human-auth/id6846289072");
-  assert.match(normalizedIndex, /Mac testers.*TestFlight/);
+  assert.doesNotMatch(normalizedIndex, /TestFlight/i);
   assert.doesNotMatch(normalizedIndex, /coming (soon|to the App Store)/i);
 
   const notFoundHtml = readWebFile("404.html");
   assert.ok(notFoundHtml.includes("Page Not Found"), "404.html missing Page Not Found heading");
   assert.ok(notFoundHtml.includes('href="/"'), "404.html missing link to /");
-  assert.ok(notFoundHtml.includes('href="/docs"'), "404.html missing link to /docs");
+  assert.ok(notFoundHtml.includes('href="/docs/"'), "404.html missing link to /docs/");
 
   const docsHtml = readWebFile("docs/index.html");
   const normalizedDocs = docsHtml.replace(/\s+/g, " ");
   for (const snippet of [
-    "https://relay.agent-access.dev",
+    "https://api.agent-access.dev",
+    "wss://ws.agent-access.dev",
+    "/llms.txt",
     "darwin/arm64",
     "Starting with version 0.2.0",
     "deny_reason",
@@ -673,8 +682,8 @@ test("landing page, 404, docs, support, privacy, and terms include required cont
     "https://apps.apple.com/account/subscriptions",
     "Settings → Delete Account",
     "Restore Purchases",
-    'href="/privacy"',
-    'href="/terms"',
+    'href="/privacy/"',
+    'href="/terms/"',
   ]) {
     assert.ok(supportHtml.includes(snippet), `support/index.html missing required content: ${snippet}`);
   }

@@ -1,0 +1,69 @@
+# Agent Access
+
+> End-to-end encrypted human-in-the-loop authentication for AI coding agents. Queue CLI login commands from macOS or Linux hosts and approve them on Mac, iPhone, or iPad—so short-lived OAuth links and device codes never expire while a human is away.
+
+- Website: https://agent-access.dev/
+- CLI Docs & Worked Examples: https://agent-access.dev/docs/
+- Support: https://agent-access.dev/support/
+- Privacy Policy: https://agent-access.dev/privacy/
+- Terms of Service: https://agent-access.dev/terms/
+- App Store (Mac, iPhone, iPad): https://apps.apple.com/us/app/agent-access-human-auth/id6846289072
+- Source & Releases: https://github.com/conn-castle/agent-access
+- License: PolyForm Perimeter License 1.0.1 (CLI & source); Apple Standard EULA (Apple apps)
+- Pricing: Free to download; 14-day free trial, then $12/year ($1/month) covering all Apple devices and paired CLI hosts.
+
+## When an AI Agent Should Use Agent Access
+
+Use `agent-access` whenever an automated or interactive coding agent hits an expired session or needs interactive human sign-in (OAuth browser redirect, device code, SSO, MFA, passkey) for a CLI or MCP server. Instead of printing a link that expires in minutes while the human is away, `agent-access request` queues an encrypted prompt and only executes the native login command locally inside a PTY after the human taps **Start**.
+
+## Install & Pair the CLI
+
+- macOS (Apple silicon) & Linux (Homebrew): `brew install conn-castle/tap/agent-access && agent-access init`
+- Linux standalone binaries (`amd64` / `arm64`): Download archive + `checksums.txt` from https://github.com/conn-castle/agent-access/releases/latest, verify with `sha256sum -c checksums.txt --ignore-missing`, install to `~/.local/bin/agent-access`, and run `agent-access init`.
+- Pair: Scan the QR code or enter the pairing code in the Agent Access app on Mac, iPhone, or iPad under **Devices → Add Host**.
+- Relay endpoints: `https://api.agent-access.dev` (HTTPS API) and `wss://ws.agent-access.dev` (live E2EE WebSocket sessions).
+
+## Standard Agent Invocation Pattern
+
+```bash
+REQ_ID=$(agent-access request \
+  --reason "<concise human-readable reason>" \
+  [--account "<expected account or profile>"] \
+  [--harness "<agent-name>" --model "<model-name>" [--reasoning "<level>"]] \
+  [--ttl <duration>] \
+  -- <native-login-command...>)
+
+agent-access wait --timeout 60s --json "$REQ_ID"
+```
+
+### Worked Native Command Examples
+
+- GitHub CLI: `agent-access request --reason "Authenticate GitHub CLI" --ttl 15m -- gh auth login --web --hostname github.com`
+- AWS SSO: `agent-access request --reason "Refresh AWS SSO session" --account "staging-sso" --ttl 10m -- aws sso login --profile staging-sso --use-device-code`
+- Codex CLI: `agent-access request --reason "Sign in to Codex" -- codex login --device-auth`
+- Codex MCP OAuth: `agent-access request --reason "Authorize Atlassian MCP" -- codex mcp login atlassian`
+- Claude Code: `agent-access request --reason "Authenticate Claude CLI" -- claude auth login --claudeai`
+- Grok CLI: `agent-access request --reason "Authenticate Grok CLI" -- grok login --oauth`
+- Antigravity CLI: `agent-access request --reason "Sign in to Antigravity CLI" -- agy login --no-browser`
+- Tavily CLI: `agent-access request --reason "Authenticate Tavily CLI" -- tvly login`
+- Muse CLI: `agent-access request --reason "Sign in to Muse CLI" -- muse login`
+
+## States, Deny Reason & Exit Codes
+
+- Non-terminal states (`agent-access wait` returns exit code `0`): `pending`, `snoozed` (includes `resume_at` in JSON), `in-progress`. Keep polling or re-wait with the same `$REQ_ID`; requests stay durable up to 24 hours.
+- Terminal states: `completed` (login command exited 0), `denied` (may include E2EE `deny_reason` in JSON / `denied (reason=...)` in text with CLI/app 0.2.0+), `cancelled`, `expired`.
+- Exit codes:
+  - `0`: Success (including valid state returned by `wait`)
+  - `1`: General/unexpected error
+  - `2`: Host not paired or revoked (`not-paired`)
+  - `3`: Relay unreachable (`service-unreachable`)
+  - `4`: Subscription inactive (`subscription-inactive`)
+  - `5`: Request not found (`not-found`)
+  - `6`: Mandatory CLI upgrade failed (`upgrade-required`)
+  - `64`: Invalid arguments (`invalid-arguments`)
+
+## Security Model
+
+- Zero-trust E2EE: 32-byte account key synced exclusively via Apple iCloud Keychain; per-host HKDF-derived keys sealed via HPKE during pairing.
+- Commands, reasons, project paths, PTY output, device codes, OAuth URLs, stdin, deny reasons, and tunneled `127.0.0.1` loopback callbacks are encrypted end-to-end. The hosted relay sees only routing metadata, host display names, and notification timing.
+- Mac-first delivery: non-focus-stealing, screen-share-safe floating corner panel on macOS; escalates to iPhone/iPad via Time-Sensitive push after 5 minutes (or immediately when paired Macs are locked/offline).
