@@ -46,16 +46,10 @@ check-e2e:
 		--filter AgentAccessCrossStackTests
 
 check-infra:
-	cd infra && npm test && \
+	cd infra && npm run build && npm test && \
 		CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 \
-		RELAY_IMAGE_DIGEST=sha256:$$(printf '%064d' 0) \
-		ECS_RELEASE_REVISION=$$(printf '%040d' 0) \
-		ECS_MIN_CLI_VERSION=0.1.4 \
 		RELAY_BOOTSTRAP_BUCKETS_ONLY=1 npx cdk synth --quiet >/dev/null && \
 		CDK_DEFAULT_ACCOUNT=000000000000 CDK_DEFAULT_REGION=us-east-1 \
-		RELAY_IMAGE_DIGEST=sha256:$$(printf '%064d' 0) \
-		ECS_RELEASE_REVISION=$$(printf '%040d' 0) \
-		ECS_MIN_CLI_VERSION=0.1.4 \
 		RELAY_ARTIFACT_KEY=releases/$$(printf '%040d' 0).zip \
 		RELAY_ARTIFACT_SHA256=$$(printf '%064d' 0) \
 		RELEASE_REVISION=$$(printf '%040d' 0) \
