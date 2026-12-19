@@ -4,16 +4,21 @@
 
 <h1 align="center">Agent Access</h1>
 
-<p align="center">Start your AI agent’s CLI login from your Mac, iPhone, or iPad when you’re ready.</p>
+<p align="center">Approve AI coding agent CLI logins from your Mac, iPhone, or iPad—without expired OAuth links or stolen window focus.</p>
 
 <p align="center">
-  <a href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072"><img src="web/images/app-store.svg" height="48" alt="Download on the App Store for iPhone and iPad"></a>
+  <a href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072"><img src="web/images/app-store.svg" height="48" alt="Download on the App Store for Mac, iPhone, and iPad"></a>
 </p>
 
 <p align="center">
-  <a href="https://agent-access.dev">Website</a> ·
+  <strong>Mac, iPhone &amp; iPad</strong> · 14-day free trial, then <strong>$12/year</strong> ($1/month) for all your devices &amp; hosts
+</p>
+
+<p align="center">
+  <a href="https://agent-access.dev/">Website</a> ·
+  <a href="https://agent-access.dev/docs/">CLI Docs</a> ·
+  <a href="https://agent-access.dev/llms.txt">llms.txt</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#2-install-the-cli-and-pair-a-host">Install the CLI</a> ·
   <a href="https://github.com/conn-castle/agent-access/releases">Releases</a>
 </p>
 
@@ -32,13 +37,13 @@
 
 ## How it works
 
-When your agent needs to sign in, it sends you the command and the reason. Review both, tap **Start**, and finish signing in. The command runs on the agent’s machine only after you tap **Start**, so a short-lived login link won’t expire while you’re away.
+Agent Access brings end-to-end encrypted, human-in-the-loop authentication to AI coding agents. When an agent hits an expired CLI session, it queues an encrypted request with the command and reason instead of starting a short-lived login link while you are away. A focus-safe corner panel appears on your Mac first (and escalates to iPhone and iPad if you are away). The command runs on the agent’s machine only after you tap **Start**, so every login works on the first try.
 
 ## Quickstart
 
 ### 1. Get the Apple app
 
-[Download Agent Access on the App Store](https://apps.apple.com/us/app/agent-access-human-auth/id6846289072) for iPhone and iPad. Mac testers can update through TestFlight. See [pricing and availability](https://agent-access.dev/#pricing).
+[Download Agent Access on the App Store](https://apps.apple.com/us/app/agent-access-human-auth/id6846289072) for **Mac, iPhone, and iPad** (free to download; 14-day free trial, then $12/year — $1/month covering all Apple devices and paired CLI hosts). See [pricing and FAQ](https://agent-access.dev/#pricing).
 
 ### 2. Install the CLI and pair a host
 

@@ -8,9 +8,40 @@
       name="description"
       content="agent-access CLI reference and worked login examples for gh, aws, codex, claude, grok, agy, tvly, and muse."
     />
+    <link rel="canonical" href="https://agent-access.dev/docs/" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="Agent Access" />
+    <meta property="og:title" content="CLI Docs &amp; Worked Examples — Agent Access" />
+    <meta
+      property="og:description"
+      content="Install agent-access on macOS or Linux and bridge native CLI logins for GitHub, AWS SSO, Codex, Claude Code, and MCP servers."
+    />
+    <meta property="og:url" content="https://agent-access.dev/docs/" />
+    <meta property="og:image" content="https://agent-access.dev/images/og-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="CLI Docs &amp; Worked Examples — Agent Access" />
+    <meta
+      name="twitter:description"
+      content="agent-access CLI reference and worked login examples for gh, aws, codex, claude, grok, agy, tvly, and muse."
+    />
+    <meta name="twitter:image" content="https://agent-access.dev/images/og-card.png" />
     <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/lantern.js" defer></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Agent Access CLI Documentation & Worked Examples",
+        "url": "https://agent-access.dev/docs/",
+        "about": "Human-in-the-loop CLI authentication for AI coding agents",
+        "publisher": {
+          "@type": "Organization",
+          "name": "Conn Castle Studios",
+          "url": "https://conncastlestudios.com"
+        }
+      }
+    </script>
   </head>
   <body>
     <header class="site-header">
@@ -21,13 +52,13 @@
         </a>
         <nav class="site-nav" aria-label="Primary">
           <a class="tour" href="/#how-it-works">How it works</a>
-          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/docs/" aria-current="page">Docs</a>
           <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="GitHub">
             <img src="/images/github.svg" width="20" height="20" alt="" />
             <span>GitHub</span>
           </a>
-          <a class="plan-link" href="/#pricing" aria-label="Pricing and availability">
-            Pricing<span> &amp; availability</span>
+          <a class="plan-link" href="/#pricing" aria-label="Start 14-day free trial">
+            Free trial<span> · $12/yr</span>
           </a>
         </nav>
       </div>
@@ -64,21 +95,29 @@
         </nav>
 
         <div>
+          <div class="callout">
+            <p>
+              <strong>Configuring an AI coding agent?</strong> Point your agent or skill to
+              <a href="/llms.txt"><code>https://agent-access.dev/llms.txt</code></a> for a
+              concise, machine-readable summary of commands, states, and exit codes.
+            </p>
+          </div>
           <h2 id="install">Install &amp; pair</h2>
           <p>
             Install the CLI where your agent runs. Pairing requires the Agent Access app
-            on your Mac, iPhone, or iPad. <a href="/#pricing">Check app availability</a>.
+            on your Mac, iPhone, or iPad—<a href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072">download on the App Store</a>
+            (14-day free trial, then $12/year).
           </p>
-          <h3>macOS (<code>darwin/arm64</code>)</h3>
-          <p>Use Homebrew on an Apple silicon Mac.</p>
+          <h3>macOS (<code>darwin/arm64</code>) &amp; Linux via Homebrew</h3>
+          <p>Use Homebrew on an Apple silicon Mac or Linux host.</p>
           <p>Upgrading from the Cask? Run <code>brew update</code>, then
             <code>brew uninstall --cask agent-access</code>, then install below.
             Keep your pairing by omitting <code>--zap</code>.</p>
           <pre><code>brew install conn-castle/tap/agent-access
 agent-access init</code></pre>
-          <h3>Linux (<code>amd64</code> / <code>arm64</code>)</h3>
+          <h3>Linux standalone binaries (<code>amd64</code> / <code>arm64</code>)</h3>
           <p>
-            Download <code>checksums.txt</code> and the Linux archive for your architecture from
+            Prefer not to use Homebrew on Linux? Download <code>checksums.txt</code> and the Linux archive for your architecture from
             <a href="https://github.com/conn-castle/agent-access/releases/latest">GitHub Releases</a>.
             Replace the archive name below with the file you downloaded.
           </p>
@@ -107,7 +146,7 @@ agent-access init</code></pre>
           <pre><code>agent-access init [--relay &lt;url&gt;] [--name &lt;host-name&gt;] [--poll-interval &lt;duration&gt;]</code></pre>
           <ul>
             <li><code>--name</code> — Display name for this host (defaults to system hostname).</li>
-            <li><code>--relay</code> — Relay base URL (defaults to <code>https://relay.agent-access.dev</code> or <code>AGENT_ACCESS_RELAY_URL</code>).</li>
+            <li><code>--relay</code> — Relay base URL (defaults to <code>https://api.agent-access.dev</code> or <code>AGENT_ACCESS_RELAY_URL</code>; live E2EE sessions connect over <code>wss://ws.agent-access.dev</code>).</li>
             <li><code>--poll-interval</code> — Pairing approval poll interval (default <code>1s</code>).</li>
           </ul>
 
@@ -335,10 +374,10 @@ agent-access wait --timeout 60s "$req_id"</code></pre>
           <nav class="footer-navigation" aria-label="Footer">
             <a href="/#how-it-works">How it works</a>
             <a href="/#pricing">Pricing</a>
-            <a href="/docs" aria-current="page">Docs</a>
-            <a href="/support">Support</a>
-            <a href="/privacy">Privacy</a>
-            <a href="/terms">Terms</a>
+            <a href="/docs/" aria-current="page">Docs</a>
+            <a href="/support/">Support</a>
+            <a href="/privacy/">Privacy</a>
+            <a href="/terms/">Terms</a>
           </nav>
         </div>
         <div class="footer-meta">

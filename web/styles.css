@@ -295,10 +295,95 @@ pre code {
   text-wrap: balance;
 }
 
+.hero-eyebrow {
+  display: inline-block;
+  margin: 0 auto 1.15rem !important;
+  padding: 0.35rem 0.9rem;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--emphasis) !important;
+  font-size: 0.875rem !important;
+  font-weight: 620;
+  letter-spacing: -0.01em !important;
+  line-height: 1.3 !important;
+}
+
+.hero-cta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 1.5rem;
+  gap: 0.7rem;
+}
+
 .hero .app-download {
   display: block;
   width: fit-content;
-  margin: 1.65rem auto 0;
+  margin: 0 auto;
+}
+
+.hero-pricing {
+  margin: 0 !important;
+  font-size: 0.95rem !important;
+  color: var(--fg-muted);
+  letter-spacing: -0.015em !important;
+}
+
+.hero-cli {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.45rem 0.85rem;
+  padding: 0.45rem 0.95rem;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  font-size: 0.875rem;
+  max-width: 100%;
+}
+
+.hero-cli code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: clamp(0.74rem, 2.7vw, 0.85rem);
+  color: var(--fg);
+  user-select: all;
+  white-space: nowrap;
+}
+
+.hero-cli a {
+  font-weight: 570;
+  white-space: nowrap;
+}
+
+.plan-sub {
+  margin: 0.5rem 0 0.75rem !important;
+  font-size: 1.05rem;
+  color: var(--fg);
+}
+
+.plan-download {
+  margin-top: 1.25rem;
+}
+
+.plan-download::before {
+  display: none;
+}
+
+.plan-download img {
+  display: block;
+  height: 48px;
+  width: auto;
+  border-radius: 0;
+}
+
+.plan-store-note {
+  margin-top: 0.65rem !important;
+  font-size: 0.9rem;
+  color: var(--fg-muted);
 }
 
 .app-download img {

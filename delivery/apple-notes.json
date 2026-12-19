@@ -3,5 +3,9 @@
   "0.2.0": {
     "IOS": "Keep your existing pairings as request encryption changes. With CLI 0.2.0 or later, you can include an encrypted reason when you deny a request.",
     "MAC_OS": "The Stop button is easier to spot during a session. With CLI 0.2.0 or later, you can include an encrypted reason when you deny a request."
+  },
+  "0.2.1": {
+    "IOS": "Automatic loopback callback forwarding now supports pushed OAuth authorization (PAR) flows, improving sign-in reliability across modern CLIs and MCP servers.",
+    "MAC_OS": "Added offline fallback notifications, a Launch at Login onboarding prompt, and manual callback URL paste parity alongside automatic PAR OAuth loopback forwarding."
   }
 }

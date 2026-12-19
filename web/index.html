@@ -3,14 +3,119 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Agent Access — Sign in for your AI agents</title>
+    <title>Agent Access — Sign in for your AI agents (Mac, iPhone &amp; iPad)</title>
     <meta
       name="description"
-      content="Get login requests from your AI agents on Mac, iPhone, or iPad. The login command waits until you tap Start, so the link won’t expire while you’re away."
+      content="Human-in-the-loop CLI authentication for AI coding agents. Approve logins from Mac, iPhone, or iPad—with end-to-end encryption, zero expired OAuth links, and a 14-day free trial."
     />
+    <link rel="canonical" href="https://agent-access.dev/" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b1629" media="(prefers-color-scheme: dark)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Agent Access" />
+    <meta property="og:title" content="Agent Access — Sign in for your AI agents" />
+    <meta
+      property="og:description"
+      content="Human-in-the-loop authentication for AI coding agents. Approve CLI logins from Mac, iPhone, or iPad—without expired OAuth links or stolen window focus."
+    />
+    <meta property="og:url" content="https://agent-access.dev/" />
+    <meta property="og:image" content="https://agent-access.dev/images/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Agent Access: AI agent CLI login request bridged end-to-end encrypted to a native Mac prompt with Start, Snooze, and Deny buttons."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Agent Access — Sign in for your AI agents" />
+    <meta
+      name="twitter:description"
+      content="Approve AI coding agent CLI logins from Mac, iPhone, or iPad—without expired OAuth links or stolen focus. 14-day free trial, then $12/year."
+    />
+    <meta name="twitter:image" content="https://agent-access.dev/images/og-card.png" />
     <link rel="icon" href="/images/agent-access.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/lantern.js" defer></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "Agent Access",
+            "url": "https://agent-access.dev/"
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "Agent Access",
+            "alternateName": "Agent Access: CLI Login",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "macOS, iOS, iPadOS, Linux",
+            "url": "https://agent-access.dev/",
+            "downloadUrl": "https://apps.apple.com/us/app/agent-access-human-auth/id6846289072",
+            "softwareHelp": "https://agent-access.dev/docs/",
+            "license": "https://polyformproject.org/licenses/perimeter/1.0.1",
+            "description": "End-to-end encrypted human-in-the-loop authentication for AI coding agents. Queue CLI login requests from Mac or Linux hosts and approve them on Mac, iPhone, or iPad when ready.",
+            "publisher": {
+              "@type": "Organization",
+              "name": "Conn Castle Studios",
+              "url": "https://conncastlestudios.com"
+            },
+            "offers": {
+              "@type": "Offer",
+              "price": "12.00",
+              "priceCurrency": "USD",
+              "description": "14-day free trial, then $12/year ($1/month) for all Apple devices and paired CLI hosts."
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "When does my phone alert me?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "A compact floating panel appears on your Mac first without stealing focus. If you haven’t responded after five minutes—or immediately if your Mac is locked or offline—your iPhone and iPad send a Time-Sensitive alert."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Which tools work with Agent Access?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Any CLI tool with a native login command works out of the box—including GitHub CLI (gh), AWS SSO (aws), Codex, Claude Code, Grok, Antigravity, Tavily, Muse, and MCP OAuth servers."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I connect my agent?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Install the CLI on your Apple silicon Mac via Homebrew (brew install conn-castle/tap/agent-access) or download the Linux binary from GitHub Releases, then run agent-access init and scan the QR code under Devices → Add Host."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Who can see my login details?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Requests, terminal output, device codes, OAuth URLs, and loopback callbacks are end-to-end encrypted using an iCloud Keychain account key and per-host HKDF-derived keys. The hosted relay sees only routing metadata, host display names, and notification timing."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How does billing work?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Start with a 14-day free trial. After the trial, one subscription covers your Mac, iPhone, iPad, and all paired hosts at $12/year ($1/month). Cancel anytime in Apple Settings at least 24 hours before renewal."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="home">
     <header class="site-header">
@@ -21,13 +126,13 @@
         </a>
         <nav class="site-nav" aria-label="Primary">
           <a class="tour" href="#how-it-works">How it works</a>
-          <a href="/docs">Docs</a>
+          <a href="/docs/">Docs</a>
           <a class="github-link" href="https://github.com/conn-castle/agent-access" aria-label="GitHub">
             <img src="/images/github.svg" width="20" height="20" alt="" />
             <span>GitHub</span>
           </a>
-          <a class="plan-link" href="#pricing" aria-label="Pricing and availability">
-            Pricing<span> &amp; availability</span>
+          <a class="plan-link" href="#pricing" aria-label="Start 14-day free trial">
+            Free trial<span> · $12/yr</span>
           </a>
         </nav>
       </div>
@@ -36,15 +141,27 @@
     <main>
       <section class="hero">
         <div class="container">
+          <p class="hero-eyebrow">Mac, iPhone &amp; iPad · Focus-safe CLI auth</p>
           <h1>Sign in for <span>your AI agents.</span></h1>
           <p>
-            Get a prompt on your Mac, iPhone, or iPad. Your agent waits for you
-            to tap <strong>Start</strong>, so the login link won’t expire while you’re away.
+            Stop losing time to stalled coding agents and expired OAuth links.
+            Get a focus-safe prompt on your Mac, iPhone, or iPad—your agent waits for you
+            to tap <strong>Start</strong>, so every login works on the first try.
           </p>
 
-          <a class="app-download" href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072">
-            <img src="/images/app-store.svg" height="52" alt="Download on the App Store" />
-          </a>
+          <div class="hero-cta">
+            <a class="app-download" href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072">
+              <img src="/images/app-store.svg" height="54" alt="Download on the App Store for Mac, iPhone, and iPad" />
+            </a>
+            <p class="hero-pricing">
+              <strong>14-day free trial</strong> · then <strong>$12/year</strong> ($1/month) for all your devices &amp; hosts
+            </p>
+            <div class="hero-cli" aria-label="Install the companion CLI">
+              <code>brew install conn-castle/tap/agent-access</code>
+              <a href="/docs/#install">Mac &amp; Linux setup →</a>
+            </div>
+          </div>
+
           <div class="handoff">
             <div class="terminal">
               <div class="titlebar"><span aria-hidden="true"></span>AI agent · atlas-web</div>
@@ -72,7 +189,7 @@
         <ol>
           <li>
             <h2>Your agent asks.</h2>
-            <p>Review the GitHub login command. Tap <strong>Start</strong> when you’re ready.</p>
+            <p>Review the exact login command and reason. Tap <strong>Start</strong> when you’re ready—the short-lived sign-in link doesn’t start until you do.</p>
             <a class="screenshot phone" href="/images/iphone-request.webp" aria-label="View full iPhone request">
               <picture>
                 <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-request-dark.webp" />
@@ -83,7 +200,7 @@
           </li>
           <li>
             <h2>You sign in.</h2>
-            <p>Tap <strong>Copy &amp; Open</strong>, then paste the one-time code on GitHub.</p>
+            <p>Tap <strong>Copy &amp; Open</strong> to grab the one-time code or forward OAuth loopback redirects automatically.</p>
             <a class="screenshot phone" href="/images/iphone-session.webp" aria-label="View full iPhone sign-in">
               <picture>
                 <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-session-dark.webp" />
@@ -94,7 +211,7 @@
           </li>
           <li>
             <h2>Your agent continues.</h2>
-            <p>Back on your Mac, the agent can now open the pull request.</p>
+            <p>Credentials stay on your host, and your agent resumes immediately—no manual retries or lost context.</p>
             <a class="screenshot phone" href="/images/iphone-done.webp" aria-label="View full iPhone confirmation">
               <picture>
                 <source media="(prefers-color-scheme: dark)" srcset="/images/iphone-done-dark.webp" />
@@ -111,9 +228,14 @@
           <div class="plan">
             <img src="/images/agent-access.svg" alt="" width="56" height="56" />
             <h2 id="pricing-title">$12/year</h2>
-            <p>One subscription for all your devices.<br />Start with a 14-day free trial.</p>
-            <a class="availability" href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072">Find Agent Access on the App Store for iPhone and iPad</a>
-            <p>Mac testers can update through TestFlight.</p>
+            <p class="plan-sub"><strong>$1/month</strong> · Start with a 14-day free trial.</p>
+            <p>One subscription covers your Mac, iPhone, iPad, and every paired Mac or Linux CLI host.</p>
+            <a class="availability plan-download" href="https://apps.apple.com/us/app/agent-access-human-auth/id6846289072">
+              <img src="/images/app-store.svg" height="48" alt="Download on the App Store for Mac, iPhone, and iPad" />
+            </a>
+            <p class="plan-store-note">
+              Available on the App Store for Mac, iPhone, and iPad · <a href="/docs/#install">CLI setup guide →</a>
+            </p>
           </div>
 
           <div class="questions">
@@ -121,24 +243,25 @@
             <details>
               <summary>When does my phone alert me?</summary>
               <p>
-                A small panel appears on your Mac first. If you haven’t responded after five minutes,
-                your iPhone and iPad alert you. If your Mac is locked or offline, they alert you right away.
+                A compact panel appears on your Mac first without stealing keyboard focus.
+                If you haven’t responded after five minutes—or immediately if your Mac is locked
+                or offline—your iPhone and iPad send a Time-Sensitive alert.
               </p>
             </details>
             <details>
               <summary>Which tools work with Agent Access?</summary>
               <p>
-                Your agent uses each tool’s own login command. See examples for
-                <a href="/docs#gh">GitHub CLI</a>, <a href="/docs#aws">AWS</a>,
-                <a href="/docs#codex">Codex</a>, <a href="/docs#claude">Claude</a>,
-                and <a href="/docs">more tools</a>.
+                Any CLI with a native login command works out of the box—no brittle plugins. See examples for
+                <a href="/docs/#gh">GitHub CLI</a>, <a href="/docs/#aws">AWS</a>,
+                <a href="/docs/#codex">Codex</a>, <a href="/docs/#claude">Claude</a>,
+                and <a href="/docs/">more tools</a> (or point your agent to <a href="/llms.txt"><code>/llms.txt</code></a>).
               </p>
             </details>
             <details>
               <summary>How do I connect my agent?</summary>
               <p>
-                Install the CLI on the machine where your agent runs. Use Homebrew on an
-                Apple silicon Mac or follow the <a href="/docs#install">Linux instructions</a>.
+                Install the CLI on each machine where your agents run. Use Homebrew on an
+                Apple silicon Mac or follow the <a href="/docs/#install">Linux instructions</a>.
               </p>
               <pre><code>brew install conn-castle/tap/agent-access</code></pre>
               <p>
@@ -149,8 +272,8 @@
             <details>
               <summary>Who can see my login details?</summary>
               <p>
-                Requests, terminal output, and sign-in links are end-to-end encrypted.
-                The relay sees routing information, including host display names, and when to send notifications.
+                Requests, terminal output, device codes, and sign-in links are end-to-end encrypted.
+                The relay sees only routing information, host display names, and notification timing.
               </p>
               <p>
                 iCloud Keychain syncs your account key across your Apple devices.
@@ -160,7 +283,7 @@
             <details>
               <summary>How does billing work?</summary>
               <p>
-                The subscription renews annually at $12 ($1/month).
+                The subscription renews annually at $12 ($1/month) after your 14-day free trial.
                 Cancel in Apple Settings at least 24 hours before the trial ends or your next renewal.
               </p>
             </details>
@@ -180,10 +303,10 @@
           <nav class="footer-navigation" aria-label="Footer">
             <a href="/#how-it-works">How it works</a>
             <a href="/#pricing">Pricing</a>
-            <a href="/docs">Docs</a>
-            <a href="/support">Support</a>
-            <a href="/privacy">Privacy</a>
-            <a href="/terms">Terms</a>
+            <a href="/docs/">Docs</a>
+            <a href="/support/">Support</a>
+            <a href="/privacy/">Privacy</a>
+            <a href="/terms/">Terms</a>
           </nav>
         </div>
         <div class="footer-meta">
