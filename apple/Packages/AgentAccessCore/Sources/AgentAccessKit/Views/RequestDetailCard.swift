@@ -162,15 +162,6 @@ public struct RequestDetailCard: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: true, vertical: false)
             }
-        case .inProgress:
-            Text(activeDeviceName.map { "On \($0)" } ?? "In Progress")
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.green.opacity(0.14), in: Capsule())
-                .foregroundStyle(.green)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
         default:
             Text(request.createdAt.formatted(date: .omitted, time: .shortened))
                 .font(.caption)
@@ -234,7 +225,12 @@ public struct RequestDetailCard: View {
                 .buttonStyle(PrimaryActionButtonStyle(compact: true))
                 .disabled(hasActiveSession || request.state == .inProgress)
 
-                if request.state != .inProgress {
+                if request.state == .inProgress {
+                    Text("In progress on \(activeDeviceName ?? "another device")")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
                     Menu("Snooze") {
                         Button("15 minutes") {
                             onSnooze(AgentAccessConstants.snooze15MinutesSeconds)

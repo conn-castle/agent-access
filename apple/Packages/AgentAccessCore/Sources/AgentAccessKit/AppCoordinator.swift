@@ -90,7 +90,8 @@ public final class AppCoordinator {
     }
 
     public func deviceDisplayName(for id: String) -> String? {
-        devices.first(where: { $0.id == id })?.name
+        if id == deviceID { return "this device" }
+        return devices.first(where: { $0.id == id })?.name
     }
 
     public func clearError() {
