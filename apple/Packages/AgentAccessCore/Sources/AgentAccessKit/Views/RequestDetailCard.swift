@@ -78,6 +78,13 @@ public struct RequestDetailCard: View {
                 }
             }
 
+            if request.state == .inProgress {
+                Label("In progress on \(activeDeviceName ?? "another device")", systemImage: "clock")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             actionRow
         }
         .padding(16)
@@ -162,15 +169,6 @@ public struct RequestDetailCard: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: true, vertical: false)
             }
-        case .inProgress:
-            Text(activeDeviceName.map { "On \($0)" } ?? "In Progress")
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.green.opacity(0.14), in: Capsule())
-                .foregroundStyle(.green)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
         default:
             Text(request.createdAt.formatted(date: .omitted, time: .shortened))
                 .font(.caption)
