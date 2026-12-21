@@ -78,13 +78,6 @@ public struct RequestDetailCard: View {
                 }
             }
 
-            if request.state == .inProgress {
-                Label("In progress on \(activeDeviceName ?? "another device")", systemImage: "clock")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             actionRow
         }
         .padding(16)
@@ -232,7 +225,12 @@ public struct RequestDetailCard: View {
                 .buttonStyle(PrimaryActionButtonStyle(compact: true))
                 .disabled(hasActiveSession || request.state == .inProgress)
 
-                if request.state != .inProgress {
+                if request.state == .inProgress {
+                    Text("In progress on \(activeDeviceName ?? "another device")")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
                     Menu("Snooze") {
                         Button("15 minutes") {
                             onSnooze(AgentAccessConstants.snooze15MinutesSeconds)
