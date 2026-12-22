@@ -33,6 +33,7 @@ class Planner(unittest.TestCase):
         self.assertEqual(plan.run("git", "rev-parse", "--show-toplevel"), root)
         self.commit("cli/main.go")
         plan.run("git", "tag", plan.BASE)
+        self.jobs = [{"name": name, "conclusion": "success"} for name in plan.CI_JOBS]
 
     def commit(self, file):
         path = Path(file)
@@ -86,8 +87,7 @@ class Planner(unittest.TestCase):
                 if path.startswith("actions/workflows/"):
                     return {"workflow_runs": [{"conclusion": "success", "id": 1}]}
                 if path == "actions/runs/1/jobs":
-                    return {"jobs": [{"name": name, "conclusion": "success"} for name in
-                                     ("Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)")]}
+                    return {"jobs": self.jobs}
                 if path.startswith("git/ref/"):
                     return {"object": {"type": "commit", "sha": plan.run("git", "rev-parse", "refs/" + path[8:])}}
                 self.assertEqual(path, "releases/latest")
@@ -159,9 +159,15 @@ class Planner(unittest.TestCase):
         self.assertEqual(plan.minimum("", "0.2.0"), "0.2.0")
         with self.assertRaises(ValueError):
             plan.minimum("bad", "")
-        with patch.object(plan, "github", side_effect=[{"workflow_runs": [{"id": 1, "conclusion": "success"}]},
-                                                      {"jobs": []}]), self.assertRaises(SystemExit):
+        ci = (Path(plan.__file__).resolve().parent.parent / ".github/workflows/ci.yml").read_text()
+        run = {"workflow_runs": [{"id": 1, "conclusion": "success"}]}
+        with patch.object(plan, "github", side_effect=[run, {"jobs": []}]), self.assertRaises(SystemExit):
             plan.require_ci(self.head)
+        for job in self.jobs:
+            self.assertIn(f"name: {job['name']}\n", ci)
+            with patch.dict(job, conclusion="skipped"), \
+                 patch.object(plan, "github", side_effect=[run, {"jobs": self.jobs}]):
+                self.assertRaises(SystemExit, plan.require_ci, self.head)
 
     def test_stale_receipt(self):
         with patch.object(plan, "github", return_value={"object": {"type": "commit", "sha": "wrong"}}):
@@ -181,8 +187,7 @@ class Planner(unittest.TestCase):
             if path.startswith("actions/workflows/"):
                 return {"workflow_runs": [{"conclusion": "success", "id": 1}]}
             if path == "actions/runs/1/jobs":
-                return {"jobs": [{"name": name, "conclusion": "success"} for name in
-                                 ("Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)")]}
+                return {"jobs": self.jobs}
             if path.startswith("git/ref/"):
                 return {"object": {"type": "commit", "sha": plan.run("git", "rev-parse", "refs/" + path[8:])}}
             self.assertEqual(path, "releases/latest")

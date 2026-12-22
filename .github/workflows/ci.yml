@@ -11,7 +11,40 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its older run. Runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: Detect Affected Suites
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.detect.outputs.macos }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Skip macOS suites only for pull requests that cannot affect them
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Compare the PR merge to its base. Only exclude root Markdown since
+          # generated-code and Apple checks read entire trees. On errors run everything.
+          macos=true
+          if [[ "$EVENT" == pull_request ]] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- . ':!web' ':!infra' ':!delivery' ':!.agent-layer' \
+              ':(exclude,glob)*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' &&
+            git diff --quiet 'HEAD^1' HEAD -- delivery/compatibility.sh; then
+            macos=false
+          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   go-linux:
     name: Go, Infra, and GoReleaser (Linux)
     runs-on: ubuntu-latest
@@ -64,17 +97,41 @@ jobs:
           version: v2.20.6
           args: check
 
-  macos-go-and-apple:
-    name: Go Checks and Apple Suite (macOS)
+  macos:
+    name: ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Go Checks and Swift Interop (macOS)
+            target: check
+          - name: Cross-Stack E2E (macOS)
+            target: check-e2e
+            timeout: 10
+          - name: Released Compatibility (macOS)
+            target: check-compatibility
+            timeout: 15
+          - name: Apple Packages and Mac App (macOS)
+            target: check-apple
+            platform: mac
+          - name: Apple iOS App (macOS)
+            target: check-apple
+            platform: ios
+    env:
+      SWIFT_PROTOBUF_VERSION: "1.43.0"
+      SWIFT_PROTOBUF_COMMIT: "0c8bd809d31c7322762454fbc2395ce25d1e661f"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.target == 'check-compatibility' && '0' || '1' }}
           persist-credentials: false
 
       - name: Resolve published CLI before running checkout code
+        if: matrix.target == 'check-compatibility'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -83,22 +140,29 @@ jobs:
           echo "RELEASED_TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Set up Python
+        if: matrix.target == 'check-compatibility' || matrix.target == 'check-apple'
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with: {python-version: "3.12"}
 
       - name: Set up Go
+        if: matrix.target != 'check-apple'
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
-      - name: Install pinned Protobuf and Apple build tools
+      - name: Restore pinned protoc-gen-swift build
+        if: matrix.target == 'check'
+        id: swift
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tools/bin/protoc-gen-swift
+          key: protoc-gen-swift-${{ runner.os }}-${{ runner.arch }}-${{ env.SWIFT_PROTOBUF_VERSION }}-${{ env.SWIFT_PROTOBUF_COMMIT }}
+
+      - name: Install pinned Protobuf tools
+        if: matrix.target == 'check'
         env:
           PROTOC_VERSION: "36.2"
           PROTOC_SHA256: "83d0dc80672f53486f54299bca6177159f9cad1fd54d4d3143eeea53c4423e1b"
-          SWIFT_PROTOBUF_VERSION: "1.43.0"
-          SWIFT_PROTOBUF_COMMIT: "0c8bd809d31c7322762454fbc2395ce25d1e661f"
-          XCODEGEN_VERSION: "2.49.1"
-          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           TOOLS_DIR="${RUNNER_TEMP}/tools"
@@ -109,12 +173,14 @@ jobs:
           echo "${PROTOC_SHA256}  ${RUNNER_TEMP}/protoc.zip" | shasum -a 256 -c -
           unzip -q -o "${RUNNER_TEMP}/protoc.zip" -d "${TOOLS_DIR}"
 
-          curl -fsSL -o "${RUNNER_TEMP}/xcodegen.zip" \
-            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
-          echo "${XCODEGEN_SHA256}  ${RUNNER_TEMP}/xcodegen.zip" | shasum -a 256 -c -
-          unzip -q -o "${RUNNER_TEMP}/xcodegen.zip" -d "${RUNNER_TEMP}/xcodegen-pkg"
-          PREFIX="${TOOLS_DIR}" "${RUNNER_TEMP}/xcodegen-pkg/xcodegen/install.sh"
+          echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
+          "${TOOLS_DIR}/bin/protoc" --version
 
+      - name: Build pinned protoc-gen-swift
+        if: matrix.target == 'check' && steps.swift.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
           git clone --depth 1 --branch "${SWIFT_PROTOBUF_VERSION}" \
             https://github.com/apple/swift-protobuf.git "${RUNNER_TEMP}/swift-protobuf"
           ACTUAL_COMMIT="$(git -C "${RUNNER_TEMP}/swift-protobuf" rev-parse HEAD)"
@@ -125,24 +191,46 @@ jobs:
           swift build --package-path "${RUNNER_TEMP}/swift-protobuf" -c release --product protoc-gen-swift
           cp "${RUNNER_TEMP}/swift-protobuf/.build/release/protoc-gen-swift" "${TOOLS_DIR}/bin/protoc-gen-swift"
 
+      - name: Verify Swift plugin and install protoc-gen-go
+        if: matrix.target == 'check'
+        run: |
+          [[ "$("${RUNNER_TEMP}/tools/bin/protoc-gen-swift" --version)" == "protoc-gen-swift ${SWIFT_PROTOBUF_VERSION}" ]]
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+
+      - name: Install pinned XcodeGen
+        if: matrix.target == 'check-apple'
+        env:
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
+          mkdir -p "${TOOLS_DIR}/bin"
+
+          curl -fsSL -o "${RUNNER_TEMP}/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  ${RUNNER_TEMP}/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q -o "${RUNNER_TEMP}/xcodegen.zip" -d "${RUNNER_TEMP}/xcodegen-pkg"
+          PREFIX="${TOOLS_DIR}" "${RUNNER_TEMP}/xcodegen-pkg/xcodegen/install.sh"
+
           echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
-          "${TOOLS_DIR}/bin/protoc" --version
-          "${TOOLS_DIR}/bin/protoc-gen-swift" --version
           "${TOOLS_DIR}/bin/xcodegen" --version
 
-      - name: Install protoc-gen-go
-        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+      - name: Run ${{ matrix.target }}
+        timeout-minutes: ${{ matrix.timeout || 360 }}
+        env:
+          APPLE_PLATFORM: ${{ matrix.platform }}
+        run: make ${{ matrix.target }}
 
-      - name: Run canonical Go checks and Swift interop tests
-        run: make check
-
-      - name: Run cross-stack E2E tests (Swift <-> Go Relay <-> CLI)
-        run: make check-e2e
-        timeout-minutes: 10
-
-      - name: Exercise released request formats and binaries
-        timeout-minutes: 15
-        run: make check-compatibility
-
-      - name: Run Apple checks and tests
-        run: make check-apple
+  macos-go-and-apple:
+    name: Go Checks and Apple Suite (macOS)
+    needs: [changes, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the full matrix unless the PR cannot affect macOS
+        env:
+          EXPECTED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.macos == 'false' && 'skipped' || 'success' }}
+        run: |
+          test "${{ needs.changes.result }}" = success
+          test "${{ needs.macos.result }}" = "$EXPECTED"

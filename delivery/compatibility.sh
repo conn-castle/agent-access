@@ -96,6 +96,7 @@ if [[ -n "$latest" ]] && git cat-file -e "refs/tags/$latest:cli/reorder.go" 2>/d
 fi
 
 # Exercise published serverless Apple readers when receipts exist.
+tree="" built=""
 for platform in IOS MAC_OS; do
   reader=$(receipt "public/$platform")
   if [[ -z "$reader" ]]; then
@@ -113,9 +114,14 @@ for platform in IOS MAC_OS; do
     fi
     continue
   fi
-  archive "$reader" "$platform"
-  exercise new new "$platform" "$deny"
-  exercise new new "$platform" "$idle"
-  if [[ "$has_released_cli" == 1 ]]; then exercise released new "$platform" "$deny"; fi
-  if [[ "$has_deployed_relay" == 1 ]]; then exercise new deployed "$platform" "$deny"; fi
+  # Platforms published from one commit share its extracted source and Swift build.
+  if [[ "$reader" != "$built" ]]; then
+    tree=$platform built=$reader
+    archive "$reader" "$tree"
+  fi
+  echo "Published $platform reader $reader uses the $tree source tree"
+  exercise new new "$tree" "$deny"
+  exercise new new "$tree" "$idle"
+  if [[ "$has_released_cli" == 1 ]]; then exercise released new "$tree" "$deny"; fi
+  if [[ "$has_deployed_relay" == 1 ]]; then exercise new deployed "$tree" "$deny"; fi
 done

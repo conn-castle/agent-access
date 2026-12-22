@@ -121,24 +121,34 @@ for build_dir in "apple/Packages/AgentAccessCore/.build" "protocol/.build"; do
   fi
 done
 
-echo "==> Running Swift package tests: protocol"
-swift test --package-path protocol --scratch-path "${HOME}/Library/Caches/agent-access-swift-protocol"
-
-echo "==> Running Swift package tests: AgentAccessCore"
-swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core" --skip AgentAccessCrossStackTests
+# CI runs the packages and Mac app together, with the iOS simulator on a second runner.
+platform=${APPLE_PLATFORM:-all}
+case "$platform" in
+  mac | ios | all) ;;
+  *) echo "Unknown APPLE_PLATFORM: $platform" >&2; exit 2 ;;
+esac
 
 echo "==> Generating Xcode project via XcodeGen"
 xcodegen generate --spec apple/project.yml --project apple
 
 DERIVED_DATA="${HOME}/Library/Caches/agent-access-derived-data"
 
-echo "==> Running macOS app tests (unsigned)"
-xcodebuild test \
-  -project apple/AgentAccess.xcodeproj \
-  -scheme AgentAccessMac \
-  -destination 'platform=macOS' \
-  -derivedDataPath "$DERIVED_DATA" \
-  CODE_SIGNING_ALLOWED=NO
+if [[ "$platform" != ios ]]; then
+  echo "==> Running Swift package tests: protocol"
+  swift test --package-path protocol --scratch-path "${HOME}/Library/Caches/agent-access-swift-protocol"
+
+  echo "==> Running Swift package tests: AgentAccessCore"
+  swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core" --skip AgentAccessCrossStackTests
+
+  echo "==> Running macOS app tests (unsigned)"
+  xcodebuild test \
+    -project apple/AgentAccess.xcodeproj \
+    -scheme AgentAccessMac \
+    -destination 'platform=macOS' \
+    -derivedDataPath "$DERIVED_DATA" \
+    CODE_SIGNING_ALLOWED=NO
+  if [[ "$platform" == mac ]]; then exit 0; fi
+fi
 
 SIM_ID="$(python3 - <<'PY'
 import json

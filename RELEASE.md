@@ -259,6 +259,11 @@ Run `make check check-release check-compatibility check-e2e check-apple check-in
 after `npm ci` in infra with Python 3.12, actionlint and ShellCheck installed.
 CI sets `RELEASED_TAG` from Latest alongside the pinned 0.1.4 checks.
 
+The required **Go Checks and Apple Suite (macOS)** check covers the parallel
+macOS matrix. Only pull requests limited to unrelated paths can skip the suites.
+Delivery requires both branch checks and every matrix job to pass on the
+push to main. Keep the workflow names in sync with `CI_JOBS` in `delivery/plan.py`.
+
 On failure disable delivery. Inspect provider state and `delivery/` tags for
 upload reservations, IOS and MAC_OS qualification, public readers, relay,
 formula, activated and web or web-store. Reconcile ambiguous uploads, drafts
