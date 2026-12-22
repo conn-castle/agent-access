@@ -192,7 +192,14 @@ def metadata(vid, platform, version, update):
             attrs["description"] = description
         if update:
             text = approved.get(version, {}).get(platform, approved["maintenance"])
-            if not old["locale"].startswith("en") or not text.strip() or old.get("whatsNew") not in ("", None, text):
+            known_notes = {
+                "",
+                None,
+                text,
+                approved["maintenance"],
+                *(v for notes in approved.values() if isinstance(notes, dict) for v in notes.values()),
+            }
+            if not old["locale"].startswith("en") or not text.strip() or old.get("whatsNew") not in known_notes:
                 raise RuntimeError("Reconcile localized What's New with approved release copy before review")
             if old.get("whatsNew") != text:
                 attrs["whatsNew"] = text

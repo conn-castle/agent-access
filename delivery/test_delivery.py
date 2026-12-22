@@ -466,3 +466,8 @@ class Apple(unittest.TestCase):
         loc["attributes"]["whatsNew"] = "stale"
         with patch.object(apple, "api", return_value=[loc]), self.assertRaises(RuntimeError):
             apple.metadata("draft", "IOS", "0.2.0", True)
+        approved = apple.json.loads((Path(apple.__file__).with_name("apple-notes.json")).read_text())
+        loc["attributes"]["whatsNew"] = approved["0.2.1"]["IOS"]
+        with patch.object(apple, "api", side_effect=[[loc], {}]) as api:
+            apple.metadata("draft", "IOS", "0.2.2", True)
+            self.assertEqual(api.call_args.args[2]["attributes"]["whatsNew"], approved["0.2.2"]["IOS"])
