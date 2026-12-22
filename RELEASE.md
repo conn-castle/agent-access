@@ -261,9 +261,9 @@ CI sets `RELEASED_TAG` from Latest alongside the pinned 0.1.4 checks.
 
 CI runs the macOS suites in parallel behind the required
 **Go Checks and Apple Suite (macOS)** check. A pull request that changes only
-`web/`, `infra/`, `.agent-layer/`, Markdown, `.goreleaser.yaml`, the Delivery
-workflow or `delivery/` other than `compatibility.sh` skips them, because the
-Linux job covers those paths. Every push to main runs every suite, and Delivery
+`web/`, `infra/`, `.agent-layer/`, top-level Markdown, `.goreleaser.yaml`, the
+Delivery workflow or `delivery/` other than `compatibility.sh` skips them,
+because the Linux job covers those paths. Every push to main runs every suite, and Delivery
 requires each job in `CI_JOBS` (`delivery/plan.py`) to have passed on that push.
 Keep those names, the job names in `.github/workflows/ci.yml` and the two
 required checks on main identical.

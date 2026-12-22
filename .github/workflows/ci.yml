@@ -37,11 +37,13 @@ jobs:
           # Pushes to main always run every suite, and Delivery accepts nothing less.
           # A pull request checkout merges its head into main, so HEAD^1 is current main.
           # The excluded paths are verified by the Linux job and read by no macOS suite.
+          # Only top-level Markdown is excluded: generated-code drift and Apple static
+          # checks read every file in their trees, whatever its extension.
           # Any other change, a missing merge parent, or a git failure runs everything.
           macos=true
           if [[ "$EVENT" == pull_request ]] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null &&
             git diff --quiet 'HEAD^1' HEAD -- . ':!web' ':!infra' ':!delivery' ':!.agent-layer' \
-              ':!*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' &&
+              ':(exclude,glob)*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' &&
             git diff --quiet 'HEAD^1' HEAD -- delivery/compatibility.sh; then
             macos=false
           fi
