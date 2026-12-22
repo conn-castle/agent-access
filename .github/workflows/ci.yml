@@ -11,7 +11,42 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its older run. Runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: Detect Affected Suites
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.detect.outputs.macos }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Skip macOS suites only for pull requests that cannot affect them
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Pushes to main always run every suite, and Delivery accepts nothing less.
+          # A pull request checkout merges its head into main, so HEAD^1 is current main.
+          # The excluded paths are verified by the Linux job and read by no macOS suite.
+          # Any other change, a missing merge parent, or a git failure runs everything.
+          macos=true
+          if [[ "$EVENT" == pull_request ]] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- . ':!web' ':!infra' ':!delivery' ':!.agent-layer' \
+              ':!*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' &&
+            git diff --quiet 'HEAD^1' HEAD -- delivery/compatibility.sh; then
+            macos=false
+          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   go-linux:
     name: Go, Infra, and GoReleaser (Linux)
     runs-on: ubuntu-latest
@@ -64,8 +99,88 @@ jobs:
           version: v2.20.6
           args: check
 
-  macos-go-and-apple:
-    name: Go Checks and Apple Suite (macOS)
+  macos-go:
+    name: Go Checks and Swift Interop (macOS)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    env:
+      PROTOC_VERSION: "36.2"
+      PROTOC_SHA256: "83d0dc80672f53486f54299bca6177159f9cad1fd54d4d3143eeea53c4423e1b"
+      SWIFT_PROTOBUF_VERSION: "1.43.0"
+      SWIFT_PROTOBUF_COMMIT: "0c8bd809d31c7322762454fbc2395ce25d1e661f"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Restore pinned protoc-gen-swift build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tools/bin/protoc-gen-swift
+          key: protoc-gen-swift-${{ runner.os }}-${{ runner.arch }}-${{ env.SWIFT_PROTOBUF_VERSION }}-${{ env.SWIFT_PROTOBUF_COMMIT }}
+
+      - name: Install pinned Protobuf tools
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
+          mkdir -p "${TOOLS_DIR}/bin"
+
+          curl -fsSL -o "${RUNNER_TEMP}/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-osx-universal_binary.zip"
+          echo "${PROTOC_SHA256}  ${RUNNER_TEMP}/protoc.zip" | shasum -a 256 -c -
+          unzip -q -o "${RUNNER_TEMP}/protoc.zip" -d "${TOOLS_DIR}"
+
+          if [[ ! -x "${TOOLS_DIR}/bin/protoc-gen-swift" ]]; then
+            git clone --depth 1 --branch "${SWIFT_PROTOBUF_VERSION}" \
+              https://github.com/apple/swift-protobuf.git "${RUNNER_TEMP}/swift-protobuf"
+            ACTUAL_COMMIT="$(git -C "${RUNNER_TEMP}/swift-protobuf" rev-parse HEAD)"
+            if [[ "${ACTUAL_COMMIT}" != "${SWIFT_PROTOBUF_COMMIT}" ]]; then
+              echo "swift-protobuf commit mismatch: got ${ACTUAL_COMMIT}, expected ${SWIFT_PROTOBUF_COMMIT}" >&2
+              exit 1
+            fi
+            swift build --package-path "${RUNNER_TEMP}/swift-protobuf" -c release --product protoc-gen-swift
+            cp "${RUNNER_TEMP}/swift-protobuf/.build/release/protoc-gen-swift" "${TOOLS_DIR}/bin/protoc-gen-swift"
+          fi
+
+          echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
+          "${TOOLS_DIR}/bin/protoc" --version
+          [[ "$("${TOOLS_DIR}/bin/protoc-gen-swift" --version)" == "protoc-gen-swift ${SWIFT_PROTOBUF_VERSION}" ]]
+
+      - name: Install protoc-gen-go
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+
+      - name: Run canonical Go checks and Swift interop tests
+        run: make check
+
+  macos-e2e:
+    name: Cross-Stack E2E (macOS)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run cross-stack E2E tests (Swift <-> Go Relay <-> CLI)
+        run: make check-e2e
+        timeout-minutes: 10
+
+  macos-compatibility:
+    name: Released Compatibility (macOS)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-26
     steps:
       - name: Checkout repository
@@ -91,12 +206,28 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install pinned Protobuf and Apple build tools
+      - name: Exercise released request formats and binaries
+        timeout-minutes: 15
+        run: make check-compatibility
+
+  macos-apple-mac:
+    name: Apple Packages and Mac App (macOS)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    env:
+      APPLE_SUITES: packages mac
+    steps: &apple_steps
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with: {python-version: "3.12"}
+
+      - name: Install pinned XcodeGen
         env:
-          PROTOC_VERSION: "36.2"
-          PROTOC_SHA256: "83d0dc80672f53486f54299bca6177159f9cad1fd54d4d3143eeea53c4423e1b"
-          SWIFT_PROTOBUF_VERSION: "1.43.0"
-          SWIFT_PROTOBUF_COMMIT: "0c8bd809d31c7322762454fbc2395ce25d1e661f"
           XCODEGEN_VERSION: "2.49.1"
           XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
@@ -104,45 +235,48 @@ jobs:
           TOOLS_DIR="${RUNNER_TEMP}/tools"
           mkdir -p "${TOOLS_DIR}/bin"
 
-          curl -fsSL -o "${RUNNER_TEMP}/protoc.zip" \
-            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-osx-universal_binary.zip"
-          echo "${PROTOC_SHA256}  ${RUNNER_TEMP}/protoc.zip" | shasum -a 256 -c -
-          unzip -q -o "${RUNNER_TEMP}/protoc.zip" -d "${TOOLS_DIR}"
-
           curl -fsSL -o "${RUNNER_TEMP}/xcodegen.zip" \
             "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
           echo "${XCODEGEN_SHA256}  ${RUNNER_TEMP}/xcodegen.zip" | shasum -a 256 -c -
           unzip -q -o "${RUNNER_TEMP}/xcodegen.zip" -d "${RUNNER_TEMP}/xcodegen-pkg"
           PREFIX="${TOOLS_DIR}" "${RUNNER_TEMP}/xcodegen-pkg/xcodegen/install.sh"
 
-          git clone --depth 1 --branch "${SWIFT_PROTOBUF_VERSION}" \
-            https://github.com/apple/swift-protobuf.git "${RUNNER_TEMP}/swift-protobuf"
-          ACTUAL_COMMIT="$(git -C "${RUNNER_TEMP}/swift-protobuf" rev-parse HEAD)"
-          if [[ "${ACTUAL_COMMIT}" != "${SWIFT_PROTOBUF_COMMIT}" ]]; then
-            echo "swift-protobuf commit mismatch: got ${ACTUAL_COMMIT}, expected ${SWIFT_PROTOBUF_COMMIT}" >&2
-            exit 1
-          fi
-          swift build --package-path "${RUNNER_TEMP}/swift-protobuf" -c release --product protoc-gen-swift
-          cp "${RUNNER_TEMP}/swift-protobuf/.build/release/protoc-gen-swift" "${TOOLS_DIR}/bin/protoc-gen-swift"
-
           echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
-          "${TOOLS_DIR}/bin/protoc" --version
-          "${TOOLS_DIR}/bin/protoc-gen-swift" --version
           "${TOOLS_DIR}/bin/xcodegen" --version
 
-      - name: Install protoc-gen-go
-        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-
-      - name: Run canonical Go checks and Swift interop tests
-        run: make check
-
-      - name: Run cross-stack E2E tests (Swift <-> Go Relay <-> CLI)
-        run: make check-e2e
-        timeout-minutes: 10
-
-      - name: Exercise released request formats and binaries
-        timeout-minutes: 15
-        run: make check-compatibility
-
       - name: Run Apple checks and tests
-        run: make check-apple
+        run: make check-apple APPLE_SUITES="$APPLE_SUITES"
+
+  macos-apple-ios:
+    name: Apple iOS App (macOS)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    env:
+      APPLE_SUITES: ios
+    steps: *apple_steps
+
+  macos-go-and-apple:
+    name: Go Checks and Apple Suite (macOS)
+    # Required by branch protection and delivery/plan.py. It always reports a real
+    # result because a skipped required check would count as passing.
+    if: always()
+    needs: [changes, macos-go, macos-e2e, macos-compatibility, macos-apple-mac, macos-apple-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every macOS suite to pass unless the pull request cannot affect it
+        env:
+          EVENT: ${{ github.event_name }}
+          AFFECTED: ${{ needs.changes.outputs.macos }}
+          SUITES: >-
+            ${{ needs.macos-go.result }} ${{ needs.macos-e2e.result }} ${{ needs.macos-compatibility.result }}
+            ${{ needs.macos-apple-mac.result }} ${{ needs.macos-apple-ios.result }}
+        run: |
+          expected=success
+          if [[ "$EVENT" == pull_request && "$AFFECTED" == false ]]; then expected=skipped; fi
+          for result in $SUITES; do
+            if [[ "$result" != "$expected" ]]; then
+              echo "macOS suite results: $SUITES. Expected every suite to be $expected." >&2
+              exit 1
+            fi
+          done

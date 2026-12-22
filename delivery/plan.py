@@ -26,6 +26,14 @@ for platform, target in zip(PLATFORMS, ["iOS", "Mac"]):
         "protocol/agentaccess.proto",
     ]
 EXCLUDE = [":!**/*_test.go", ":!relay/testdata", ":!web/tests", ":!**/*.md"]
+# Job names in .github/workflows/ci.yml. The first two are also the required checks on main.
+# The macOS check passes pull requests whose suites were skipped as unaffected, so delivery
+# also requires each suite to have run and passed on the push to main.
+CI_JOBS = {
+    "Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)",
+    "Go Checks and Swift Interop (macOS)", "Cross-Stack E2E (macOS)", "Released Compatibility (macOS)",
+    "Apple Packages and Mac App (macOS)", "Apple iOS App (macOS)",
+}
 
 
 def run(*args):
@@ -94,8 +102,7 @@ def require_ci(sha):
     if not runs or runs[0]["conclusion"] != "success":
         raise SystemExit("Current main needs successful push CI before delivery.")
     jobs = github(f"actions/runs/{runs[0]['id']}/jobs")["jobs"]
-    required = {"Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)"}
-    if not required.issubset({j["name"] for j in jobs if j["conclusion"] == "success"}):
+    if not CI_JOBS.issubset({j["name"] for j in jobs if j["conclusion"] == "success"}):
         raise SystemExit("Missing successful required CI jobs on current main")
 
 
