@@ -2663,14 +2663,19 @@ func TestRunHelperPreCipherReorderBlobSideChannelAndProactiveReconnect(t *testin
 	origProactive := hostWSProactiveReconnect
 	origJitter := hostWSProactiveReconnectJitter
 	origCoalesceBytes := ptyCoalesceMaxBytes
+	origCoalesceDelay := ptyCoalesceMaxDelay
 	hostWSProactiveReconnect = 120 * time.Millisecond
 	hostWSProactiveReconnectJitter = 0
 	// Force >20KiB single PTY frame so host exercises S3 blob upload side-channel.
+	// Disable the idle-flush timer so slow PTY reads (e.g. -race on CI) cannot
+	// flush sub-20KiB frames; only the size cap and PTY close flush.
 	ptyCoalesceMaxBytes = 24 * 1024
+	ptyCoalesceMaxDelay = time.Hour
 	t.Cleanup(func() {
 		hostWSProactiveReconnect = origProactive
 		hostWSProactiveReconnectJitter = origJitter
 		ptyCoalesceMaxBytes = origCoalesceBytes
+		ptyCoalesceMaxDelay = origCoalesceDelay
 	})
 
 	cfgDir := t.TempDir()
