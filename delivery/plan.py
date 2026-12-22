@@ -26,9 +26,7 @@ for platform, target in zip(PLATFORMS, ["iOS", "Mac"]):
         "protocol/agentaccess.proto",
     ]
 EXCLUDE = [":!**/*_test.go", ":!relay/testdata", ":!web/tests", ":!**/*.md"]
-# Job names in .github/workflows/ci.yml. The first two are also the required checks on main.
-# The macOS check passes pull requests whose suites were skipped as unaffected, so delivery
-# also requires each suite to have run and passed on the push to main.
+# Require both branch checks and every macOS matrix job on the push to main.
 CI_JOBS = {
     "Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)",
     "Go Checks and Swift Interop (macOS)", "Cross-Stack E2E (macOS)", "Released Compatibility (macOS)",

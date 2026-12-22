@@ -33,9 +33,8 @@ help:
 
 check: lint test
 
-# APPLE_SUITES selects from packages, mac and ios. Empty runs all of them.
 check-apple:
-	./apple/scripts/check_apple.sh $(APPLE_SUITES)
+	./apple/scripts/check_apple.sh
 
 check-e2e:
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

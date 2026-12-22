@@ -33,6 +33,7 @@ class Planner(unittest.TestCase):
         self.assertEqual(plan.run("git", "rev-parse", "--show-toplevel"), root)
         self.commit("cli/main.go")
         plan.run("git", "tag", plan.BASE)
+        self.jobs = [{"name": name, "conclusion": "success"} for name in plan.CI_JOBS]
 
     def commit(self, file):
         path = Path(file)
@@ -86,7 +87,7 @@ class Planner(unittest.TestCase):
                 if path.startswith("actions/workflows/"):
                     return {"workflow_runs": [{"conclusion": "success", "id": 1}]}
                 if path == "actions/runs/1/jobs":
-                    return {"jobs": [{"name": name, "conclusion": "success"} for name in plan.CI_JOBS]}
+                    return {"jobs": self.jobs}
                 if path.startswith("git/ref/"):
                     return {"object": {"type": "commit", "sha": plan.run("git", "rev-parse", "refs/" + path[8:])}}
                 self.assertEqual(path, "releases/latest")
@@ -159,14 +160,14 @@ class Planner(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.minimum("bad", "")
         ci = (Path(plan.__file__).resolve().parent.parent / ".github/workflows/ci.yml").read_text()
-        for name in plan.CI_JOBS:
-            self.assertIn(f"name: {name}\n", ci)
-        # A green run and required check do not stand in for a suite that was skipped.
-        skipped = [{"name": name, "conclusion": "skipped" if "iOS" in name else "success"} for name in plan.CI_JOBS]
-        for jobs in ([], skipped):
-            with patch.object(plan, "github", side_effect=[{"workflow_runs": [{"id": 1, "conclusion": "success"}]},
-                                                          {"jobs": jobs}]), self.assertRaises(SystemExit):
-                plan.require_ci(self.head)
+        run = {"workflow_runs": [{"id": 1, "conclusion": "success"}]}
+        with patch.object(plan, "github", side_effect=[run, {"jobs": []}]), self.assertRaises(SystemExit):
+            plan.require_ci(self.head)
+        for job in self.jobs:
+            self.assertIn(f"name: {job['name']}\n", ci)
+            with patch.dict(job, conclusion="skipped"), \
+                 patch.object(plan, "github", side_effect=[run, {"jobs": self.jobs}]):
+                self.assertRaises(SystemExit, plan.require_ci, self.head)
 
     def test_stale_receipt(self):
         with patch.object(plan, "github", return_value={"object": {"type": "commit", "sha": "wrong"}}):
@@ -186,7 +187,7 @@ class Planner(unittest.TestCase):
             if path.startswith("actions/workflows/"):
                 return {"workflow_runs": [{"conclusion": "success", "id": 1}]}
             if path == "actions/runs/1/jobs":
-                return {"jobs": [{"name": name, "conclusion": "success"} for name in plan.CI_JOBS]}
+                return {"jobs": self.jobs}
             if path.startswith("git/ref/"):
                 return {"object": {"type": "commit", "sha": plan.run("git", "rev-parse", "refs/" + path[8:])}}
             self.assertEqual(path, "releases/latest")

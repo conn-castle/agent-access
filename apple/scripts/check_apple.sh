@@ -1,20 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: check_apple.sh [packages] [mac] [ios]
-# Static invariants always run. With no arguments every suite runs.
-SUITES="${*:-packages mac ios}"
-for suite in $SUITES; do
-  case "$suite" in
-    packages | mac | ios) ;;
-    *)
-      echo "ERROR: Unknown Apple suite '$suite'. Expected packages, mac, or ios." >&2
-      exit 2
-      ;;
-  esac
-done
-want() { [[ " $SUITES " == *" $1 "* ]]; }
-
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -135,22 +121,25 @@ for build_dir in "apple/Packages/AgentAccessCore/.build" "protocol/.build"; do
   fi
 done
 
-if want packages; then
+# CI runs the packages and Mac app together, with the iOS simulator on a second runner.
+platform=${APPLE_PLATFORM:-all}
+case "$platform" in
+  mac | ios | all) ;;
+  *) echo "Unknown APPLE_PLATFORM: $platform" >&2; exit 2 ;;
+esac
+
+echo "==> Generating Xcode project via XcodeGen"
+xcodegen generate --spec apple/project.yml --project apple
+
+DERIVED_DATA="${HOME}/Library/Caches/agent-access-derived-data"
+
+if [[ "$platform" != ios ]]; then
   echo "==> Running Swift package tests: protocol"
   swift test --package-path protocol --scratch-path "${HOME}/Library/Caches/agent-access-swift-protocol"
 
   echo "==> Running Swift package tests: AgentAccessCore"
   swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core" --skip AgentAccessCrossStackTests
-fi
 
-if want mac || want ios; then
-  echo "==> Generating Xcode project via XcodeGen"
-  xcodegen generate --spec apple/project.yml --project apple
-fi
-
-DERIVED_DATA="${HOME}/Library/Caches/agent-access-derived-data"
-
-if want mac; then
   echo "==> Running macOS app tests (unsigned)"
   xcodebuild test \
     -project apple/AgentAccess.xcodeproj \
@@ -158,10 +147,10 @@ if want mac; then
     -destination 'platform=macOS' \
     -derivedDataPath "$DERIVED_DATA" \
     CODE_SIGNING_ALLOWED=NO
+  if [[ "$platform" == mac ]]; then exit 0; fi
 fi
 
-if want ios; then
-  SIM_ID="$(python3 - <<'PY'
+SIM_ID="$(python3 - <<'PY'
 import json
 import subprocess
 
@@ -186,25 +175,24 @@ chosen = booted[0] if booted else (candidates[0] if candidates else None)
 if chosen:
     print(chosen["udid"])
 PY
-  )"
+)"
 
-  if [[ -n "$SIM_ID" ]]; then
-    echo "==> Running iOS app tests on simulator $SIM_ID (unsigned)"
-    xcodebuild test \
-      -project apple/AgentAccess.xcodeproj \
-      -scheme AgentAccessiOS \
-      -destination "platform=iOS Simulator,id=${SIM_ID}" \
-      -derivedDataPath "$DERIVED_DATA" \
-      CODE_SIGNING_ALLOWED=NO
-  else
-    echo "==> No available iPhone Simulator found; running generic iOS Simulator build (unsigned)"
-    xcodebuild build \
-      -project apple/AgentAccess.xcodeproj \
-      -scheme AgentAccessiOS \
-      -destination 'generic/platform=iOS Simulator' \
-      -derivedDataPath "$DERIVED_DATA" \
-      CODE_SIGNING_ALLOWED=NO
-  fi
+if [[ -n "$SIM_ID" ]]; then
+  echo "==> Running iOS app tests on simulator $SIM_ID (unsigned)"
+  xcodebuild test \
+    -project apple/AgentAccess.xcodeproj \
+    -scheme AgentAccessiOS \
+    -destination "platform=iOS Simulator,id=${SIM_ID}" \
+    -derivedDataPath "$DERIVED_DATA" \
+    CODE_SIGNING_ALLOWED=NO
+else
+  echo "==> No available iPhone Simulator found; running generic iOS Simulator build (unsigned)"
+  xcodebuild build \
+    -project apple/AgentAccess.xcodeproj \
+    -scheme AgentAccessiOS \
+    -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath "$DERIVED_DATA" \
+    CODE_SIGNING_ALLOWED=NO
 fi
 
 echo "==> Apple checks passed"
