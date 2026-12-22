@@ -7,5 +7,9 @@
   "0.2.1": {
     "IOS": "Automatic loopback callback forwarding now supports pushed OAuth authorization (PAR) flows, improving sign-in reliability across modern CLIs and MCP servers.",
     "MAC_OS": "Added offline fallback notifications, a Launch at Login onboarding prompt, and manual callback URL paste parity alongside automatic PAR OAuth loopback forwarding."
+  },
+  "0.2.2": {
+    "IOS": "Shows which paired device is handling an active login request right beside the disabled Start button, while keeping the request timestamp in the header.",
+    "MAC_OS": "Shows which paired device is handling an active login request right beside the disabled Start button, while keeping the request timestamp in the header."
   }
 }
