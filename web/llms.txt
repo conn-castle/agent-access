@@ -50,7 +50,7 @@ agent-access wait --timeout 60s --json "$REQ_ID"
 
 ## States, Deny Reason & Exit Codes
 
-- Non-terminal states (`agent-access wait` returns exit code `0`): `pending`, `snoozed` (includes `resume_at` in JSON), `in-progress`. Keep polling or re-wait with the same `$REQ_ID`; requests stay durable up to 24 hours.
+- Non-terminal states (`agent-access wait` returns exit code `0`, or `7` when undeliverable): `pending`, `snoozed` (includes `resume_at` in JSON), `in-progress`. Keep polling or re-wait with the same `$REQ_ID`; requests stay durable up to 24 hours.
 - Terminal states: `completed` (login command exited 0), `denied` (may include E2EE `deny_reason` in JSON / `denied (reason=...)` in text with CLI/app 0.2.0+), `cancelled`, `expired`.
 - Exit codes:
   - `0`: Success (including valid state returned by `wait`)
@@ -60,6 +60,7 @@ agent-access wait --timeout 60s --json "$REQ_ID"
   - `4`: Subscription inactive (`subscription-inactive`)
   - `5`: Request not found (`not-found`)
   - `6`: Mandatory CLI upgrade failed (`upgrade-required`)
+  - `7`: `wait` only: request is pending but no Agent Access app could be notified (`undeliverable`). Ask the human to update or open the app, then `wait` again with the same `$REQ_ID`; do not resubmit.
   - `64`: Invalid arguments (`invalid-arguments`)
 
 ## Security Model

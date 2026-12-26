@@ -177,7 +177,7 @@ agent-access init</code></pre>
           <h3><code>agent-access wait</code></h3>
           <pre><code>agent-access wait [--timeout &lt;duration&gt;] [--json] &lt;request-id&gt;</code></pre>
           <ul>
-            <li><code>--timeout</code> — Maximum wait duration (default <code>60s</code>; <code>0</code> checks the current state immediately). Timing out returns the current non-terminal state with exit code <code>0</code> without cancelling the request.</li>
+            <li><code>--timeout</code> — Maximum wait duration (default <code>60s</code>; <code>0</code> checks the current state immediately). Timing out returns the current non-terminal state with exit code <code>0</code> without cancelling the request. Exits <code>7</code> right away if no app could be notified.</li>
             <li><code>--json</code> — Emit JSON output including <code>resume_at</code> when snoozed.</li>
           </ul>
           <p>Starting with version 0.2.0 of both the Apple app and CLI, you can include an optional
@@ -220,6 +220,11 @@ agent-access --version</code></pre>
                   <td>CLI errors (no request created)</td>
                   <td><code>not-paired</code>, <code>subscription-inactive</code>, <code>service-unreachable</code>, <code>upgrade-required</code></td>
                   <td>Run <code>agent-access init</code> if unpaired; on <code>upgrade-required</code>, update the CLI manually if auto-update could not write the binary; on <code>service-unreachable</code>, fall back to local execution if appropriate.</td>
+                </tr>
+                <tr>
+                  <td>CLI error (request still pending)</td>
+                  <td><code>undeliverable</code></td>
+                  <td>No Agent Access app could be notified. <code>request</code> warns on stderr and <code>wait</code> exits <code>7</code>. Update or open the app on your iPhone, iPad, or Mac, then <code>wait</code> again; do not resubmit the request.</td>
                 </tr>
               </tbody>
             </table>
