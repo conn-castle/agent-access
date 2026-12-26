@@ -793,6 +793,17 @@ func (s *MemoryStore) UpdateDeviceAPNsToken(_ context.Context, userID, deviceID,
 	return nil
 }
 
+func (s *MemoryStore) SetDeviceOutdatedReader(_ context.Context, userID, deviceID string, outdated bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.devices[deviceID]
+	if !ok || dev.UserID != userID || dev.OutdatedReader == outdated {
+		return false, nil
+	}
+	dev.OutdatedReader = outdated
+	return true, nil
+}
+
 func (s *MemoryStore) ClearDeviceAPNsToken(_ context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error {
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(deviceID) == "" || strings.TrimSpace(expectedToken) == "" {
 		return nil
@@ -1457,11 +1468,11 @@ func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string,
 	return true, nil
 }
 
-func (s *MemoryStore) RestartUndeliverableRequest(_ context.Context, requestID string) (bool, error) {
+func (s *MemoryStore) RestartRequestDelivery(_ context.Context, requestID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.requests[requestID]
-	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || !m.Record.Undeliverable {
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MacAcked || (!m.MobileEscalated && !m.Record.Undeliverable) {
 		return false, nil
 	}
 	resetDeliveryFields(m)

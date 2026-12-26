@@ -1325,7 +1325,7 @@ public nonisolated struct Agentaccess_V1_AuthRequestRecord: @unchecked Sendable 
   /// Clears the value of `denyReason`. Subsequent reads from it will return its default value.
   public mutating func clearDenyReason() {_uniqueStorage()._denyReason = nil}
 
-  /// No Agent Access app could be notified. The request stays open; only meaningful while state is PENDING.
+  /// No Agent Access app able to open it could be notified. The request stays open; only meaningful while state is PENDING.
   public var undeliverable: Bool {
     get {_storage._undeliverable}
     set {_uniqueStorage()._undeliverable = newValue}

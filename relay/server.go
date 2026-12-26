@@ -462,14 +462,23 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 			s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "invalid or revoked token")
 			return
 		}
-		if s.cfg.RequireSealedReader && principal.Kind != PrincipalHost &&
-			strings.HasPrefix(r.URL.Path, "/v1/requests") && r.Header.Get("X-Agent-Access-Sealed-Requests") != "1" {
+		if principal.Kind != PrincipalHost && strings.HasPrefix(r.URL.Path, "/v1/requests") && s.isOutdatedReader(r) {
+			if principal.Kind == PrincipalDevice {
+				if err := s.recordReader(r.Context(), principal.UserID, principal.DeviceID, true); err != nil {
+					s.logger.Warn("failed recording outdated app", slog.String("device_id", principal.DeviceID), slog.String("error", err.Error()))
+				}
+			}
 			s.writeError(w, http.StatusUpgradeRequired, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST,
 				"Update Agent Access from the App Store or TestFlight on this device to open requests. Keep your existing pairing.")
 			return
 		}
 		next(w, r, principal)
 	}
+}
+
+// isOutdatedReader reports whether the calling app predates sealed requests.
+func (s *Server) isOutdatedReader(r *http.Request) bool {
+	return s.cfg.RequireSealedReader && r.Header.Get("X-Agent-Access-Sealed-Requests") != "1"
 }
 
 func readProtoBody[T proto.Message](r *http.Request, msg T, validate func(T) error) error {
@@ -759,7 +768,10 @@ func (s *Server) handleUpdateAPNsToken(w http.ResponseWriter, r *http.Request, p
 		s.writeStoreError(w, err)
 		return
 	}
-	s.redeliverUndeliverable(r.Context(), principal.UserID)
+	if err := s.recordReader(r.Context(), principal.UserID, deviceID, s.isOutdatedReader(r)); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1202,6 +1214,12 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, pr
 		slog.String("device_id", devID),
 		slog.String("platform", req.Platform.String()),
 	)
+	if dev.APNSToken != "" {
+		// The device exists and its token is only returned here, so never fail the registration.
+		if err := s.recordReader(r.Context(), principal.UserID, devID, s.isOutdatedReader(r)); err != nil {
+			s.logger.Warn("failed restarting delivery for new device", slog.String("device_id", devID), slog.String("error", err.Error()))
+		}
+	}
 	s.writeProto(w, http.StatusCreated, &pb.RegisterDeviceResponse{
 		Device: &pb.DeviceRecord{
 			Id:        dev.ID,

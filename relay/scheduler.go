@@ -60,12 +60,16 @@ func apnsTargets(devs []*StoredDevice, excludeMacs []*WSMacRecord) []*StoredDevi
 	return targets
 }
 
-// macsAbleToShow drops unlocked Macs that let the ack deadline pass without
-// showing the request, such as an app version that cannot display it. Those
-// need an alert like any offline device; locked or sleeping Macs show the
-// request on their next unlock.
-func (s *Server) macsAbleToShow(meta *RequestMeta, macs []*WSMacRecord, evalSec int64) []*WSMacRecord {
-	if meta.MacAcked || meta.MacNotifiedAt == 0 || evalSec < meta.MacNotifiedAt+int64(s.cfg.MacAckTimeout.Seconds()) {
+// macsAbleToShow drops unlocked Macs that could not be poked, or that let the
+// ack deadline pass without showing the request, such as an app version that
+// cannot display it. Those need an alert like any offline device; locked or
+// sleeping Macs show the request on their next unlock.
+func (s *Server) macsAbleToShow(meta *RequestMeta, macs []*WSMacRecord, pokeFailed bool, evalSec int64) []*WSMacRecord {
+	missed := pokeFailed
+	if meta.MacNotifiedAt > 0 {
+		missed = evalSec >= meta.MacNotifiedAt+int64(s.cfg.MacAckTimeout.Seconds())
+	}
+	if meta.MacAcked || !missed {
 		return macs
 	}
 	return slices.DeleteFunc(macs, func(m *WSMacRecord) bool {
@@ -73,24 +77,76 @@ func (s *Server) macsAbleToShow(meta *RequestMeta, macs []*WSMacRecord, evalSec 
 	})
 }
 
-// redeliverUndeliverable starts a fresh delivery cycle for pending requests that
-// previously reached no app, now that userID has a new push target.
-func (s *Server) redeliverUndeliverable(ctx context.Context, userID string) {
+// splitReaders separates devices whose app can open current requests from those
+// that only get as far as an alert and the relay's update message.
+func splitReaders(devs []*StoredDevice) (current, outdated []*StoredDevice) {
+	for _, d := range devs {
+		if d.OutdatedReader {
+			outdated = append(outdated, d)
+		} else {
+			current = append(current, d)
+		}
+	}
+	return current, outdated
+}
+
+// recordReader stores whether a device's app can open current requests, then
+// restarts delivery for the pending requests that this affects.
+func (s *Server) recordReader(ctx context.Context, userID, deviceID string, outdated bool) error {
+	changed, err := s.store.SetDeviceOutdatedReader(ctx, userID, deviceID, outdated)
+	if err != nil {
+		return err
+	}
+	if outdated && !changed {
+		return nil
+	}
+	affected := func(m *RequestMeta) bool { return m.Record.Undeliverable }
+	if outdated {
+		// Alerts already sent only count if another device can open the request.
+		devs, _, err := s.store.ListDevicesAndHosts(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if current, _ := splitReaders(apnsTargets(devs, nil)); len(current) > 0 {
+			return nil
+		}
+		affected = func(m *RequestMeta) bool { return m.MobileEscalated }
+	}
 	metas, err := s.store.ListActiveRequestMetas(ctx, userID)
 	if err != nil {
-		s.logger.Warn("failed listing undeliverable requests", slog.String("user_id", userID), slog.String("error", err.Error()))
-		return
+		return err
 	}
 	for _, m := range metas {
-		if !m.Record.Undeliverable {
+		if !affected(m) {
 			continue
 		}
-		if _, err := s.store.RestartUndeliverableRequest(ctx, m.Record.Id); err != nil {
-			s.logger.Warn("failed restarting undeliverable request", slog.String("request_id", m.Record.Id), slog.String("error", err.Error()))
-			continue
+		// Only the caller that restarts the cycle evaluates it, so alerts are not duplicated.
+		restarted, err := s.store.RestartRequestDelivery(ctx, m.Record.Id)
+		if err != nil {
+			return err
 		}
-		s.evaluateRequestBestEffort(ctx, m.Record.Id, s.clock.Now())
+		if restarted {
+			s.evaluateRequestBestEffort(ctx, m.Record.Id, s.clock.Now())
+		}
 	}
+	return nil
+}
+
+// restartIfNewTarget restarts an undeliverable request when a push token was
+// stored while the tried ones were failing. That upload ran before the request
+// was marked undeliverable, so recordReader could not have restarted it.
+func (s *Server) restartIfNewTarget(ctx context.Context, userID, requestID string, activeMacs []*WSMacRecord, tried []*StoredDevice) (bool, error) {
+	devs, _, err := s.store.ListDevicesAndHosts(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	current, _ := splitReaders(apnsTargets(devs, activeMacs))
+	for _, d := range current {
+		if !slices.ContainsFunc(tried, func(t *StoredDevice) bool { return t.ID == d.ID && t.APNSToken == d.APNSToken }) {
+			return s.store.RestartRequestDelivery(ctx, requestID)
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID string) {
@@ -369,6 +425,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 
 		shouldEscalate := false
 		checkGraceAfterNoMacs := false
+		pokeFailed := false
 		if meta.MacNotifiedAt == 0 {
 			if unlockedCount > 0 {
 				pushed := s.pokeMacs(ctx, meta.Record.UserId, evalTime, requestID)
@@ -382,6 +439,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 						meta.MacGraceUntil = 0
 					}
 				} else {
+					pokeFailed = true
 					checkGraceAfterNoMacs = true
 				}
 			} else {
@@ -432,8 +490,8 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			if err != nil {
 				return err
 			}
-			activeMacs = s.macsAbleToShow(meta, activeMacs, evalSec)
-			targets := apnsTargets(devs, activeMacs)
+			activeMacs = s.macsAbleToShow(meta, activeMacs, pokeFailed, evalSec)
+			targets, outdated := splitReaders(apnsTargets(devs, activeMacs))
 			var result MobilePushResult
 			if len(targets) > 0 {
 				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, targets)
@@ -447,7 +505,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt, undeliverable); err != nil {
 					return err
 				}
-			case len(targets) == 0 && len(activeMacs) > 0:
+			case len(targets) == 0 && len(outdated) == 0 && len(activeMacs) > 0:
 				// Only connected Macs can show the request. Keep it eligible for
 				// fallback push when a Mac disconnects (handleMacGone) or its
 				// WSMAC lease expires without a $disconnect.
@@ -458,16 +516,31 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 				}
 			default:
 				// Nothing left to retry: alerts sent, or no app could be notified
-				// (no reachable device, or permanent-only errors).
+				// (no reachable device, or permanent-only errors). An outdated app
+				// is alerted too, so the human finds its update message, but that
+				// does not deliver the request.
+				if len(outdated) > 0 {
+					s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, outdated)
+				}
 				undeliverable := result.Sent == 0 && !meta.MacAcked
 				if undeliverable {
 					s.logger.Warn("request undeliverable: no app could be notified",
 						slog.String("request_id", requestID),
 						slog.Int("push_targets", len(targets)),
+						slog.Int("outdated_apps", len(outdated)),
 					)
 				}
 				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID, undeliverable); err != nil {
 					return err
+				}
+				if undeliverable {
+					restarted, err := s.restartIfNewTarget(ctx, meta.Record.UserId, requestID, activeMacs, targets)
+					if err != nil {
+						return err
+					}
+					if restarted {
+						return s.EvaluateRequest(ctx, requestID, evalTime)
+					}
 				}
 				meta.MobileEscalated = true
 				meta.APNsRetryAt = 0

@@ -259,6 +259,14 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected APNsGeneration=2 and APNsUpdatedAt=%v, got %+v", tUpdate, devs)
 		}
 
+		for _, step := range []struct{ outdated, changed bool }{{false, false}, {true, true}, {true, false}, {false, true}} {
+			changed, err := store.SetDeviceOutdatedReader(ctx, "user-req-c", "dev-c-1", step.outdated)
+			devs, _, _ := store.ListDevicesAndHosts(ctx, "user-req-c")
+			if err != nil || changed != step.changed || devs[0].OutdatedReader != step.outdated {
+				t.Fatalf("SetDeviceOutdatedReader %+v: changed=%v dev=%+v err=%v", step, changed, devs[0], err)
+			}
+		}
+
 		// Clearing with wrong userID, stale token, stale generation, or older timestamp must NOT remove tok-v2.
 		if err := store.ClearDeviceAPNsToken(ctx, "other-user", "dev-c-1", "tok-v2", 2, tUpdate.UnixMilli()); err != nil {
 			t.Fatalf("ClearDeviceAPNsToken wrong user: %v", err)
@@ -593,7 +601,10 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID, true); err != nil || !ok {
 			t.Fatalf("MarkRequestMobileEscalated: ok=%v err=%v", ok, err)
 		}
-		undeliverable(false) // Already shown on a Mac.
+		undeliverable(false) // Already shown on a Mac, so a new push token must not restart it.
+		if ok, err := store.RestartRequestDelivery(ctx, reqID); err != nil || ok {
+			t.Fatalf("RestartRequestDelivery acked: ok=%v err=%v", ok, err)
+		}
 		snoozed, wasEsc, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
 		if err != nil || !wasEsc || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
 			t.Fatalf("SnoozeRequest: rec=%+v wasEsc=%v err=%v", snoozed, wasEsc, err)
@@ -608,8 +619,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		undeliverable(true)
 		for _, want := range []bool{true, false} {
-			if ok, err := store.RestartUndeliverableRequest(ctx, reqID); err != nil || ok != want {
-				t.Fatalf("RestartUndeliverableRequest: ok=%v want=%v err=%v", ok, want, err)
+			if ok, err := store.RestartRequestDelivery(ctx, reqID); err != nil || ok != want {
+				t.Fatalf("RestartRequestDelivery: ok=%v want=%v err=%v", ok, want, err)
 			}
 			undeliverable(false)
 		}

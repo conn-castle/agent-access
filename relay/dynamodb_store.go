@@ -184,6 +184,7 @@ type ddbDeviceItem struct {
 	APNSToken       string `dynamodbav:"apns_token,omitempty"`
 	APNsGeneration  uint64 `dynamodbav:"apns_gen,omitempty"`
 	APNsUpdatedAtMS int64  `dynamodbav:"apns_updated_at_ms,omitempty"`
+	OutdatedReader  bool   `dynamodbav:"outdated_reader,omitempty"`
 	TokenHash       []byte `dynamodbav:"token_hash,omitempty"`
 	CreatedAt       int64  `dynamodbav:"created_at"`
 	CreatedAtNS     int64  `dynamodbav:"created_at_ns"`
@@ -411,6 +412,7 @@ func (item *ddbDeviceItem) toStoredDevice() *StoredDevice {
 		APNSToken:      item.APNSToken,
 		APNsGeneration: item.APNsGeneration,
 		APNsUpdatedAt:  apnsUpdatedAt,
+		OutdatedReader: item.OutdatedReader,
 		CreatedAt:      secNSToTime(item.CreatedAt, item.CreatedAtNS),
 	}
 }
@@ -2182,6 +2184,27 @@ func (s *DynamoDBStore) CreateDevice(ctx context.Context, dev *StoredDevice, tok
 	return ErrConflict
 }
 
+func (s *DynamoDBStore) SetDeviceOutdatedReader(ctx context.Context, userID, deviceID string, outdated bool) (bool, error) {
+	changed := "outdated_reader = :previous"
+	if outdated {
+		changed = "(attribute_not_exists(outdated_reader) OR outdated_reader = :previous)"
+	}
+	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:           &s.tableName,
+		Key:                 ddbKey(userPK(userID), deviceSK(deviceID)),
+		UpdateExpression:    aws.String("SET outdated_reader = :outdated"),
+		ConditionExpression: aws.String("attribute_exists(pk) AND " + changed),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":outdated": &types.AttributeValueMemberBOOL{Value: outdated},
+			":previous": &types.AttributeValueMemberBOOL{Value: !outdated},
+		},
+	})
+	if isConditionFailed(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *DynamoDBStore) UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string, now time.Time) error {
 	if strings.TrimSpace(apnsToken) == "" {
 		return ErrInvalidState
@@ -3800,10 +3823,10 @@ func (s *DynamoDBStore) SetRequestAPNsRetryAt(ctx context.Context, requestID str
 		})
 }
 
-func (s *DynamoDBStore) RestartUndeliverableRequest(ctx context.Context, requestID string) (bool, error) {
+func (s *DynamoDBStore) RestartRequestDelivery(ctx context.Context, requestID string) (bool, error) {
 	return s.updatePendingDelivery(ctx, requestID,
 		"SET "+resetPendingFields,
-		"undeliverable = :true",
+		"(mobile_escalated = :true OR undeliverable = :true) AND (attribute_not_exists(mac_acked) OR mac_acked = :false)",
 		map[string]types.AttributeValue{
 			":true":  &types.AttributeValueMemberBOOL{Value: true},
 			":false": &types.AttributeValueMemberBOOL{Value: false},

@@ -2838,7 +2838,7 @@ type AuthRequestRecord struct {
 	Payload        *SealedEnvelope        `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`
 	SnoozeUntil    *int64                 `protobuf:"varint,12,opt,name=snooze_until,json=snoozeUntil,proto3,oneof" json:"snooze_until,omitempty"`
 	DenyReason     *SealedEnvelope        `protobuf:"bytes,13,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"` // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
-	Undeliverable  bool                   `protobuf:"varint,14,opt,name=undeliverable,proto3" json:"undeliverable,omitempty"`            // No Agent Access app could be notified. The request stays open; only meaningful while state is PENDING.
+	Undeliverable  bool                   `protobuf:"varint,14,opt,name=undeliverable,proto3" json:"undeliverable,omitempty"`            // No Agent Access app able to open it could be notified. The request stays open; only meaningful while state is PENDING.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }

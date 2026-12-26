@@ -47,6 +47,7 @@ type recordingNotifier struct {
 	pushEvents  []string
 	clearEvents []string
 	failPush    bool
+	onPush      func(devices []*StoredDevice) MobilePushResult // Overrides the result when set.
 }
 
 func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string, devices []*StoredDevice) MobilePushResult {
@@ -57,6 +58,9 @@ func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string,
 	}
 	if n.failPush {
 		return MobilePushResult{TransientErr: len(devices)}
+	}
+	if n.onPush != nil {
+		return n.onPush(devices)
 	}
 	n.pushEvents = append(n.pushEvents, reqID)
 	return MobilePushResult{Sent: len(devices)}
@@ -707,42 +711,95 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("zero_mobile_tokens_undeliverable_until_updated_app_registers", func(t *testing.T) {
-		srv, store, _, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
-		ctx := context.Background()
-		// Revoke the iPhone so user has 0 mobile tokens.
-		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
-			t.Fatalf("revoke ios status %d", code)
-		}
-		reqID := testReqID(27)
-		var created pb.AuthRequestRecord
-		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
-			Id:      reqID,
-			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
-		}, &created); code != http.StatusCreated || !created.Undeliverable {
-			t.Fatalf("create status %d undeliverable=%v", code, created.Undeliverable)
-		}
-		if pushC, _ := notif.counts(); pushC != 0 {
-			t.Fatalf("expected 0 pushes with no mobile tokens, got %d", pushC)
-		}
-		meta, err := store.GetRequestMeta(ctx, reqID)
-		if err != nil || !meta.MobileEscalated {
-			t.Fatalf("expected mobile_escalated=true with 0 mobile tokens, got meta=%+v err=%v", meta, err)
-		}
+	for _, register := range []bool{false, true} {
+		t.Run(fmt.Sprintf("zero_mobile_tokens_undeliverable_until_updated_app_uploads_token/register=%v", register), func(t *testing.T) {
+			srv, store, _, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+			ctx := context.Background()
+			// Revoke the iPhone so user has 0 mobile tokens.
+			if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
+				t.Fatalf("revoke ios status %d", code)
+			}
+			reqID := testReqID(27)
+			var created pb.AuthRequestRecord
+			if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
+				Id:      reqID,
+				Payload: dummyEnvelope(t, hostKey, reqID, hostID),
+			}, &created); code != http.StatusCreated || !created.Undeliverable {
+				t.Fatalf("create status %d undeliverable=%v", code, created.Undeliverable)
+			}
+			if pushC, _ := notif.counts(); pushC != 0 {
+				t.Fatalf("expected 0 pushes with no mobile tokens, got %d", pushC)
+			}
+			meta, err := store.GetRequestMeta(ctx, reqID)
+			if err != nil || !meta.MobileEscalated {
+				t.Fatalf("expected mobile_escalated=true with 0 mobile tokens, got meta=%+v err=%v", meta, err)
+			}
 
-		// The updated app registers for push: the same request is delivered and still actionable.
-		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "updated-mac"}, nil); code != http.StatusNoContent {
-			t.Fatalf("update token status %d", code)
+			// The updated app registers for push: the same request is delivered and still actionable.
+			token := "updated-app"
+			if register {
+				if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/devices", userToken, &pb.RegisterDeviceRequest{Name: "iPad", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IPADOS, ApnsToken: &token}, nil); code != http.StatusCreated {
+					t.Fatalf("register status %d", code)
+				}
+			} else if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: token}, nil); code != http.StatusNoContent {
+				t.Fatalf("update token status %d", code)
+			}
+			if pushC, _ := notif.counts(); pushC != 1 {
+				t.Fatalf("expected the pending request to be pushed to the updated app, got %d", pushC)
+			}
+			var list pb.ListRequestsResponse
+			if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", macToken, nil, &list); code != http.StatusOK || len(list.Requests) != 1 ||
+				list.Requests[0].Id != reqID || list.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING || list.Requests[0].Undeliverable {
+				t.Fatalf("expected the original request pending and delivered, got code=%d %+v", code, list.Requests)
+			}
+		})
+	}
+
+	t.Run("token_replaced_while_old_one_fails", func(t *testing.T) {
+		srv, store, _, notif, _, _, _, iosID, iosToken, hostID, hostToken, hostKey := setupTestEnv(t)
+		var tried []string
+		notif.onPush = func(devs []*StoredDevice) MobilePushResult {
+			tried = append(tried, devs[0].APNSToken)
+			if len(tried) > 1 {
+				return MobilePushResult{Sent: 1}
+			}
+			if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+iosID+"/apns-token", iosToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "replacement"}, nil); code != http.StatusNoContent {
+				t.Errorf("update token status %d", code)
+			}
+			return MobilePushResult{PermanentErr: 1}
 		}
-		if pushC, _ := notif.counts(); pushC != 1 {
-			t.Fatalf("expected the pending request to be pushed to the updated app, got %d", pushC)
+		reqID := testReqID(28)
+		var created pb.AuthRequestRecord
+		code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{Id: reqID, Payload: dummyEnvelope(t, hostKey, reqID, hostID)}, &created)
+		if code != http.StatusCreated || created.Undeliverable || !slices.Equal(tried, []string{"apns-token-iphone", "replacement"}) {
+			t.Fatalf("code=%d undeliverable=%v tried=%v", code, created.Undeliverable, tried)
 		}
-		var list pb.ListRequestsResponse
-		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", macToken, nil, &list); code != http.StatusOK || len(list.Requests) != 1 ||
-			list.Requests[0].Id != reqID || list.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING || list.Requests[0].Undeliverable {
-			t.Fatalf("expected the original request pending and delivered, got code=%d %+v", code, list.Requests)
+		if meta, err := store.GetRequestMeta(context.Background(), reqID); err != nil || !meta.MobileEscalated {
+			t.Fatalf("expected delivered request, got %+v err=%v", meta, err)
 		}
 	})
+
+	for _, macHasToken := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unlocked_mac_poke_fails/token=%v", macHasToken), func(t *testing.T) {
+			srv, _, _, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+			_ = doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil)
+			if macHasToken {
+				_ = doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil)
+			}
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+			conn := connectMacWS(t, ts.URL, macToken, pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+			defer conn.CloseNow()
+			srv.LocalGateway().SetPostInterceptor(func(string, []byte, func([]byte) error) error { return errors.New("gateway unavailable") })
+
+			reqID := testReqID(29)
+			var created pb.AuthRequestRecord
+			code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{Id: reqID, Payload: dummyEnvelope(t, hostKey, reqID, hostID)}, &created)
+			if pushC, _ := notif.counts(); code != http.StatusCreated || created.Undeliverable == macHasToken || (pushC == 1) != macHasToken {
+				t.Fatalf("code=%d undeliverable=%v pushes=%d", code, created.Undeliverable, pushC)
+			}
+		})
+	}
 }
 
 func TestSubscriptionInactiveAndHostRevocation(t *testing.T) {
@@ -3956,19 +4013,53 @@ func TestServerUnmatched404SuppressedAtInfoLevel(t *testing.T) {
 }
 
 func TestRequestReaderUpgrade(t *testing.T) {
-	srv, _, _, _, _, _, mac, _, _, _, host, _ := setupTestEnv(t)
+	srv, _, _, notif, _, _, _, iosID, ios, hostID, host, hostKey := setupTestEnv(t)
 	srv.cfg.RequireSealedReader = true
-	var resp pb.ErrorResponse
-	if code := doProto(t, srv.Handler(), "GET", "/v1/requests", mac, nil, &resp); code != 426 || !strings.Contains(resp.Message, "App Store") {
-		t.Fatalf("stale reader: %d %v", code, &resp)
+	updated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-Agent-Access-Sealed-Requests", "1")
+		srv.Handler().ServeHTTP(w, r)
+	})
+	submit := func(n int) *pb.AuthRequestRecord {
+		t.Helper()
+		var rec pb.AuthRequestRecord
+		if code := doProto(t, srv.Handler(), "POST", "/v1/requests", host, &pb.CreateRequestRequest{Id: testReqID(n), Payload: dummyEnvelope(t, hostKey, testReqID(n), hostID)}, &rec); code != 201 {
+			t.Fatalf("create: %d", code)
+		}
+		return &rec
 	}
-	req := httptest.NewRequest("GET", "/v1/requests", nil)
-	req.Header.Set("Authorization", "Bearer "+mac)
-	req.Header.Set("X-Agent-Access-Sealed-Requests", "1")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("current reader: %d", rec.Code)
+	wantUndeliverable := func(want bool, pushes int, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			var rec pb.AuthRequestRecord
+			code := doProto(t, srv.Handler(), "GET", "/v1/requests/"+id, host, nil, &rec)
+			if got, _ := notif.counts(); code != 200 || rec.Undeliverable != want || got != pushes {
+				t.Fatalf("%s: code=%d undeliverable=%v pushes=%d, want %v and %d", id, code, rec.Undeliverable, got, want, pushes)
+			}
+		}
+	}
+
+	// Nothing marks the only device as outdated until its app contacts the relay.
+	first := submit(901)
+	wantUndeliverable(false, 1, first.Id)
+	for range 2 {
+		var resp pb.ErrorResponse
+		if code := doProto(t, srv.Handler(), "GET", "/v1/requests", ios, nil, &resp); code != 426 || !strings.Contains(resp.Message, "App Store") {
+			t.Fatalf("stale reader: %d %v", code, &resp)
+		}
+		wantUndeliverable(true, 2, first.Id)
+	}
+	// Later requests still alert the outdated app but report the failure at once.
+	second := submit(902)
+	wantUndeliverable(true, 3, first.Id, second.Id)
+
+	// The updated app gets both original requests.
+	if code := doProto(t, updated, "PUT", "/v1/devices/"+iosID+"/apns-token", ios, &pb.UpdateAPNsTokenRequest{ApnsToken: "updated"}, nil); code != 204 {
+		t.Fatalf("updated token: %d", code)
+	}
+	wantUndeliverable(false, 5, first.Id, second.Id)
+	var list pb.ListRequestsResponse
+	if code := doProto(t, updated, "GET", "/v1/requests", ios, nil, &list); code != 200 || len(list.Requests) != 2 {
+		t.Fatalf("current reader: %d %v", code, &list)
 	}
 	create := &pb.CreateRequestRequest{Id: testReqID(900), Payload: &pb.SealedEnvelope{Version: 1, Ciphertext: make([]byte, 32)}}
 	if code := doProto(t, srv.Handler(), "POST", "/v1/requests", host, create, nil); code != 400 {

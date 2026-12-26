@@ -135,6 +135,7 @@ type StoredDevice struct {
 	APNSToken      string
 	APNsGeneration uint64
 	APNsUpdatedAt  time.Time
+	OutdatedReader bool // The installed app is too old to open requests, though it still receives alerts.
 	CreatedAt      time.Time
 }
 
@@ -199,6 +200,8 @@ type Store interface {
 	CreateDevice(ctx context.Context, dev *StoredDevice, tokenHash []byte) error
 	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string, now time.Time) error
 	ClearDeviceAPNsToken(ctx context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error
+	// SetDeviceOutdatedReader reports whether the stored value changed.
+	SetDeviceOutdatedReader(ctx context.Context, userID, deviceID string, outdated bool) (bool, error)
 	ListDevicesAndHosts(ctx context.Context, userID string) ([]*StoredDevice, []*StoredHost, error)
 	RevokeDeviceOrHost(ctx context.Context, userID, targetID string) (PrincipalKind, error)
 	IsHostActive(ctx context.Context, userID, hostID string) (bool, error)
@@ -240,7 +243,8 @@ type Store interface {
 	// A Mac ack always wins over undeliverable: the human has already seen the request.
 	MarkRequestMobileEscalated(ctx context.Context, requestID string, undeliverable bool) (bool, error)
 	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error)
-	RestartUndeliverableRequest(ctx context.Context, requestID string) (bool, error)
+	// RestartRequestDelivery resets a finished or undeliverable delivery cycle that no Mac has acked.
+	RestartRequestDelivery(ctx context.Context, requestID string) (bool, error)
 	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error
 
 	// WebSocket connection, parked Mac presence, and shared APNs JWT cache.
