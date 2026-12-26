@@ -1494,10 +1494,15 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 	}
 
 	// A request that an earlier relay escalated without any push target has no
-	// outcome attributes. It must still reach an app that registers after the upgrade.
+	// outcome attributes. Polling alone must report it, and it must still reach an
+	// app that registers after the upgrade.
 	row := db.items[memCompositeKey(requestPK(reqE2EID), metaSK())]
 	for _, attr := range []string{"undeliverable", "alerted_devices", "rejected_pushes"} {
 		delete(row, attr)
+	}
+	var polled pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqE2EID, hostToken, nil, &polled); code != http.StatusOK || !polled.Undeliverable {
+		t.Fatalf("poll earlier request: status=%d undeliverable=%v", code, polled.Undeliverable)
 	}
 	for range 2 {
 		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+authResp.Device.Id+"/apns-token", authResp.DeviceToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil); code != http.StatusNoContent {

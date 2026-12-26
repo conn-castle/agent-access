@@ -410,6 +410,19 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 		}
 	}
 
+	// An earlier relay version finished delivery without recording its outcome.
+	// Deliver once more, so a waiting agent learns if no app can be notified.
+	if meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING && meta.MobileEscalated &&
+		!meta.MacAcked && !meta.Record.Undeliverable && len(meta.AlertedDevices) == 0 {
+		restarted, err := s.store.RestartRequestDelivery(ctx, meta)
+		if err != nil {
+			return err
+		}
+		if restarted {
+			return s.EvaluateRequest(ctx, requestID, evalTime)
+		}
+	}
+
 	// Step 5: Pending delivery & mobile APNs escalation.
 	var deferredUntil int64
 	if meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !meta.MobileEscalated {
