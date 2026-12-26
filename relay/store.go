@@ -70,11 +70,12 @@ type RequestMeta struct {
 	MacNotifiedAt   int64 // unix seconds; 0 = not notified
 	MacAcked        bool
 	MobileEscalated bool
-	MacGraceUntil   int64    // unix seconds; 0 = none
-	APNsRetryAt     int64    // unix seconds; 0 = none
-	AlertedDevices  []string // Devices that accepted an APNs alert in this delivery cycle.
-	RejectedPushes  []string // apnsPushID of each permanently failed alert in this delivery cycle.
-	ScheduledFireAt int64    // unix seconds; 0 = none
+	MacGraceUntil   int64 // unix seconds; 0 = none
+	APNsRetryAt     int64 // unix seconds; 0 = none
+	ScheduledFireAt int64 // unix seconds; 0 = none
+
+	AlertedDevices []string // Device IDs accepted by APNs.
+	RejectedPushes []string // Device IDs and token generations permanently rejected by APNs.
 }
 
 // alertsShown reports whether devices may be showing alerts that need clearing.

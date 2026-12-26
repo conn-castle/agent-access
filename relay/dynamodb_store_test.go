@@ -1493,9 +1493,7 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 		t.Fatalf("create request status %d", code)
 	}
 
-	// A request that an earlier relay escalated without any push target has no
-	// outcome attributes. Polling alone must report it, and it must still reach an
-	// app that registers after the upgrade.
+	// Older relays persisted escalation without an outcome. Poll, then register a device.
 	row := db.items[memCompositeKey(requestPK(reqE2EID), metaSK())]
 	for _, attr := range []string{"undeliverable", "alerted_devices", "rejected_pushes"} {
 		delete(row, attr)
@@ -1505,16 +1503,15 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 		t.Fatalf("poll earlier request: status=%d undeliverable=%v", code, polled.Undeliverable)
 	}
 	for range 2 {
-		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+authResp.Device.Id+"/apns-token", authResp.DeviceToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil); code != http.StatusNoContent {
-			t.Fatalf("update token status %d", code)
-		}
-		if pushes, _ := notif.counts(); pushes != 1 {
-			t.Fatalf("expected the earlier request to be delivered once, got %d pushes", pushes)
+		code := doProto(t, srv.Handler(), "PUT", "/v1/devices/"+authResp.Device.Id+"/apns-token", authResp.DeviceToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil)
+		if pushes, _ := notif.counts(); code != 204 || pushes != 1 {
+			t.Fatalf("token update status=%d pushes=%d, want 204 and one push", code, pushes)
 		}
 	}
 
 	var listResp pb.ListRequestsResponse
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", authResp.DeviceToken, nil, &listResp); code != http.StatusOK || len(listResp.Requests) != 1 {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", authResp.DeviceToken, nil, &listResp); code != http.StatusOK || len(listResp.Requests) != 1 ||
+		listResp.Requests[0].Id != reqE2EID || listResp.Requests[0].Undeliverable || listResp.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING {
 		t.Fatalf("list requests status=%d resp=%+v", code, &listResp)
 	}
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqE2EID+"/ready", authResp.DeviceToken, &pb.ReadyRequest{

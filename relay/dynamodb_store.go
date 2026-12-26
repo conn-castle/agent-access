@@ -257,15 +257,16 @@ type ddbRequestItem struct {
 	AppAttempt        uint32 `dynamodbav:"app_attempt,omitempty"`
 	AttemptLeaseUntil int64  `dynamodbav:"attempt_lease_until,omitempty"`
 
-	MacNotifiedAt   int64    `dynamodbav:"mac_notified_at,omitempty"`
-	MacAcked        bool     `dynamodbav:"mac_acked,omitempty"`
-	MobileEscalated bool     `dynamodbav:"mobile_escalated,omitempty"`
-	MacGraceUntil   int64    `dynamodbav:"mac_grace_until,omitempty"`
-	APNsRetryAt     int64    `dynamodbav:"apns_retry_at,omitempty"`
-	Undeliverable   bool     `dynamodbav:"undeliverable,omitempty"`
-	AlertedDevices  []string `dynamodbav:"alerted_devices,omitempty"`
-	RejectedPushes  []string `dynamodbav:"rejected_pushes,omitempty"`
-	ScheduledFireAt int64    `dynamodbav:"scheduled_fire_at,omitempty"`
+	MacNotifiedAt   int64 `dynamodbav:"mac_notified_at,omitempty"`
+	MacAcked        bool  `dynamodbav:"mac_acked,omitempty"`
+	MobileEscalated bool  `dynamodbav:"mobile_escalated,omitempty"`
+	MacGraceUntil   int64 `dynamodbav:"mac_grace_until,omitempty"`
+	APNsRetryAt     int64 `dynamodbav:"apns_retry_at,omitempty"`
+	ScheduledFireAt int64 `dynamodbav:"scheduled_fire_at,omitempty"`
+
+	Undeliverable  bool     `dynamodbav:"undeliverable,omitempty"`
+	AlertedDevices []string `dynamodbav:"alerted_devices,omitempty"`
+	RejectedPushes []string `dynamodbav:"rejected_pushes,omitempty"`
 }
 
 type ddbWSConnItem struct {
@@ -2972,8 +2973,8 @@ func (s *DynamoDBStore) TryAcquireReadyLock(ctx context.Context, userID, request
 }
 
 const (
-	// Ends with a REMOVE clause, so callers append only attributes to remove.
-	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE alerted_devices, rejected_pushes"
+	resetDelivery        = "mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE alerted_devices, rejected_pushes"
+	resetPendingFields   = "#state = :pending, " + resetDelivery
 	releaseAttemptUpdate = resetPendingFields + ", active_device_id, attempt_lease_until"
 )
 
@@ -3150,7 +3151,7 @@ func (s *DynamoDBStore) SnoozeRequest(ctx context.Context, userID, requestID str
 		TableName: &s.tableName,
 		Key:       ddbKey(requestPK(requestID), metaSK()),
 		UpdateExpression: aws.String(
-			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE alerted_devices, rejected_pushes, active_device_id, attempt_lease_until",
+			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, " + resetDelivery + ", active_device_id, attempt_lease_until",
 		),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND (#state = :pending OR #state = :snoozed) AND expires_at > :nowSec",
@@ -3176,13 +3177,15 @@ func (s *DynamoDBStore) SnoozeRequest(ctx context.Context, userID, requestID str
 		if err := attributevalue.UnmarshalMap(out.Attributes, &oldItem); err != nil {
 			return nil, false, err
 		}
-		updated := oldItem.toAuthRequestRecord()
+		old := oldItem.toRequestMeta()
+		updated := old.Record
+		updated.Undeliverable = false
 		updated.State = pb.RequestState_REQUEST_STATE_SNOOZED
 		updated.TriggerAt = trigUnix
 		updated.EscalateAt = escUnix
 		updated.SnoozeUntil = &trigUnix
 		updated.ActiveDeviceId = nil
-		return updated, oldItem.toRequestMeta().alertsShown(), nil
+		return updated, old.alertsShown(), nil
 	}
 	if !isConditionFailed(err) {
 		return nil, false, err

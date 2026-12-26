@@ -553,8 +553,7 @@ public final class AppCoordinator {
         }
     }
 
-    /// Opens a request. One this app version does not understand is kept with
-    /// `requiresAppUpdate` instead of failing, so it stays visible until the app is updated.
+    /// Keep unsupported requests visible. Authentication failures still propagate.
     private func openRequest(_ record: Agentaccess_V1_AuthRequestRecord, accountKey: Data) throws -> DecryptedRequest {
         let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
         do {

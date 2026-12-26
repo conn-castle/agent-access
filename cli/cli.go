@@ -430,10 +430,9 @@ func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 
-	// Exit 0 with the ID so callers never resubmit a request that exists; wait
-	// returns the error.
-	if isUndeliverable(rec) {
-		fmt.Fprintf(stderr, "warning: %v\n", undeliverableError(rec.Id))
+	// Creation succeeded. Keep the ID on stdout even when delivery failed.
+	if err := deliveryError(rec); err != nil {
+		fmt.Fprintf(stderr, "warning: %v\n", err)
 	}
 	if *jsonOut {
 		return writeJSON(stdout, map[string]any{
@@ -555,7 +554,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 		} else {
 			lastRec = rec
-			if protocol.IsTerminalState(rec.State) || isUndeliverable(rec) {
+			if protocol.IsTerminalState(rec.State) || deliveryError(rec) != nil {
 				return printRequestState(stdout, cfg, rec, *jsonOut)
 			}
 		}
@@ -579,21 +578,18 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 }
 
-func isUndeliverable(rec *pb.AuthRequestRecord) bool {
-	return rec.State == pb.RequestState_REQUEST_STATE_PENDING && rec.Undeliverable
-}
-
-func undeliverableError(reqID string) *CLIError {
+func deliveryError(rec *pb.AuthRequestRecord) error {
+	if rec.State != pb.RequestState_REQUEST_STATE_PENDING || !rec.Undeliverable {
+		return nil
+	}
 	return &CLIError{
 		Code:     ErrCodeUndeliverable,
 		ExitCode: ExitUndeliverable,
 		Message: fmt.Sprintf("no Agent Access app could be notified about %s. The request is still pending, so do not resubmit it. "+
-			"Ask the human to update and open Agent Access on their iPhone, iPad, or Mac, then run `agent-access wait %s` again", reqID, reqID),
+			"Ask the human to update and open Agent Access on their iPhone, iPad, or Mac, then run `agent-access wait %s` again", rec.Id, rec.Id),
 	}
 }
 
-// printRequestState prints rec, then returns an error if it is pending but
-// reached no app.
 func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, jsonOut bool) error {
 	state := protocol.FormatRequestState(rec.State)
 	var denyReason string
@@ -608,7 +604,8 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 		}
 		denyReason = payload.Reason
 	}
-	if jsonOut {
+	switch {
+	case jsonOut:
 		obj := map[string]any{
 			"id":    rec.Id,
 			"state": state,
@@ -622,17 +619,6 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 		if err := writeJSON(w, obj); err != nil {
 			return err
 		}
-	} else {
-		printRequestStateText(w, rec, state, denyReason)
-	}
-	if isUndeliverable(rec) {
-		return undeliverableError(rec.Id)
-	}
-	return nil
-}
-
-func printRequestStateText(w io.Writer, rec *pb.AuthRequestRecord, state, denyReason string) {
-	switch {
 	case rec.State == pb.RequestState_REQUEST_STATE_SNOOZED && rec.SnoozeUntil != nil:
 		fmt.Fprintf(w, "%s (resume_at=%s)\n", state, time.Unix(*rec.SnoozeUntil, 0).UTC().Format(time.RFC3339))
 	case denyReason != "":
@@ -640,6 +626,7 @@ func printRequestStateText(w io.Writer, rec *pb.AuthRequestRecord, state, denyRe
 	default:
 		fmt.Fprintln(w, state)
 	}
+	return deliveryError(rec)
 }
 
 func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {

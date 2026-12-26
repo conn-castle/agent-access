@@ -456,10 +456,11 @@ func TestWaitBoundedTimeoutPending(t *testing.T) {
 
 	// A request that reached no app fails without waiting out the timeout.
 	undeliverable.Store(true)
-	for _, timeout := range []string{"0", "1h"} {
+	for _, timeout := range []string{"0", "1s"} {
 		var out, errBuf bytes.Buffer
-		code := Run(context.Background(), []string{"wait", "--timeout", timeout, reqID}, &out, &errBuf)
-		if code != 7 || strings.TrimSpace(out.String()) != "pending" ||
+		before := polls.Load()
+		code := Run(t.Context(), []string{"wait", "--timeout", timeout, reqID}, &out, &errBuf)
+		if polls.Load() != before+1 || code != 7 || strings.TrimSpace(out.String()) != "pending" ||
 			!strings.Contains(errBuf.String(), "undeliverable: ") || !strings.Contains(errBuf.String(), "do not resubmit") {
 			t.Fatalf("undeliverable wait --timeout %s: code=%d stdout=%q stderr=%q", timeout, code, out.String(), errBuf.String())
 		}
