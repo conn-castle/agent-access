@@ -261,9 +261,11 @@ func startLocalRelayWithStore(t *testing.T, store relay.Store) (*httptest.Server
 		t.Fatalf("register key status %d", st)
 	}
 	var regDev pb.RegisterDeviceResponse
+	apnsToken := "apns-token-e2e"
 	if st := app.doProto(t, http.MethodPost, "/v1/devices", &pb.RegisterDeviceRequest{
-		Name:     "E2E Mac",
-		Platform: pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+		Name:      "E2E Mac",
+		Platform:  pb.DevicePlatform_DEVICE_PLATFORM_MACOS,
+		ApnsToken: &apnsToken,
 	}, &regDev); st != http.StatusCreated {
 		t.Fatalf("register device status %d", st)
 	}

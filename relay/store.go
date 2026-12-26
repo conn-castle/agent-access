@@ -237,8 +237,10 @@ type Store interface {
 	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)
 	SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error)
 	ClearRequestMacGrace(ctx context.Context, userID, requestID string) (bool, error)
-	MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error)
-	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error)
+	// A Mac ack always wins over undeliverable: the human has already seen the request.
+	MarkRequestMobileEscalated(ctx context.Context, requestID string, undeliverable bool) (bool, error)
+	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error)
+	RestartUndeliverableRequest(ctx context.Context, requestID string) (bool, error)
 	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error
 
 	// WebSocket connection, parked Mac presence, and shared APNs JWT cache.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,30 +60,37 @@ func apnsTargets(devs []*StoredDevice, excludeMacs []*WSMacRecord) []*StoredDevi
 	return targets
 }
 
-// earliestExcludedMacExpiry returns the earliest unix timestamp at which at
-// least one APNs-registered Mac currently excluded by activeMacs will have no
-// remaining active WSMacRecord (for fallback timer scheduling if $disconnect is
-// never delivered).
-func earliestExcludedMacExpiry(devs []*StoredDevice, activeMacs []*WSMacRecord) int64 {
-	maxExpiryByDevice := make(map[string]int64, len(activeMacs))
-	for _, mac := range activeMacs {
-		if mac == nil || mac.DeviceID == "" {
+// macsAbleToShow drops unlocked Macs that let the ack deadline pass without
+// showing the request, such as an app version that cannot display it. Those
+// need an alert like any offline device; locked or sleeping Macs show the
+// request on their next unlock.
+func (s *Server) macsAbleToShow(meta *RequestMeta, macs []*WSMacRecord, evalSec int64) []*WSMacRecord {
+	if meta.MacAcked || meta.MacNotifiedAt == 0 || evalSec < meta.MacNotifiedAt+int64(s.cfg.MacAckTimeout.Seconds()) {
+		return macs
+	}
+	return slices.DeleteFunc(macs, func(m *WSMacRecord) bool {
+		return m.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED
+	})
+}
+
+// redeliverUndeliverable starts a fresh delivery cycle for pending requests that
+// previously reached no app, now that userID has a new push target.
+func (s *Server) redeliverUndeliverable(ctx context.Context, userID string) {
+	metas, err := s.store.ListActiveRequestMetas(ctx, userID)
+	if err != nil {
+		s.logger.Warn("failed listing undeliverable requests", slog.String("user_id", userID), slog.String("error", err.Error()))
+		return
+	}
+	for _, m := range metas {
+		if !m.Record.Undeliverable {
 			continue
 		}
-		if exp := mac.ExpiresAt.Unix(); exp > maxExpiryByDevice[mac.DeviceID] {
-			maxExpiryByDevice[mac.DeviceID] = exp
-		}
-	}
-	var earliest int64
-	for _, d := range devs {
-		if d == nil || d.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS || strings.TrimSpace(d.APNSToken) == "" {
+		if _, err := s.store.RestartUndeliverableRequest(ctx, m.Record.Id); err != nil {
+			s.logger.Warn("failed restarting undeliverable request", slog.String("request_id", m.Record.Id), slog.String("error", err.Error()))
 			continue
 		}
-		if exp := maxExpiryByDevice[d.ID]; exp > 0 && (earliest == 0 || exp < earliest) {
-			earliest = exp
-		}
+		s.evaluateRequestBestEffort(ctx, m.Record.Id, s.clock.Now())
 	}
-	return earliest
 }
 
 func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID string) {
@@ -424,6 +432,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			if err != nil {
 				return err
 			}
+			activeMacs = s.macsAbleToShow(meta, activeMacs, evalSec)
 			targets := apnsTargets(devs, activeMacs)
 			var result MobilePushResult
 			if len(targets) > 0 {
@@ -432,18 +441,32 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			switch {
 			case result.Sent == 0 && result.TransientErr > 0:
 				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
-				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt); err != nil {
+				// Report a push outage once it outlasts the normal escalation
+				// delay, while still retrying.
+				undeliverable := evalSec >= meta.Record.EscalateAt
+				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt, undeliverable); err != nil {
 					return err
 				}
-			case len(targets) == 0 && len(apnsTargets(devs, nil)) > 0:
-				// Every APNs-registered device is currently a connected Mac. Keep
-				// the request eligible for fallback push when a Mac disconnects
-				// (handleMacGone) or its WSMAC lease expires.
-				deferredUntil = earliestExcludedMacExpiry(devs, activeMacs)
+			case len(targets) == 0 && len(activeMacs) > 0:
+				// Only connected Macs can show the request. Keep it eligible for
+				// fallback push when a Mac disconnects (handleMacGone) or its
+				// WSMAC lease expires without a $disconnect.
+				for _, m := range activeMacs {
+					if exp := m.ExpiresAt.Unix(); deferredUntil == 0 || exp < deferredUntil {
+						deferredUntil = exp
+					}
+				}
 			default:
-				// Nothing left to retry (alerts sent, permanent-only errors, or
-				// no APNs-registered devices).
-				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID); err != nil {
+				// Nothing left to retry: alerts sent, or no app could be notified
+				// (no reachable device, or permanent-only errors).
+				undeliverable := result.Sent == 0 && !meta.MacAcked
+				if undeliverable {
+					s.logger.Warn("request undeliverable: no app could be notified",
+						slog.String("request_id", requestID),
+						slog.Int("push_targets", len(targets)),
+					)
+				}
+				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID, undeliverable); err != nil {
 					return err
 				}
 				meta.MobileEscalated = true

@@ -1817,7 +1817,7 @@ func TestDynamoDBStoreServerlessIsolatesLegacyECSRequestRows(t *testing.T) {
 	if ok, err := store.SetRequestMacGrace(ctx, "user-1", legacyReqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || ok {
 		t.Fatalf("SetRequestMacGrace legacy: ok=%v err=%v", ok, err)
 	}
-	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID); err != nil || ok {
+	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID, true); err != nil || ok {
 		t.Fatalf("MarkRequestMobileEscalated legacy: ok=%v err=%v", ok, err)
 	}
 

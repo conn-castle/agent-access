@@ -584,12 +584,34 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if ok, err := store.SetRequestMacGrace(ctx, "user-sl", reqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || !ok {
 			t.Fatalf("SetRequestMacGrace: ok=%v err=%v", ok, err)
 		}
-		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID); err != nil || !ok {
+		undeliverable := func(want bool) {
+			t.Helper()
+			if rec, err := store.GetRequest(ctx, reqID, now); err != nil || rec.Undeliverable != want {
+				t.Fatalf("undeliverable: rec=%+v want=%v err=%v", rec, want, err)
+			}
+		}
+		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID, true); err != nil || !ok {
 			t.Fatalf("MarkRequestMobileEscalated: ok=%v err=%v", ok, err)
 		}
+		undeliverable(false) // Already shown on a Mac.
 		snoozed, wasEsc, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
 		if err != nil || !wasEsc || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
 			t.Fatalf("SnoozeRequest: rec=%+v wasEsc=%v err=%v", snoozed, wasEsc, err)
+		}
+
+		// Undeliverable survives until a restart, which starts a fresh cycle exactly once.
+		if _, err := store.ResumeSnoozedRequest(ctx, reqID, now.Add(5*time.Minute)); err != nil {
+			t.Fatalf("ResumeSnoozedRequest: %v", err)
+		}
+		if ok, err := store.SetRequestAPNsRetryAt(ctx, reqID, now.Unix(), true); err != nil || !ok {
+			t.Fatalf("SetRequestAPNsRetryAt: ok=%v err=%v", ok, err)
+		}
+		undeliverable(true)
+		for _, want := range []bool{true, false} {
+			if ok, err := store.RestartUndeliverableRequest(ctx, reqID); err != nil || ok != want {
+				t.Fatalf("RestartUndeliverableRequest: ok=%v want=%v err=%v", ok, want, err)
+			}
+			undeliverable(false)
 		}
 
 		// Complete attempt 3 preserves host_conn_id/app_conn_id/app_attempt; stale UnbindAppSession(app-2, 2) cannot touch attempt 3;

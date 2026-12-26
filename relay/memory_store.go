@@ -136,6 +136,7 @@ func resetDeliveryFields(m *RequestMeta) {
 	m.MobileEscalated = false
 	m.MacGraceUntil = 0
 	m.APNsRetryAt = 0
+	m.Record.Undeliverable = false
 }
 
 func cloneDevice(d *StoredDevice) *StoredDevice {
@@ -1402,6 +1403,7 @@ func (s *MemoryStore) MarkRequestMacAcked(_ context.Context, userID, requestID s
 		return false, nil
 	}
 	m.MacAcked = true
+	m.Record.Undeliverable = false
 	return true, nil
 }
 
@@ -1430,7 +1432,7 @@ func (s *MemoryStore) ClearRequestMacGrace(_ context.Context, userID, requestID 
 	return true, nil
 }
 
-func (s *MemoryStore) MarkRequestMobileEscalated(_ context.Context, requestID string) (bool, error) {
+func (s *MemoryStore) MarkRequestMobileEscalated(_ context.Context, requestID string, undeliverable bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.requests[requestID]
@@ -1439,10 +1441,11 @@ func (s *MemoryStore) MarkRequestMobileEscalated(_ context.Context, requestID st
 	}
 	m.MobileEscalated = true
 	m.APNsRetryAt = 0
+	m.Record.Undeliverable = undeliverable && !m.MacAcked
 	return true, nil
 }
 
-func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string, retryAt int64) (bool, error) {
+func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.requests[requestID]
@@ -1450,6 +1453,18 @@ func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string,
 		return false, nil
 	}
 	m.APNsRetryAt = retryAt
+	m.Record.Undeliverable = undeliverable && !m.MacAcked
+	return true, nil
+}
+
+func (s *MemoryStore) RestartUndeliverableRequest(_ context.Context, requestID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.requests[requestID]
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || !m.Record.Undeliverable {
+		return false, nil
+	}
+	resetDeliveryFields(m)
 	return true, nil
 }
 

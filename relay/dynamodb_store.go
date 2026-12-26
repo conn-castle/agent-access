@@ -261,6 +261,7 @@ type ddbRequestItem struct {
 	MobileEscalated bool  `dynamodbav:"mobile_escalated,omitempty"`
 	MacGraceUntil   int64 `dynamodbav:"mac_grace_until,omitempty"`
 	APNsRetryAt     int64 `dynamodbav:"apns_retry_at,omitempty"`
+	Undeliverable   bool  `dynamodbav:"undeliverable,omitempty"`
 	ScheduledFireAt int64 `dynamodbav:"scheduled_fire_at,omitempty"`
 }
 
@@ -558,6 +559,8 @@ func (item *ddbRequestItem) toAuthRequestRecord() *pb.AuthRequestRecord {
 		EscalateAt: item.EscalateAt,
 		ExpiresAt:  item.ExpiresAt,
 		Attempt:    item.Attempt,
+		// Derived so an ack racing with the escalation update still wins.
+		Undeliverable: item.Undeliverable && !item.MacAcked,
 	}
 	if item.ActiveDeviceID != nil {
 		v := *item.ActiveDeviceID
@@ -2942,7 +2945,7 @@ func (s *DynamoDBStore) TryAcquireReadyLock(ctx context.Context, userID, request
 }
 
 const (
-	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero"
+	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false"
 	releaseAttemptUpdate = resetPendingFields + " REMOVE active_device_id, attempt_lease_until"
 )
 
@@ -3119,7 +3122,7 @@ func (s *DynamoDBStore) SnoozeRequest(ctx context.Context, userID, requestID str
 		TableName: &s.tableName,
 		Key:       ddbKey(requestPK(requestID), metaSK()),
 		UpdateExpression: aws.String(
-			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero REMOVE active_device_id, attempt_lease_until",
+			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE active_device_id, attempt_lease_until",
 		),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND (#state = :pending OR #state = :snoozed) AND expires_at > :nowSec",
@@ -3774,24 +3777,37 @@ func (s *DynamoDBStore) ClearRequestMacGrace(ctx context.Context, userID, reques
 		})
 }
 
-func (s *DynamoDBStore) MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error) {
+func (s *DynamoDBStore) MarkRequestMobileEscalated(ctx context.Context, requestID string, undeliverable bool) (bool, error) {
 	return s.updatePendingDelivery(ctx, requestID,
-		"SET mobile_escalated = :true, apns_retry_at = :zero",
+		"SET mobile_escalated = :true, apns_retry_at = :zero, undeliverable = :undeliverable",
 		notEscalated,
+		map[string]types.AttributeValue{
+			":true":          &types.AttributeValueMemberBOOL{Value: true},
+			":false":         &types.AttributeValueMemberBOOL{Value: false},
+			":zero":          &types.AttributeValueMemberN{Value: "0"},
+			":undeliverable": &types.AttributeValueMemberBOOL{Value: undeliverable},
+		})
+}
+
+func (s *DynamoDBStore) SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error) {
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET apns_retry_at = :retryAt, undeliverable = :undeliverable",
+		notEscalated,
+		map[string]types.AttributeValue{
+			":retryAt":       &types.AttributeValueMemberN{Value: strconv.FormatInt(retryAt, 10)},
+			":false":         &types.AttributeValueMemberBOOL{Value: false},
+			":undeliverable": &types.AttributeValueMemberBOOL{Value: undeliverable},
+		})
+}
+
+func (s *DynamoDBStore) RestartUndeliverableRequest(ctx context.Context, requestID string) (bool, error) {
+	return s.updatePendingDelivery(ctx, requestID,
+		"SET "+resetPendingFields,
+		"undeliverable = :true",
 		map[string]types.AttributeValue{
 			":true":  &types.AttributeValueMemberBOOL{Value: true},
 			":false": &types.AttributeValueMemberBOOL{Value: false},
 			":zero":  &types.AttributeValueMemberN{Value: "0"},
-		})
-}
-
-func (s *DynamoDBStore) SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error) {
-	return s.updatePendingDelivery(ctx, requestID,
-		"SET apns_retry_at = :retryAt",
-		notEscalated,
-		map[string]types.AttributeValue{
-			":retryAt": &types.AttributeValueMemberN{Value: strconv.FormatInt(retryAt, 10)},
-			":false":   &types.AttributeValueMemberBOOL{Value: false},
 		})
 }
 

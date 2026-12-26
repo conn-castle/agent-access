@@ -759,6 +759,7 @@ func (s *Server) handleUpdateAPNsToken(w http.ResponseWriter, r *http.Request, p
 		s.writeStoreError(w, err)
 		return
 	}
+	s.redeliverUndeliverable(r.Context(), principal.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1457,6 +1458,13 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("state", protocol.FormatRequestState(rec.State)),
 	)
 	s.evaluateRequestBestEffort(r.Context(), rec.Id, now)
+	// Evaluation may have found no app to notify. The request already exists, so
+	// a failed re-read must not look like a failed create.
+	if evaluated, err := s.store.GetRequest(r.Context(), rec.Id, now); err != nil {
+		s.logger.Warn("failed re-reading created request", slog.String("request_id", rec.Id), slog.String("error", err.Error()))
+	} else {
+		rec = evaluated
+	}
 	s.writeProto(w, http.StatusCreated, rec)
 }
 

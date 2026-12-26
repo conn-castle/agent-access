@@ -320,7 +320,7 @@ func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	noHelper := fs.Bool("no-helper", false, "do not spawn detached helper (testing only)")
 
 	fs.Usage = func() {
-		fmt.Fprint(stderr, "Usage: agent-access request --reason <text> [flags] -- <command...>\n\nSubmit a durable auth request and immediately return its request ID.\n\nFlags:\n")
+		fmt.Fprint(stderr, "Usage: agent-access request --reason <text> [flags] -- <command...>\n\nSubmit a durable auth request and immediately return its request ID.\nWarns on stderr when no Agent Access app could be notified; the request stays pending.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(flagArgs); err != nil {
@@ -430,6 +430,11 @@ func runRequest(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 
+	// Exit 0 with the ID so callers never resubmit a request that exists; wait
+	// returns the error.
+	if isUndeliverable(rec) {
+		fmt.Fprintf(stderr, "warning: %v\n", undeliverableError(rec.Id))
+	}
 	if *jsonOut {
 		return writeJSON(stdout, map[string]any{
 			"id":    rec.Id,
@@ -468,7 +473,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	timeout := fs.Duration("timeout", 60*time.Second, "maximum time to wait (0 checks current state immediately)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, "Usage: agent-access wait [--timeout <duration>] [--json] <request-id>\n\nWait boundedly for a request to reach a terminal state without cancelling on timeout.\nExit code is 0 whenever a valid request state is returned.\nA denied request prints \"denied (reason=<text>)\" (\"deny_reason\" with --json) when the human gave a reason.\n\nFlags:\n")
+		fmt.Fprint(stderr, "Usage: agent-access wait [--timeout <duration>] [--json] <request-id>\n\nWait boundedly for a request to reach a terminal state without cancelling on timeout.\nExit code is 0 whenever a valid request state is returned, except 7 (undeliverable) as soon as a\npending request could not be notified to any Agent Access app. That request stays open; do not resubmit it.\nA denied request prints \"denied (reason=<text>)\" (\"deny_reason\" with --json) when the human gave a reason.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"timeout": true})); err != nil {
@@ -550,7 +555,7 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 		} else {
 			lastRec = rec
-			if protocol.IsTerminalState(rec.State) {
+			if protocol.IsTerminalState(rec.State) || isUndeliverable(rec) {
 				return printRequestState(stdout, cfg, rec, *jsonOut)
 			}
 		}
@@ -574,6 +579,21 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 }
 
+func isUndeliverable(rec *pb.AuthRequestRecord) bool {
+	return rec.State == pb.RequestState_REQUEST_STATE_PENDING && rec.Undeliverable
+}
+
+func undeliverableError(reqID string) *CLIError {
+	return &CLIError{
+		Code:     ErrCodeUndeliverable,
+		ExitCode: ExitUndeliverable,
+		Message: fmt.Sprintf("no Agent Access app could be notified about %s. The request is still pending, so do not resubmit it. "+
+			"Ask the human to update and open Agent Access on their iPhone, iPad, or Mac, then run `agent-access wait %s` again", reqID, reqID),
+	}
+}
+
+// printRequestState prints rec, then returns an error if it is pending but
+// reached no app.
 func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, jsonOut bool) error {
 	state := protocol.FormatRequestState(rec.State)
 	var denyReason string
@@ -599,8 +619,19 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 		if denyReason != "" {
 			obj["deny_reason"] = denyReason
 		}
-		return writeJSON(w, obj)
+		if err := writeJSON(w, obj); err != nil {
+			return err
+		}
+	} else {
+		printRequestStateText(w, rec, state, denyReason)
 	}
+	if isUndeliverable(rec) {
+		return undeliverableError(rec.Id)
+	}
+	return nil
+}
+
+func printRequestStateText(w io.Writer, rec *pb.AuthRequestRecord, state, denyReason string) {
 	switch {
 	case rec.State == pb.RequestState_REQUEST_STATE_SNOOZED && rec.SnoozeUntil != nil:
 		fmt.Fprintf(w, "%s (resume_at=%s)\n", state, time.Unix(*rec.SnoozeUntil, 0).UTC().Format(time.RFC3339))
@@ -609,7 +640,6 @@ func printRequestState(w io.Writer, cfg *HostConfig, rec *pb.AuthRequestRecord, 
 	default:
 		fmt.Fprintln(w, state)
 	}
-	return nil
 }
 
 func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {

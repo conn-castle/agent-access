@@ -518,6 +518,58 @@ private func makeCoordinator(
     #expect(req.commandDisplay == "gh auth login")
 }
 
+@Test @MainActor func requestNeedingNewerAppStaysVisibleAndStartsAfterUpdate() async throws {
+    let relay = MockRelayClient()
+    let keychain = InMemoryKeychainStore()
+    let accountKey = try E2EE.generateAccountKey()
+    try keychain.saveAccountKey(accountKey, userID: "11111111-1111-1111-1111-111111111111")
+    let keyID = try E2EE.accountKeyID(accountKey)
+    relay.registerAccountKeyHandler = { _ in
+        var resp = Agentaccess_V1_RegisterAccountKeyResponse()
+        resp.keyID = keyID
+        return (resp, 200)
+    }
+    let readable = try makeEncryptedRecord(accountKey: accountKey, requestID: "req_0000000000000000000000000000000a")
+    var newerEnvelope = readable
+    newerEnvelope.payload.version = 2
+    // Authentic payload whose project kind this version does not know.
+    var newerPayload = readable
+    newerPayload.id = "req_0000000000000000000000000000000b"
+    newerPayload.payload = try E2EE.sealStandalone(
+        hostKey: try E2EE.deriveHostKey(accountKey: accountKey, hostID: readable.hostID),
+        purpose: E2EE.purposeRequestPayload,
+        requestID: newerPayload.id,
+        hostID: readable.hostID,
+        plaintext: Data([0x0a, 0x02, 0x67, 0x68, 0x12, 0x01, 0x78, 0x1a, 0x00])
+    )
+    // Tampering is a decryption failure, not a reason to update.
+    var tampered = readable
+    tampered.id = "req_0000000000000000000000000000000c"
+
+    var listed = Agentaccess_V1_ListRequestsResponse()
+    listed.requests = [newerEnvelope, newerPayload, tampered]
+    relay.listRequestsHandler = { [listed] _ in listed }
+    relay.readyRequestHandler = { _, _ in throw RelayClientError.alreadyInProgress("reached relay") }
+
+    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    #expect(Set(coordinator.requests.map(\.id)) == [newerEnvelope.id, newerPayload.id])
+    #expect(coordinator.requests.allSatisfy { $0.requiresAppUpdate && $0.state == .pending && !$0.hostName.isEmpty })
+    #expect(coordinator.lastError?.contains("Unable to decrypt 1 request") == true)
+    await #expect(throws: AppCoordinatorError.appUpdateRequired) {
+        try await coordinator.startReady(requestID: newerEnvelope.id)
+    }
+
+    // The updated app understands the same pending request.
+    listed.requests = [readable]
+    relay.listRequestsHandler = { [listed] _ in listed }
+    try await coordinator.refreshRequests()
+    #expect(coordinator.requests.map(\.requiresAppUpdate) == [false])
+    await #expect(throws: RelayClientError.self) {
+        try await coordinator.startReady(requestID: readable.id)
+    }
+}
+
 @Test @MainActor func addHostRejectsMITMAndSucceedsForValidCodeOrURI() async throws {
     let keychain = InMemoryKeychainStore()
     let relay = MockRelayClient()

@@ -2838,6 +2838,7 @@ type AuthRequestRecord struct {
 	Payload        *SealedEnvelope        `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`
 	SnoozeUntil    *int64                 `protobuf:"varint,12,opt,name=snooze_until,json=snoozeUntil,proto3,oneof" json:"snooze_until,omitempty"`
 	DenyReason     *SealedEnvelope        `protobuf:"bytes,13,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"` // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
+	Undeliverable  bool                   `protobuf:"varint,14,opt,name=undeliverable,proto3" json:"undeliverable,omitempty"`            // No Agent Access app could be notified. The request stays open; only meaningful while state is PENDING.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2961,6 +2962,13 @@ func (x *AuthRequestRecord) GetDenyReason() *SealedEnvelope {
 		return x.DenyReason
 	}
 	return nil
+}
+
+func (x *AuthRequestRecord) GetUndeliverable() bool {
+	if x != nil {
+		return x.Undeliverable
+	}
+	return false
 }
 
 type CreateRequestRequest struct {
@@ -4618,7 +4626,7 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\x13mac_presence_update\x18\n" +
 	" \x01(\v2!.agentaccess.v1.MacPresenceUpdateH\x00R\x11macPresenceUpdate\x12L\n" +
 	"\x10requests_changed\x18\v \x01(\v2\x1f.agentaccess.v1.RequestsChangedH\x00R\x0frequestsChangedB\x06\n" +
-	"\x04kind\"\x99\x04\n" +
+	"\x04kind\"\xbf\x04\n" +
 	"\x11AuthRequestRecord\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x17\n" +
@@ -4638,7 +4646,8 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\apayload\x18\v \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\apayload\x12&\n" +
 	"\fsnooze_until\x18\f \x01(\x03H\x01R\vsnoozeUntil\x88\x01\x01\x12?\n" +
 	"\vdeny_reason\x18\r \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\n" +
-	"denyReasonB\x13\n" +
+	"denyReason\x12$\n" +
+	"\rundeliverable\x18\x0e \x01(\bR\rundeliverableB\x13\n" +
 	"\x11_active_device_idB\x0f\n" +
 	"\r_snooze_until\"`\n" +
 	"\x14CreateRequestRequest\x12\x0e\n" +

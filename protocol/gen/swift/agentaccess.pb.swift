@@ -1325,6 +1325,12 @@ public nonisolated struct Agentaccess_V1_AuthRequestRecord: @unchecked Sendable 
   /// Clears the value of `denyReason`. Subsequent reads from it will return its default value.
   public mutating func clearDenyReason() {_uniqueStorage()._denyReason = nil}
 
+  /// No Agent Access app could be notified. The request stays open; only meaningful while state is PENDING.
+  public var undeliverable: Bool {
+    get {_storage._undeliverable}
+    set {_uniqueStorage()._undeliverable = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3588,7 +3594,7 @@ nonisolated extension Agentaccess_V1_RelaySocketFrame: SwiftProtobuf.Message, Sw
 
 nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AuthRequestRecord"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0\u{1}undeliverable\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -3604,6 +3610,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
     var _payload: Agentaccess_V1_SealedEnvelope? = nil
     var _snoozeUntil: Int64? = nil
     var _denyReason: Agentaccess_V1_SealedEnvelope? = nil
+    var _undeliverable: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -3627,6 +3634,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
       _payload = source._payload
       _snoozeUntil = source._snoozeUntil
       _denyReason = source._denyReason
+      _undeliverable = source._undeliverable
     }
   }
 
@@ -3658,6 +3666,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
         case 11: try { try decoder.decodeSingularMessageField(value: &_storage._payload) }()
         case 12: try { try decoder.decodeSingularInt64Field(value: &_storage._snoozeUntil) }()
         case 13: try { try decoder.decodeSingularMessageField(value: &_storage._denyReason) }()
+        case 14: try { try decoder.decodeSingularBoolField(value: &_storage._undeliverable) }()
         default: break
         }
       }
@@ -3709,6 +3718,9 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
       try { if let v = _storage._denyReason {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
       } }()
+      if _storage._undeliverable != false {
+        try visitor.visitSingularBoolField(value: _storage._undeliverable, fieldNumber: 14)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -3731,6 +3743,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
         if _storage._payload != rhs_storage._payload {return false}
         if _storage._snoozeUntil != rhs_storage._snoozeUntil {return false}
         if _storage._denyReason != rhs_storage._denyReason {return false}
+        if _storage._undeliverable != rhs_storage._undeliverable {return false}
         return true
       }
       if !storagesAreEqual {return false}

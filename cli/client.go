@@ -26,6 +26,7 @@ const (
 	ErrCodeSubscriptionInactive = "subscription-inactive"
 	ErrCodeNotFound             = "not-found"
 	ErrCodeUpgradeRequired      = "upgrade-required"
+	ErrCodeUndeliverable        = "undeliverable"
 	ErrCodeInvalidArguments     = "invalid-arguments"
 
 	ExitNotPaired            = 2
@@ -33,6 +34,7 @@ const (
 	ExitSubscriptionInactive = 4
 	ExitNotFound             = 5
 	ExitUpgradeRequired      = 6
+	ExitUndeliverable        = 7
 	ExitInvalidArguments     = 64
 )
 

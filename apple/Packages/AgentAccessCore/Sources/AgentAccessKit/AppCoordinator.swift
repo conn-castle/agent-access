@@ -15,6 +15,7 @@ public enum AppCoordinatorError: Error, LocalizedError, Equatable, Sendable {
     case loopbackTimeout
     case invalidLoopbackURL(String)
     case relayOriginChanged
+    case appUpdateRequired
 
     public var errorDescription: String? {
         switch self {
@@ -38,6 +39,8 @@ public enum AppCoordinatorError: Error, LocalizedError, Equatable, Sendable {
             return "Invalid loopback URL: \(detail)"
         case .relayOriginChanged:
             return "Relay URL changed while signing in. Please try signing in again."
+        case .appUpdateRequired:
+            return "Update Agent Access to start this request."
         }
     }
 }
@@ -533,15 +536,7 @@ public final class AppCoordinator {
                 continue
             }
             do {
-                let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: rec.hostID)
-                let payload = try E2EE.openRequestPayload(
-                    hostKey: hostKey,
-                    requestID: rec.id,
-                    hostID: rec.hostID,
-                    envelope: rec.payload
-                )
-                recordLocalMacHostIfMatched(hostID: rec.hostID, payload: payload)
-                decrypted.append(DecryptedRequest(record: rec, payload: payload))
+                decrypted.append(try openRequest(rec, accountKey: accountKey))
             } catch {
                 decryptFailures += 1
             }
@@ -558,12 +553,37 @@ public final class AppCoordinator {
         }
     }
 
+    /// Opens a request. One this app version does not understand is kept with
+    /// `requiresAppUpdate` instead of failing, so it stays visible until the app is updated.
+    private func openRequest(_ record: Agentaccess_V1_AuthRequestRecord, accountKey: Data) throws -> DecryptedRequest {
+        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
+        do {
+            let payload = try E2EE.openRequestPayload(
+                hostKey: hostKey,
+                requestID: record.id,
+                hostID: record.hostID,
+                envelope: record.payload
+            )
+            recordLocalMacHostIfMatched(hostID: record.hostID, payload: payload)
+            return DecryptedRequest(record: record, payload: payload)
+        } catch is ProtocolValidationError {
+            DiagnosticLog.warning("coordinator", "request_requires_app_update", fields: ["envelope_version": "\(record.payload.version)"])
+            var payload = Agentaccess_V1_RequestPayload()
+            payload.hostName = hosts.first { $0.id == record.hostID }?.name ?? "Paired host"
+            return DecryptedRequest(record: record, payload: payload, requiresAppUpdate: true)
+        }
+    }
+
     public func snooze(requestID: String, durationSeconds: UInt32) async throws {
         lastError = nil
         let updated = try await relayClient.snoozeRequest(id: requestID, durationSeconds: durationSeconds)
         if let index = requests.firstIndex(where: { $0.id == requestID }) {
             let existing = requests[index]
-            requests[index] = DecryptedRequest(record: updated, payload: existing.payload)
+            requests[index] = DecryptedRequest(
+                record: updated,
+                payload: existing.payload,
+                requiresAppUpdate: existing.requiresAppUpdate
+            )
             requests = Self.sortRequests(requests)
         } else {
             try await refreshRequests()
@@ -653,15 +673,10 @@ public final class AppCoordinator {
         } else {
             let record = try await relayClient.getRequest(id: requestID)
             try ensureSessionStartStillValid(sessionInstanceID: sessionInstanceID)
-            let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
-            let payload = try E2EE.openRequestPayload(
-                hostKey: hostKey,
-                requestID: record.id,
-                hostID: record.hostID,
-                envelope: record.payload
-            )
-            recordLocalMacHostIfMatched(hostID: record.hostID, payload: payload)
-            targetRequest = DecryptedRequest(record: record, payload: payload)
+            targetRequest = try openRequest(record, accountKey: accountKey)
+        }
+        guard !targetRequest.requiresAppUpdate else {
+            throw AppCoordinatorError.appUpdateRequired
         }
 
         let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: targetRequest.hostID)

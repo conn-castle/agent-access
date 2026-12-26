@@ -677,6 +677,18 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 			t.Fatalf("expected 0 successful pushes while APNs fails, got %d", pushC)
 		}
 
+		// A short outage retries quietly; one that outlasts the escalation delay is reported.
+		for _, step := range []struct {
+			advance time.Duration
+			want    bool
+		}{{30 * time.Second, false}, {5 * time.Minute, true}} {
+			clk.Advance(step.advance)
+			srv.FireDueTimers(ctx)
+			if rec, err := srv.store.GetRequest(ctx, reqID, clk.Now()); err != nil || rec.Undeliverable != step.want {
+				t.Fatalf("after %v: got %+v err=%v, want undeliverable=%v", step.advance, rec, err, step.want)
+			}
+		}
+
 		// Still failing until 30s backoff passes.
 		notif.setFailPush(false)
 		clk.Advance(29 * time.Second)
@@ -690,21 +702,25 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 		if pushC, _ := notif.counts(); pushC != 1 {
 			t.Fatalf("expected APNs retry to succeed at 30s, got %d", pushC)
 		}
+		if rec, err := srv.store.GetRequest(ctx, reqID, clk.Now()); err != nil || rec.Undeliverable {
+			t.Fatalf("expected delivery to clear undeliverable, got %+v err=%v", rec, err)
+		}
 	})
 
-	t.Run("zero_mobile_tokens_marks_escalated_without_loop", func(t *testing.T) {
-		srv, store, _, notif, userToken, _, _, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
+	t.Run("zero_mobile_tokens_undeliverable_until_updated_app_registers", func(t *testing.T) {
+		srv, store, _, notif, userToken, macID, macToken, iosID, _, hostID, hostToken, hostKey := setupTestEnv(t)
 		ctx := context.Background()
 		// Revoke the iPhone so user has 0 mobile tokens.
 		if code := doProto(t, srv.Handler(), http.MethodDelete, "/v1/devices/"+iosID, userToken, nil, nil); code != http.StatusNoContent {
 			t.Fatalf("revoke ios status %d", code)
 		}
 		reqID := testReqID(27)
+		var created pb.AuthRequestRecord
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
 			Id:      reqID,
 			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create status %d", code)
+		}, &created); code != http.StatusCreated || !created.Undeliverable {
+			t.Fatalf("create status %d undeliverable=%v", code, created.Undeliverable)
 		}
 		if pushC, _ := notif.counts(); pushC != 0 {
 			t.Fatalf("expected 0 pushes with no mobile tokens, got %d", pushC)
@@ -712,6 +728,19 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 		meta, err := store.GetRequestMeta(ctx, reqID)
 		if err != nil || !meta.MobileEscalated {
 			t.Fatalf("expected mobile_escalated=true with 0 mobile tokens, got meta=%+v err=%v", meta, err)
+		}
+
+		// The updated app registers for push: the same request is delivered and still actionable.
+		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+macID+"/apns-token", macToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "updated-mac"}, nil); code != http.StatusNoContent {
+			t.Fatalf("update token status %d", code)
+		}
+		if pushC, _ := notif.counts(); pushC != 1 {
+			t.Fatalf("expected the pending request to be pushed to the updated app, got %d", pushC)
+		}
+		var list pb.ListRequestsResponse
+		if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", macToken, nil, &list); code != http.StatusOK || len(list.Requests) != 1 ||
+			list.Requests[0].Id != reqID || list.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING || list.Requests[0].Undeliverable {
+			t.Fatalf("expected the original request pending and delivered, got code=%d %+v", code, list.Requests)
 		}
 	})
 }
@@ -2875,7 +2904,12 @@ func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
 			defer mu.Unlock()
 			slices.Sort(pushes["alert"])
 			slices.Sort(pushes["background"])
-			if !slices.Equal(pushes["alert"], []string{"apns-token-iphone", "ipad", "offline", "stale"}) {
+			wantAlerts := []string{"apns-token-iphone", "ipad", "offline", "stale"}
+			if status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				// An unlocked Mac that never showed the request needs the alert too.
+				wantAlerts = slices.Insert(wantAlerts, 1, "connected")
+			}
+			if !slices.Equal(pushes["alert"], wantAlerts) {
 				t.Fatalf("alert targets %v", pushes["alert"])
 			}
 			// The connected Mac receives the clear, while the 410 token has been removed.
@@ -2920,6 +2954,10 @@ func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
 				t.Fatalf("create status %d", code)
 			}
 			if tc.status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				_, _ = readSocketFrame(t, conn, 3*time.Second)
+				sendSocketFrame(t, conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+					MacPresenceUpdate: &pb.MacPresenceUpdate{Status: tc.status, ShownRequestIds: []string{id}},
+				}})
 				_, _ = readSocketFrame(t, conn, 3*time.Second)
 				clk.Advance(6 * time.Minute)
 				srv.FireDueTimers(ctx)

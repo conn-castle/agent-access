@@ -257,6 +257,13 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     record.state = .denied
     record.denyReason = request.denyReason
     #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(record) }
+
+    // A newer envelope must not hide the request (or fail the whole list), but cannot be opened.
+    record.clearDenyReason()
+    record.payload.version = 2
+    record.payload.clearSalt()
+    try validateAuthRequestRecord(record)
+    #expect(throws: ProtocolValidationError.self) { try validateRequestEnvelope(record.payload) }
 }
 
 @Test func strictProtobufRejectsWireGroupTags() throws {
