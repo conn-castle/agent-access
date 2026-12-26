@@ -106,7 +106,7 @@ func TestAPNsNotifier_HTTP2_JWTCaching_Payload_And_Clear(t *testing.T) {
 
 	// 1. First push + second push within 40m must reuse cached JWT.
 	res1 := notifier.NotifyMobilePush(context.Background(), "user-1", "req-secret-host-cmd", devs)
-	if res1.Sent != 1 || res1.TransientErr != 0 || res1.PermanentErr != 0 {
+	if len(res1.Sent) != 1 || len(res1.TransientErr) != 0 || len(res1.PermanentErr) != 0 {
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
 	clk.Advance(39 * time.Minute)
@@ -276,7 +276,7 @@ func TestAPNsNotifier_410_PassesSentToken_And_400_BadDeviceToken_LogsWithoutDele
 		{ID: "dev-other", APNSToken: "other-400"},
 		{ID: "dev-ok", APNSToken: "ok-token"},
 	})
-	if res.Sent != 1 || res.PermanentErr != 3 || res.TransientErr != 1 {
+	if len(res.Sent) != 1 || len(res.PermanentErr) != 3 || len(res.TransientErr) != 1 {
 		t.Fatalf("unexpected MobilePushResult: %+v", res)
 	}
 
@@ -675,7 +675,7 @@ func TestAPNsNotifier_InvalidProviderTokenRotatesSharedCacheAfterMinAge(t *testi
 	n := makeNotifier()
 	// 1. Initial push mints and stores T1 in shared cache.
 	res1 := n.NotifyMobilePush(context.Background(), "user-1", "req-1", devs)
-	if res1.Sent != 1 {
+	if len(res1.Sent) != 1 {
 		t.Fatalf("expected initial send to succeed, got %+v", res1)
 	}
 	mu.Lock()
@@ -685,11 +685,11 @@ func TestAPNsNotifier_InvalidProviderTokenRotatesSharedCacheAfterMinAge(t *testi
 	// 2. Before 20m minAPNsTokenTTL, InvalidProviderToken does NOT rotate T1 (protects against TooManyProviderTokenUpdates).
 	clk.Advance(10 * time.Minute)
 	res2 := n.NotifyMobilePush(context.Background(), "user-1", "req-2", devs)
-	if res2.TransientErr != 1 {
+	if len(res2.TransientErr) != 1 {
 		t.Fatalf("expected InvalidProviderToken transient error, got %+v", res2)
 	}
 	res3 := n.NotifyMobilePush(context.Background(), "user-1", "req-3", devs)
-	if res3.TransientErr != 1 {
+	if len(res3.TransientErr) != 1 {
 		t.Fatalf("expected T1 still reused under 20m min age, got %+v", res3)
 	}
 
@@ -697,18 +697,18 @@ func TestAPNsNotifier_InvalidProviderTokenRotatesSharedCacheAfterMinAge(t *testi
 	// next push MUST NOT re-adopt rejected T1 from shared store and must conditionally replace it with T2!
 	clk.Advance(11 * time.Minute) // total age 21m
 	res4 := n.NotifyMobilePush(context.Background(), "user-1", "req-4", devs)
-	if res4.TransientErr != 1 {
+	if len(res4.TransientErr) != 1 {
 		t.Fatalf("expected InvalidProviderToken at 21m, got %+v", res4)
 	}
 	res5 := n.NotifyMobilePush(context.Background(), "user-1", "req-5", devs)
-	if res5.Sent != 1 || res5.TransientErr != 0 {
+	if len(res5.Sent) != 1 || len(res5.TransientErr) != 0 {
 		t.Fatalf("expected next push after 21m InvalidProviderToken to rotate shared JWT and succeed, got %+v", res5)
 	}
 
 	// Cold instance B now adopts rotated T2 from shared store (never T1).
 	nB := makeNotifier()
 	res6 := nB.NotifyMobilePush(context.Background(), "user-1", "req-6", devs)
-	if res6.Sent != 1 {
+	if len(res6.Sent) != 1 {
 		t.Fatalf("expected cold instance to adopt rotated shared T2, got %+v", res6)
 	}
 
@@ -849,7 +849,7 @@ func TestAPNsNotifier_SharedJWTFailClosedOnStoreErrorsAndContention(t *testing.T
 			res := n.NotifyMobilePush(context.Background(), "user-1", "req-jwt-test", []*StoredDevice{
 				{ID: "dev-1", APNSToken: "tok-1"},
 			})
-			if res.Sent != tc.wantSent || res.TransientErr != tc.wantTrans {
+			if len(res.Sent) != tc.wantSent || len(res.TransientErr) != tc.wantTrans {
 				t.Fatalf("got MobilePushResult=%+v, want Sent=%d TransientErr=%d", res, tc.wantSent, tc.wantTrans)
 			}
 			mu.Lock()

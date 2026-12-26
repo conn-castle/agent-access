@@ -516,6 +516,45 @@ private func makeCoordinator(
     #expect(req.agentMetadataDisplay == "codex / gpt-5 (high)")
     #expect(req.accountDisplay == "work-profile")
     #expect(req.commandDisplay == "gh auth login")
+
+    // A newer envelope or unsupported project stays listed alongside decryption failures.
+    var newerEnvelope = pendingRec
+    newerEnvelope.payload.version = 2
+    // Authentic payload whose project kind this version does not know.
+    var newerPayload = pendingRec
+    newerPayload.id = "req_0000000000000000000000000000000b"
+    newerPayload.payload = try E2EE.sealStandalone(
+        hostKey: try E2EE.deriveHostKey(accountKey: accountKey, hostID: pendingRec.hostID),
+        purpose: E2EE.purposeRequestPayload,
+        requestID: newerPayload.id,
+        hostID: pendingRec.hostID,
+        plaintext: Data([0x0a, 0x02, 0x67, 0x68, 0x12, 0x01, 0x78, 0x1a, 0x00])
+    )
+    // Tampering is a decryption failure, not a reason to update.
+    var tampered = pendingRec
+    tampered.id = "req_0000000000000000000000000000000c"
+
+    var listed = Agentaccess_V1_ListRequestsResponse()
+    listed.requests = [newerEnvelope, newerPayload, tampered]
+    relay.listRequestsHandler = { [listed] _ in listed }
+    relay.readyRequestHandler = { _, _ in throw RelayClientError.alreadyInProgress("reached relay") }
+
+    try await coordinator.refreshRequests()
+    #expect(Set(coordinator.requests.map(\.id)) == [newerEnvelope.id, newerPayload.id])
+    #expect(coordinator.requests.allSatisfy { $0.requiresAppUpdate && $0.state == .pending && !$0.hostName.isEmpty })
+    #expect(coordinator.lastError?.contains("Unable to decrypt 1 request") == true)
+    await #expect(throws: AppCoordinatorError.appUpdateRequired) {
+        try await coordinator.startReady(requestID: newerEnvelope.id)
+    }
+
+    // The updated app understands the same pending request.
+    listed.requests = [pendingRec]
+    relay.listRequestsHandler = { [listed] _ in listed }
+    try await coordinator.refreshRequests()
+    #expect(coordinator.requests.map(\.requiresAppUpdate) == [false])
+    await #expect(throws: RelayClientError.alreadyInProgress("reached relay")) {
+        try await coordinator.startReady(requestID: pendingRec.id)
+    }
 }
 
 @Test @MainActor func addHostRejectsMITMAndSucceedsForValidCodeOrURI() async throws {

@@ -118,6 +118,7 @@ Run `agent-access <command> --help` for full flag details.
 | `4` | Subscription inactive (`subscription-inactive`) |
 | `5` | Request not found (`not-found`) |
 | `6` | Mandatory CLI upgrade failed (`upgrade-required`) |
+| `7` | `wait`: the request is pending but no Agent Access app could be notified (`undeliverable`). Update or open the app, then `wait` again; do not resubmit. |
 | `64` | Invalid CLI arguments (`invalid-arguments`) |
 
 ## Security & Zero-Trust Architecture

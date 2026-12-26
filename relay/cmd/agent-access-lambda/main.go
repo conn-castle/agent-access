@@ -288,7 +288,7 @@ func (l *lazyAPNsNotifier) NotifyMobilePush(ctx context.Context, userID, request
 				slog.String("error", err.Error()),
 			)
 		}
-		return relay.MobilePushResult{TransientErr: len(mobileDevices)}
+		return relay.MobilePushResult{TransientErr: relay.DeviceIDs(mobileDevices)}
 	}
 	return n.NotifyMobilePush(ctx, userID, requestID, mobileDevices)
 }

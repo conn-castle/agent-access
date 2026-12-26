@@ -327,6 +327,7 @@ message AuthRequestRecord {
   SealedEnvelope payload = 11;
   optional int64 snooze_until = 12;
   SealedEnvelope deny_reason = 13; // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
+  bool undeliverable = 14;         // No Agent Access app able to open it could be notified. The request stays open; only meaningful while state is PENDING.
 }
 
 message CreateRequestRequest {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -828,6 +829,10 @@ func compareAV(lhs types.AttributeValue, op string, rhs types.AttributeValue) (b
 		case "<>":
 			return lv.Value != rv.Value, nil
 		}
+	case *types.AttributeValueMemberL:
+		if op == "=" {
+			return reflect.DeepEqual(lhs, rhs), nil
+		}
 	}
 	return false, fmt.Errorf("unsupported comparison %T %s %T", lhs, op, rhs)
 }
@@ -1454,11 +1459,12 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 }
 
 func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
-	store, _ := newTestDDBStore(t)
+	store, db := newTestDDBStore(t)
 	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	cfg := DefaultConfig()
 	cfg.EnableDevAuth = true
-	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+	notif := &recordingNotifier{}
+	srv := NewServer(store, clk, notif, nil, cfg)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1487,8 +1493,25 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 		t.Fatalf("create request status %d", code)
 	}
 
+	// Older relays persisted escalation without an outcome. Poll, then register a device.
+	row := db.items[memCompositeKey(requestPK(reqE2EID), metaSK())]
+	for _, attr := range []string{"undeliverable", "alerted_devices", "rejected_pushes"} {
+		delete(row, attr)
+	}
+	var polled pb.AuthRequestRecord
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/"+reqE2EID, hostToken, nil, &polled); code != http.StatusOK || !polled.Undeliverable {
+		t.Fatalf("poll earlier request: status=%d undeliverable=%v", code, polled.Undeliverable)
+	}
+	for range 2 {
+		code := doProto(t, srv.Handler(), "PUT", "/v1/devices/"+authResp.Device.Id+"/apns-token", authResp.DeviceToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil)
+		if pushes, _ := notif.counts(); code != 204 || pushes != 1 {
+			t.Fatalf("token update status=%d pushes=%d, want 204 and one push", code, pushes)
+		}
+	}
+
 	var listResp pb.ListRequestsResponse
-	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", authResp.DeviceToken, nil, &listResp); code != http.StatusOK || len(listResp.Requests) != 1 {
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests", authResp.DeviceToken, nil, &listResp); code != http.StatusOK || len(listResp.Requests) != 1 ||
+		listResp.Requests[0].Id != reqE2EID || listResp.Requests[0].Undeliverable || listResp.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING {
 		t.Fatalf("list requests status=%d resp=%+v", code, &listResp)
 	}
 	if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests/"+reqE2EID+"/ready", authResp.DeviceToken, &pb.ReadyRequest{
@@ -1817,8 +1840,8 @@ func TestDynamoDBStoreServerlessIsolatesLegacyECSRequestRows(t *testing.T) {
 	if ok, err := store.SetRequestMacGrace(ctx, "user-1", legacyReqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || ok {
 		t.Fatalf("SetRequestMacGrace legacy: ok=%v err=%v", ok, err)
 	}
-	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID); err != nil || ok {
-		t.Fatalf("MarkRequestMobileEscalated legacy: ok=%v err=%v", ok, err)
+	if ok, err := store.SaveDeliveryAttempt(ctx, &RequestMeta{Record: &pb.AuthRequestRecord{Id: legacyReqID}, MobileEscalated: true}); err != nil || ok {
+		t.Fatalf("SaveDeliveryAttempt legacy: ok=%v err=%v", ok, err)
 	}
 
 	// Confirm the legacy row in DynamoDB remained completely unmodified (still PENDING, no bindings).

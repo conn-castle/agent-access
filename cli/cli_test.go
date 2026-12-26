@@ -426,12 +426,15 @@ func TestWaitBoundedTimeoutPending(t *testing.T) {
 
 	const reqID = "req_00000000000000000000000000000012"
 	var polls atomic.Int32
+	var undeliverable atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("wait_seconds") != "" {
 			t.Errorf("unexpected wait_seconds query parameter on serverless GET: %s", r.URL.RawQuery)
 		}
 		polls.Add(1)
-		raw, _ := proto.Marshal(validTestRecord(reqID, pb.RequestState_REQUEST_STATE_PENDING))
+		rec := validTestRecord(reqID, pb.RequestState_REQUEST_STATE_PENDING)
+		rec.Undeliverable = undeliverable.Load()
+		raw, _ := proto.Marshal(rec)
 		w.Header().Set("Content-Type", protocol.ContentTypeProtobuf)
 		_, _ = w.Write(raw)
 	}))
@@ -449,6 +452,18 @@ func TestWaitBoundedTimeoutPending(t *testing.T) {
 	}
 	if polls.Load() < 3 {
 		t.Fatalf("expected multiple polling calls, got %d", polls.Load())
+	}
+
+	// A request that reached no app fails without waiting out the timeout.
+	undeliverable.Store(true)
+	for _, timeout := range []string{"0", "1s"} {
+		var out, errBuf bytes.Buffer
+		before := polls.Load()
+		code := Run(t.Context(), []string{"wait", "--timeout", timeout, reqID}, &out, &errBuf)
+		if polls.Load() != before+1 || code != 7 || strings.TrimSpace(out.String()) != "pending" ||
+			!strings.Contains(errBuf.String(), "undeliverable: ") || !strings.Contains(errBuf.String(), "do not resubmit") {
+			t.Fatalf("undeliverable wait --timeout %s: code=%d stdout=%q stderr=%q", timeout, code, out.String(), errBuf.String())
+		}
 	}
 }
 

@@ -37,6 +37,41 @@ public struct RequestDetailCard: View {
         VStack(alignment: .leading, spacing: 12) {
             headerRow
 
+            if request.requiresAppUpdate {
+                updateRequiredDetail
+            } else {
+                requestDetail
+            }
+
+            actionRow
+        }
+        .padding(16)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
+        )
+        .onChange(of: request.id) { _, _ in
+            cancelDeny()
+            expandReason = false
+        }
+    }
+
+    private var updateRequiredDetail: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Update Agent Access to continue", systemImage: "arrow.down.app")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+
+            Text("Version \(AgentAccessConstants.appVersionDisplay) is too old to open this sign-in request. The request stays here while you update, so the agent doesn’t need to send it again.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var requestDetail: some View {
+        VStack(alignment: .leading, spacing: 12) {
             Text(request.reason)
                 .font(.body)
                 .foregroundStyle(.primary)
@@ -77,18 +112,6 @@ public struct RequestDetailCard: View {
                     }
                 }
             }
-
-            actionRow
-        }
-        .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
-        )
-        .onChange(of: request.id) { _, _ in
-            cancelDeny()
-            expandReason = false
         }
     }
 
@@ -210,20 +233,12 @@ public struct RequestDetailCard: View {
             }
         } else {
             HStack(spacing: 8) {
-                Button(action: onReady) {
-                    if isStartingThisRequest {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                            Text("Starting…")
-                        }
-                    } else {
-                        Text("Start")
-                    }
+                if request.requiresAppUpdate {
+                    Link("Update", destination: AgentAccessConstants.appStoreURL)
+                        .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                } else {
+                    startButton
                 }
-                .buttonStyle(PrimaryActionButtonStyle(compact: true))
-                .disabled(hasActiveSession || request.state == .inProgress)
 
                 if request.state == .inProgress {
                     Text("In progress on \(activeDeviceName ?? "another device")")
@@ -252,5 +267,22 @@ public struct RequestDetailCard: View {
                 .disabled(isStartingThisRequest)
             }
         }
+    }
+
+    private var startButton: some View {
+        Button(action: onReady) {
+            if isStartingThisRequest {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("Starting…")
+                }
+            } else {
+                Text("Start")
+            }
+        }
+        .buttonStyle(PrimaryActionButtonStyle(compact: true))
+        .disabled(hasActiveSession || request.state == .inProgress)
     }
 }

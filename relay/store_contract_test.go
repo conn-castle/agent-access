@@ -259,6 +259,14 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected APNsGeneration=2 and APNsUpdatedAt=%v, got %+v", tUpdate, devs)
 		}
 
+		for _, step := range []struct{ outdated, changed bool }{{false, false}, {true, true}, {true, false}, {false, true}} {
+			changed, err := store.SetDeviceOutdatedReader(ctx, "user-req-c", "dev-c-1", step.outdated)
+			devs, _, _ := store.ListDevicesAndHosts(ctx, "user-req-c")
+			if err != nil || changed != step.changed || devs[0].OutdatedReader != step.outdated {
+				t.Fatalf("SetDeviceOutdatedReader %+v: changed=%v dev=%+v err=%v", step, changed, devs[0], err)
+			}
+		}
+
 		// Clearing with wrong userID, stale token, stale generation, or older timestamp must NOT remove tok-v2.
 		if err := store.ClearDeviceAPNsToken(ctx, "other-user", "dev-c-1", "tok-v2", 2, tUpdate.UnixMilli()); err != nil {
 			t.Fatalf("ClearDeviceAPNsToken wrong user: %v", err)
@@ -584,13 +592,53 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if ok, err := store.SetRequestMacGrace(ctx, "user-sl", reqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || !ok {
 			t.Fatalf("SetRequestMacGrace: ok=%v err=%v", ok, err)
 		}
-		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID); err != nil || !ok {
-			t.Fatalf("MarkRequestMobileEscalated: ok=%v err=%v", ok, err)
+		// Save the push result and read back what a polling host sees.
+		save := func(m *RequestMeta, wantUndeliverable bool) {
+			t.Helper()
+			if ok, err := store.SaveDeliveryAttempt(ctx, m); err != nil || !ok {
+				t.Fatalf("SaveDeliveryAttempt: ok=%v err=%v", ok, err)
+			}
+			if rec, err := store.GetRequest(ctx, reqID, now); err != nil || rec.Undeliverable != wantUndeliverable {
+				t.Fatalf("delivery outcome: rec=%v err=%v", rec, err)
+			}
 		}
-		snoozed, wasEsc, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
-		if err != nil || !wasEsc || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
-			t.Fatalf("SnoozeRequest: rec=%+v wasEsc=%v err=%v", snoozed, wasEsc, err)
+		restart := func(observed *RequestMeta, want bool) {
+			t.Helper()
+			if ok, err := store.RestartRequestDelivery(ctx, observed); err != nil || ok != want {
+				t.Fatalf("restart after %+v: ok=%v want=%v err=%v", observed, ok, want, err)
+			}
 		}
+		snooze := func() {
+			t.Helper()
+			rec, hadAlerts, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
+			if err != nil || !hadAlerts || rec.State != pb.RequestState_REQUEST_STATE_SNOOZED || rec.Undeliverable {
+				t.Fatalf("SnoozeRequest: rec=%+v hadAlerts=%v err=%v", rec, hadAlerts, err)
+			}
+			if _, err := store.ResumeSnoozedRequest(ctx, reqID, now.Add(5*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		failed := &RequestMeta{Record: &pb.AuthRequestRecord{Id: reqID, Undeliverable: true}, MobileEscalated: true}
+		alerted := &RequestMeta{Record: &pb.AuthRequestRecord{Id: reqID}, MobileEscalated: true}
+		save(failed, false) // A Mac ack overrides a concurrent failed push.
+		restart(failed, false)
+		restart(alerted, false)
+		snooze()
+		failed.MobileEscalated = false
+		save(failed, true)
+		restart(failed, true)
+		restart(failed, false)
+		alerted.AlertedDevices, alerted.RejectedPushes = []string{"new"}, []string{"bad"}
+		save(alerted, false)
+		restart(failed, false)
+		restart(&RequestMeta{Record: alerted.Record, AlertedDevices: []string{"old"}}, false)
+		restart(alerted, true)
+		if meta, err := store.GetRequestMeta(ctx, reqID); err != nil || meta.Record.Undeliverable || meta.MobileEscalated || len(meta.AlertedDevices)+len(meta.RejectedPushes) != 0 {
+			t.Fatalf("expected a fresh delivery cycle, got %+v err=%v", meta, err)
+		}
+		alerted.MobileEscalated = false
+		save(alerted, false)
+		snooze() // Also clear alerts from an unfinished cycle.
 
 		// Complete attempt 3 preserves host_conn_id/app_conn_id/app_attempt; stale UnbindAppSession(app-2, 2) cannot touch attempt 3;
 		// UnbindHostSession on terminal does NOT clear host_conn_id!

@@ -809,6 +809,9 @@ public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) thr
     guard r.hasPayload else {
         throw ProtocolValidationError("envelope is required")
     }
+    // Keep a request sealed by a newer CLI readable as metadata so the app can
+    // ask for an update. Opening it still rejects the unsupported version.
+    guard r.payload.version <= ProtocolConstants.envelopeVersionV1 else { return }
     try validateRequestEnvelope(r.payload)
 }
 

@@ -37,13 +37,31 @@ func apnsClearPayload(collapseID string) []byte {
 	return []byte(`{"aps":{"content-available":1},"collapse_id":"` + collapseID + `"}`)
 }
 
-// MobilePushResult summarizes concurrent APNs push outcomes across a user's
-// mobile devices so EvaluateRequest can distinguish success/permanent errors
-// from all-transient delivery failures requiring persisted retry backoff.
+// MobilePushResult groups APNs outcomes by device ID.
 type MobilePushResult struct {
-	Sent         int
-	PermanentErr int
-	TransientErr int
+	Sent         []string
+	PermanentErr []string
+	TransientErr []string
+}
+
+func (res *MobilePushResult) record(id string, kind apnsPushErrKind) {
+	switch kind {
+	case apnsErrNone:
+		res.Sent = append(res.Sent, id)
+	case apnsErrPermanent:
+		res.PermanentErr = append(res.PermanentErr, id)
+	default:
+		res.TransientErr = append(res.TransientErr, id)
+	}
+}
+
+// DeviceIDs lists devs' IDs in order.
+func DeviceIDs(devs []*StoredDevice) []string {
+	ids := make([]string, 0, len(devs))
+	for _, d := range devs {
+		ids = append(ids, d.ID)
+	}
+	return ids
 }
 
 // APNsJWTStore persists the shared APNs ES256 provider JWT across Lambda
@@ -246,14 +264,7 @@ func (n *APNsNotifier) NotifyMobilePush(ctx context.Context, userID, requestID s
 			durationMs := time.Since(start).Milliseconds()
 
 			mu.Lock()
-			switch kind {
-			case apnsErrNone:
-				res.Sent++
-			case apnsErrPermanent:
-				res.PermanentErr++
-			default:
-				res.TransientErr++
-			}
+			res.record(t.deviceID, kind)
 			mu.Unlock()
 
 			if err != nil {

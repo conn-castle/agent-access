@@ -3,7 +3,9 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +31,8 @@ type Notifier interface {
 
 type noopNotifier struct{}
 
-func (noopNotifier) NotifyMobilePush(context.Context, string, string, []*StoredDevice) MobilePushResult {
-	return MobilePushResult{Sent: 1}
+func (noopNotifier) NotifyMobilePush(_ context.Context, _, _ string, devs []*StoredDevice) MobilePushResult {
+	return MobilePushResult{Sent: DeviceIDs(devs)}
 }
 func (noopNotifier) ClearNotifications(context.Context, string, string, []*StoredDevice) {}
 
@@ -59,30 +61,66 @@ func apnsTargets(devs []*StoredDevice, excludeMacs []*WSMacRecord) []*StoredDevi
 	return targets
 }
 
-// earliestExcludedMacExpiry returns the earliest unix timestamp at which at
-// least one APNs-registered Mac currently excluded by activeMacs will have no
-// remaining active WSMacRecord (for fallback timer scheduling if $disconnect is
-// never delivered).
-func earliestExcludedMacExpiry(devs []*StoredDevice, activeMacs []*WSMacRecord) int64 {
-	maxExpiryByDevice := make(map[string]int64, len(activeMacs))
-	for _, mac := range activeMacs {
-		if mac == nil || mac.DeviceID == "" {
-			continue
+// An outdated app still gets an alert, but cannot open the request.
+func anyCurrentReader(devs []*StoredDevice, ids ...string) bool {
+	return slices.ContainsFunc(devs, func(d *StoredDevice) bool {
+		return !d.OutdatedReader && slices.Contains(ids, d.ID)
+	})
+}
+
+// Track successes by device, permanent failures by token generation. A
+// replacement token gets another chance without storing tokens on requests.
+func (m *RequestMeta) alreadyTried(d *StoredDevice) bool {
+	return slices.Contains(m.AlertedDevices, d.ID) || slices.Contains(m.RejectedPushes, d.pushID())
+}
+
+func (d *StoredDevice) pushID() string {
+	return fmt.Sprintf("%s#%d", d.ID, d.APNsGeneration)
+}
+
+func (s *Server) recordReader(ctx context.Context, userID, deviceID string, outdated, newToken bool) error {
+	changed, err := s.store.SetDeviceOutdatedReader(ctx, userID, deviceID, outdated)
+	if err != nil || (!changed && !outdated && !newToken) {
+		return err
+	}
+	metas, err := s.store.ListActiveRequestMetas(ctx, userID)
+	if err != nil || len(metas) == 0 {
+		return err
+	}
+	devs, _, err := s.store.ListDevicesAndHosts(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, m := range metas {
+		restarted, err := s.restartDelivery(ctx, m, devs, changed && !outdated)
+		if err != nil {
+			return err
 		}
-		if exp := mac.ExpiresAt.Unix(); exp > maxExpiryByDevice[mac.DeviceID] {
-			maxExpiryByDevice[mac.DeviceID] = exp
+		if restarted {
+			s.evaluateRequestBestEffort(ctx, m.Record.Id, s.clock.Now())
 		}
 	}
-	var earliest int64
-	for _, d := range devs {
-		if d == nil || d.Platform != pb.DevicePlatform_DEVICE_PLATFORM_MACOS || strings.TrimSpace(d.APNSToken) == "" {
-			continue
-		}
-		if exp := maxExpiryByDevice[d.ID]; exp > 0 && (earliest == 0 || exp < earliest) {
-			earliest = exp
-		}
+	return nil
+}
+
+// Check on device changes and again after sending, in case a device checked
+// in during the push. Only the caller that resets the observed outcome retries.
+func (s *Server) restartDelivery(ctx context.Context, m *RequestMeta, devs []*StoredDevice, upgraded bool) (bool, error) {
+	if m.MacAcked || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING {
+		return false, nil
 	}
-	return earliest
+	delivered := anyCurrentReader(devs, m.AlertedDevices...)
+	retry := m.MobileEscalated && !delivered
+	if m.Record.Undeliverable {
+		// An alerted app may have upgraded during the push.
+		retry = upgraded || delivered || slices.ContainsFunc(apnsTargets(devs, nil), func(d *StoredDevice) bool {
+			return !m.alreadyTried(d)
+		})
+	}
+	if !retry {
+		return false, nil
+	}
+	return s.store.RestartRequestDelivery(ctx, m)
 }
 
 func (s *Server) clearMobileNotifications(ctx context.Context, userID, requestID string) {
@@ -109,7 +147,7 @@ func (s *Server) NotifyRequestTerminal(ctx context.Context, requestID string, se
 	if err != nil || meta == nil || meta.Record == nil {
 		return
 	}
-	if meta.MobileEscalated {
+	if meta.alertsShown() {
 		s.clearMobileNotifications(ctx, meta.Record.UserId, requestID)
 	}
 	if sendSocketClosed {
@@ -346,6 +384,8 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 	}
 
 	// Step 5: Pending delivery & mobile APNs escalation.
+	// Older relays marked escalation complete without recording an outcome.
+	recheckDelivery := meta.MobileEscalated && !meta.Record.Undeliverable && len(meta.AlertedDevices) == 0
 	var deferredUntil int64
 	if meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING && !meta.MobileEscalated {
 		macs, listMacsErr := s.store.ListWSMacs(ctx, meta.Record.UserId, evalTime)
@@ -361,6 +401,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 
 		shouldEscalate := false
 		checkGraceAfterNoMacs := false
+		missedPoke := false
 		if meta.MacNotifiedAt == 0 {
 			if unlockedCount > 0 {
 				pushed := s.pokeMacs(ctx, meta.Record.UserId, evalTime, requestID)
@@ -374,6 +415,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 						meta.MacGraceUntil = 0
 					}
 				} else {
+					missedPoke = true
 					checkGraceAfterNoMacs = true
 				}
 			} else {
@@ -383,6 +425,7 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			ackDeadline := meta.MacNotifiedAt + int64(s.cfg.MacAckTimeout.Seconds())
 			switch {
 			case !meta.MacAcked && evalSec >= ackDeadline:
+				missedPoke = true
 				shouldEscalate = true
 			case evalSec >= meta.Record.EscalateAt:
 				shouldEscalate = true
@@ -424,31 +467,67 @@ func (s *Server) EvaluateRequest(ctx context.Context, requestID string, evalTime
 			if err != nil {
 				return err
 			}
-			targets := apnsTargets(devs, activeMacs)
+			// A locked Mac can show the request on unlock. An unlocked Mac that
+			// missed the poke or ack deadline needs the same fallback as an offline Mac.
+			activeMacs = slices.DeleteFunc(activeMacs, func(m *WSMacRecord) bool {
+				return !anyCurrentReader(devs, m.DeviceID) ||
+					(missedPoke && !meta.MacAcked && m.Status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED)
+			})
+			for _, m := range activeMacs {
+				if exp := m.ExpiresAt.Unix(); deferredUntil == 0 || exp < deferredUntil {
+					deferredUntil = exp
+				}
+			}
+			targets := slices.DeleteFunc(apnsTargets(devs, activeMacs), meta.alreadyTried)
 			var result MobilePushResult
 			if len(targets) > 0 {
 				result = s.notifier.NotifyMobilePush(ctx, meta.Record.UserId, requestID, targets)
 			}
-			switch {
-			case result.Sent == 0 && result.TransientErr > 0:
-				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
-				if _, err := s.store.SetRequestAPNsRetryAt(ctx, requestID, meta.APNsRetryAt); err != nil {
-					return err
+			meta.AlertedDevices = append(meta.AlertedDevices, result.Sent...)
+			for _, d := range targets {
+				if slices.Contains(result.PermanentErr, d.ID) {
+					meta.RejectedPushes = append(meta.RejectedPushes, d.pushID())
 				}
-			case len(targets) == 0 && len(apnsTargets(devs, nil)) > 0:
-				// Every APNs-registered device is currently a connected Mac. Keep
-				// the request eligible for fallback push when a Mac disconnects
-				// (handleMacGone) or its WSMAC lease expires.
-				deferredUntil = earliestExcludedMacExpiry(devs, activeMacs)
-			default:
-				// Nothing left to retry (alerts sent, permanent-only errors, or
-				// no APNs-registered devices).
-				if _, err := s.store.MarkRequestMobileEscalated(ctx, requestID); err != nil {
-					return err
-				}
-				meta.MobileEscalated = true
-				meta.APNsRetryAt = 0
 			}
+
+			// Retry transient failures, but report an outage that outlasts the escalation delay.
+			delivered := anyCurrentReader(devs, meta.AlertedDevices...)
+			beforeDeadline := evalSec < meta.Record.EscalateAt
+			meta.APNsRetryAt = 0
+			if len(result.TransientErr) > 0 && (!delivered || beforeDeadline) {
+				meta.APNsRetryAt = evalSec + int64(s.cfg.APNsRetryBackoff.Seconds())
+			}
+			meta.MobileEscalated = meta.APNsRetryAt == 0 && (delivered || len(activeMacs) == 0)
+			reachable := beforeDeadline && anyCurrentReader(devs, result.TransientErr...)
+			wasUndeliverable := meta.Record.Undeliverable
+			meta.Record.Undeliverable = !meta.MacAcked && !delivered && len(activeMacs) == 0 && !reachable
+			if meta.Record.Undeliverable && !wasUndeliverable {
+				s.logger.Warn("request undeliverable: no app able to open it could be notified",
+					slog.String("request_id", requestID),
+					slog.Int("alerted_outdated_apps", len(meta.AlertedDevices)),
+					slog.Int("rejected_pushes", len(meta.RejectedPushes)),
+				)
+			}
+			if len(targets) > 0 || meta.MobileEscalated || meta.Record.Undeliverable != wasUndeliverable {
+				saved, err := s.store.SaveDeliveryAttempt(ctx, meta)
+				if err != nil {
+					return err
+				}
+				recheckDelivery = saved && meta.MobileEscalated
+			}
+		}
+	}
+	if recheckDelivery && !meta.MacAcked && meta.Record.State == pb.RequestState_REQUEST_STATE_PENDING {
+		devs, _, err := s.store.ListDevicesAndHosts(ctx, meta.Record.UserId)
+		if err != nil {
+			return err
+		}
+		restarted, err := s.restartDelivery(ctx, meta, devs, false)
+		if err != nil {
+			return err
+		}
+		if restarted {
+			return s.EvaluateRequest(ctx, requestID, evalTime)
 		}
 	}
 

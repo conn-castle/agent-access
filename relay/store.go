@@ -73,6 +73,14 @@ type RequestMeta struct {
 	MacGraceUntil   int64 // unix seconds; 0 = none
 	APNsRetryAt     int64 // unix seconds; 0 = none
 	ScheduledFireAt int64 // unix seconds; 0 = none
+
+	AlertedDevices []string // Device IDs accepted by APNs.
+	RejectedPushes []string // Device IDs and token generations permanently rejected by APNs.
+}
+
+// alertsShown reports whether devices may be showing alerts that need clearing.
+func (m *RequestMeta) alertsShown() bool {
+	return m.MobileEscalated || len(m.AlertedDevices) > 0
 }
 
 // BindHostResult reports the atomic outcome of HostSessionJoin.
@@ -135,6 +143,7 @@ type StoredDevice struct {
 	APNSToken      string
 	APNsGeneration uint64
 	APNsUpdatedAt  time.Time
+	OutdatedReader bool // The installed app is too old to open requests, though it still receives alerts.
 	CreatedAt      time.Time
 }
 
@@ -199,6 +208,8 @@ type Store interface {
 	CreateDevice(ctx context.Context, dev *StoredDevice, tokenHash []byte) error
 	UpdateDeviceAPNsToken(ctx context.Context, userID, deviceID, apnsToken string, now time.Time) error
 	ClearDeviceAPNsToken(ctx context.Context, userID, deviceID, expectedToken string, expectedGen uint64, eventTimestampMs int64) error
+	// SetDeviceOutdatedReader reports whether the stored value changed.
+	SetDeviceOutdatedReader(ctx context.Context, userID, deviceID string, outdated bool) (bool, error)
 	ListDevicesAndHosts(ctx context.Context, userID string) ([]*StoredDevice, []*StoredHost, error)
 	RevokeDeviceOrHost(ctx context.Context, userID, targetID string) (PrincipalKind, error)
 	IsHostActive(ctx context.Context, userID, hostID string) (bool, error)
@@ -237,8 +248,14 @@ type Store interface {
 	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)
 	SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error)
 	ClearRequestMacGrace(ctx context.Context, userID, requestID string) (bool, error)
-	MarkRequestMobileEscalated(ctx context.Context, requestID string) (bool, error)
-	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64) (bool, error)
+	// SaveDeliveryAttempt stores meta's push outcome: MobileEscalated, APNsRetryAt,
+	// Undeliverable, AlertedDevices, and RejectedPushes. It reports false if the
+	// delivery cycle already finished. A Mac ack always wins over undeliverable:
+	// the human has already seen the request.
+	SaveDeliveryAttempt(ctx context.Context, meta *RequestMeta) (bool, error)
+	// RestartRequestDelivery resets an undeliverable request, or a delivered one
+	// whose alerted devices are still the observed ones, unless a Mac acked it.
+	RestartRequestDelivery(ctx context.Context, observed *RequestMeta) (bool, error)
 	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error
 
 	// WebSocket connection, parked Mac presence, and shared APNs JWT cache.

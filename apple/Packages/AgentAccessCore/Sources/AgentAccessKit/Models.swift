@@ -8,11 +8,24 @@ public enum AgentAccessConstants {
     public static let serviceTermsURL = URL(string: "https://agent-access.dev/terms")!
     public static let supportURL = URL(string: "https://agent-access.dev/support")!
     public static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
+    public static let appStoreURL = URL(string: "https://apps.apple.com/us/app/agent-access-human-auth/id6846289072")!
     public static let manageSubscriptionsURL = URL(string: "https://apps.apple.com/account/subscriptions")!
     public static let yearlyProProductID = "com.conncastle.agentaccess.pro.yearly"
     public static let snooze15MinutesSeconds: UInt32 = 15 * 60
     public static let snooze1HourSeconds: UInt32 = 60 * 60
     public static let maxLoopbackBodyBytes = 2 * 1024 * 1024
+
+    static var appVersionDisplay: String {
+        let info = Bundle.main.infoDictionary
+        let short = (info?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (info?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (short.isEmpty, build.isEmpty) {
+        case (false, false): return "\(short) (\(build))"
+        case (false, true): return short
+        case (true, false): return "(\(build))"
+        case (true, true): return "Unknown"
+        }
+    }
 }
 
 public struct EntitlementSummary: Equatable, Sendable {
@@ -45,10 +58,17 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
     public let activeDeviceID: String?
     public let attempt: UInt32
     public let supportsDenyReason: Bool
+    /// This app version cannot read the request; `payload` holds only the host name.
+    public let requiresAppUpdate: Bool
     public let payload: Agentaccess_V1_RequestPayload
 
-    public init(record: Agentaccess_V1_AuthRequestRecord, payload: Agentaccess_V1_RequestPayload) {
-        self.supportsDenyReason = record.payload.hasSalt
+    public init(
+        record: Agentaccess_V1_AuthRequestRecord,
+        payload: Agentaccess_V1_RequestPayload,
+        requiresAppUpdate: Bool = false
+    ) {
+        self.supportsDenyReason = record.payload.hasSalt && !requiresAppUpdate
+        self.requiresAppUpdate = requiresAppUpdate
         self.id = record.id
         self.userID = record.userID
         self.hostID = record.hostID
@@ -78,6 +98,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
         activeDeviceID: String? = nil,
         attempt: UInt32 = 0,
         supportsDenyReason: Bool = false,
+        requiresAppUpdate: Bool = false,
         payload: Agentaccess_V1_RequestPayload
     ) {
         self.id = id
@@ -92,6 +113,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
         self.activeDeviceID = activeDeviceID
         self.attempt = attempt
         self.supportsDenyReason = supportsDenyReason
+        self.requiresAppUpdate = requiresAppUpdate
         self.payload = payload
     }
 
@@ -218,6 +240,7 @@ public struct DecryptedRequest: Identifiable, Equatable, Sendable {
             activeDeviceID: activeDeviceID,
             attempt: attempt ?? self.attempt,
             supportsDenyReason: supportsDenyReason,
+            requiresAppUpdate: requiresAppUpdate,
             payload: payload
         )
     }

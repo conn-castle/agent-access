@@ -47,6 +47,7 @@ type recordingNotifier struct {
 	pushEvents  []string
 	clearEvents []string
 	failPush    bool
+	onPush      func(devices []*StoredDevice) MobilePushResult // Overrides the result when set.
 }
 
 func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string, devices []*StoredDevice) MobilePushResult {
@@ -56,10 +57,13 @@ func (n *recordingNotifier) NotifyMobilePush(_ context.Context, _, reqID string,
 		return MobilePushResult{}
 	}
 	if n.failPush {
-		return MobilePushResult{TransientErr: len(devices)}
+		return MobilePushResult{TransientErr: DeviceIDs(devices)}
+	}
+	if n.onPush != nil {
+		return n.onPush(devices)
 	}
 	n.pushEvents = append(n.pushEvents, reqID)
-	return MobilePushResult{Sent: len(devices)}
+	return MobilePushResult{Sent: DeviceIDs(devices)}
 }
 
 func (n *recordingNotifier) ClearNotifications(_ context.Context, _, reqID string, devices []*StoredDevice) {
@@ -677,6 +681,18 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 			t.Fatalf("expected 0 successful pushes while APNs fails, got %d", pushC)
 		}
 
+		// A short outage retries quietly; one that outlasts the escalation delay is reported.
+		for _, step := range []struct {
+			advance time.Duration
+			want    bool
+		}{{30 * time.Second, false}, {5 * time.Minute, true}} {
+			clk.Advance(step.advance)
+			srv.FireDueTimers(ctx)
+			if rec, err := srv.store.GetRequest(ctx, reqID, clk.Now()); err != nil || rec.Undeliverable != step.want {
+				t.Fatalf("after %v: got %+v err=%v, want undeliverable=%v", step.advance, rec, err, step.want)
+			}
+		}
+
 		// Still failing until 30s backoff passes.
 		notif.setFailPush(false)
 		clk.Advance(29 * time.Second)
@@ -690,6 +706,9 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 		if pushC, _ := notif.counts(); pushC != 1 {
 			t.Fatalf("expected APNs retry to succeed at 30s, got %d", pushC)
 		}
+		if rec, err := srv.store.GetRequest(ctx, reqID, clk.Now()); err != nil || rec.Undeliverable {
+			t.Fatalf("expected delivery to clear undeliverable, got %+v err=%v", rec, err)
+		}
 	})
 
 	t.Run("zero_mobile_tokens_marks_escalated_without_loop", func(t *testing.T) {
@@ -700,11 +719,12 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 			t.Fatalf("revoke ios status %d", code)
 		}
 		reqID := testReqID(27)
+		var created pb.AuthRequestRecord
 		if code := doProto(t, srv.Handler(), http.MethodPost, "/v1/requests", hostToken, &pb.CreateRequestRequest{
 			Id:      reqID,
 			Payload: dummyEnvelope(t, hostKey, reqID, hostID),
-		}, nil); code != http.StatusCreated {
-			t.Fatalf("create status %d", code)
+		}, &created); code != http.StatusCreated || !created.Undeliverable {
+			t.Fatalf("create status %d undeliverable=%v", code, created.Undeliverable)
 		}
 		if pushC, _ := notif.counts(); pushC != 0 {
 			t.Fatalf("expected 0 pushes with no mobile tokens, got %d", pushC)
@@ -712,6 +732,19 @@ func TestImmediateEscalationGraceWindowAndAPNsRetry(t *testing.T) {
 		meta, err := store.GetRequestMeta(ctx, reqID)
 		if err != nil || !meta.MobileEscalated {
 			t.Fatalf("expected mobile_escalated=true with 0 mobile tokens, got meta=%+v err=%v", meta, err)
+		}
+
+		// Registering a new device delivers the original pending request.
+		dev := &pb.RegisterDeviceRequest{Name: "iPad", Platform: pb.DevicePlatform_DEVICE_PLATFORM_IPADOS, ApnsToken: proto.String("ipad")}
+		var registered pb.RegisterDeviceResponse
+		if code := doProto(t, srv.Handler(), "POST", "/v1/devices", userToken, dev, &registered); code != 201 {
+			t.Fatalf("register status %d", code)
+		}
+		var list pb.ListRequestsResponse
+		code := doProto(t, srv.Handler(), "GET", "/v1/requests", registered.DeviceToken, nil, &list)
+		if pushes, _ := notif.counts(); pushes != 1 || code != 200 || len(list.Requests) != 1 || list.Requests[0].Id != reqID ||
+			list.Requests[0].State != pb.RequestState_REQUEST_STATE_PENDING || list.Requests[0].Undeliverable {
+			t.Fatalf("pushes=%d list status=%d requests=%v", pushes, code, list.Requests)
 		}
 	})
 }
@@ -2875,7 +2908,12 @@ func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
 			defer mu.Unlock()
 			slices.Sort(pushes["alert"])
 			slices.Sort(pushes["background"])
-			if !slices.Equal(pushes["alert"], []string{"apns-token-iphone", "ipad", "offline", "stale"}) {
+			wantAlerts := []string{"apns-token-iphone", "ipad", "offline", "stale"}
+			if status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				// An unlocked Mac that never showed the request needs the alert too.
+				wantAlerts = slices.Insert(wantAlerts, 1, "connected")
+			}
+			if !slices.Equal(pushes["alert"], wantAlerts) {
 				t.Fatalf("alert targets %v", pushes["alert"])
 			}
 			// The connected Mac receives the clear, while the 410 token has been removed.
@@ -2920,6 +2958,10 @@ func TestMacOfflineFallbackAPNsEscalationAndClear(t *testing.T) {
 				t.Fatalf("create status %d", code)
 			}
 			if tc.status == pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED {
+				_, _ = readSocketFrame(t, conn, 3*time.Second)
+				sendSocketFrame(t, conn, &pb.RelaySocketFrame{Kind: &pb.RelaySocketFrame_MacPresenceUpdate{
+					MacPresenceUpdate: &pb.MacPresenceUpdate{Status: tc.status, ShownRequestIds: []string{id}},
+				}})
 				_, _ = readSocketFrame(t, conn, 3*time.Second)
 				clk.Advance(6 * time.Minute)
 				srv.FireDueTimers(ctx)
@@ -3935,6 +3977,133 @@ func TestRequestReaderUpgrade(t *testing.T) {
 	create := &pb.CreateRequestRequest{Id: testReqID(900), Payload: &pb.SealedEnvelope{Version: 1, Ciphertext: make([]byte, 32)}}
 	if code := doProto(t, srv.Handler(), "POST", "/v1/requests", host, create, nil); code != 400 {
 		t.Fatalf("unsalted write without released version: %d", code)
+	}
+}
+
+func TestDeliveryAcrossAppVersions(t *testing.T) {
+	const (
+		reject   = apnsErrPermanent
+		outage   = apnsErrTransient
+		locked   = pb.MacPresenceStatus_MAC_PRESENCE_STATUS_LOCKED
+		unlocked = pb.MacPresenceStatus_MAC_PRESENCE_STATUS_ONLINE_UNLOCKED
+	)
+	for _, tc := range []struct {
+		name                  string
+		mac, phone            apnsPushErrKind
+		presence              pb.MacPresenceStatus
+		oldPhone              bool
+		duringPush, afterPush string
+		undeliverable         bool
+		pushes                string
+	}{
+		{name: "upgrade delivers all pending requests once", mac: reject, oldPhone: true, afterPush: "upgrade", pushes: "mac+phone mac+phone mac+phone mac+phone"},
+		{name: "only alerted app outdated during push", mac: reject, duringPush: "old phone", undeliverable: true, pushes: "mac+phone mac+phone"},
+		{name: "current apps do not repeat failed alerts", mac: reject, phone: reject, afterPush: "poll", undeliverable: true, pushes: "mac+phone"},
+		{name: "replacement during rejection", mac: reject, phone: reject, duringPush: "replace", pushes: "mac+phone mac+replacement"},
+		{name: "old app replacement during rejection", mac: reject, phone: reject, oldPhone: true, duringPush: "replace", undeliverable: true, pushes: "mac+phone mac+replacement"},
+		{name: "old app already alerted", mac: reject, oldPhone: true, duringPush: "replace", undeliverable: true, pushes: "mac+phone"},
+		{name: "only alerted app outdated after push", mac: reject, afterPush: "old phone", undeliverable: true, pushes: "mac+phone mac+phone"},
+		{name: "current app also alerted", afterPush: "old phone", pushes: "mac+phone"},
+		{name: "retry current app only", oldPhone: true, mac: outage, pushes: "mac+phone mac"},
+		{name: "retry old app only", oldPhone: true, phone: outage, pushes: "mac+phone phone"},
+		{name: "report and retry old app outage", oldPhone: true, mac: reject, phone: outage, undeliverable: true, pushes: "mac+phone phone"},
+		{name: "locked Mac can show request", presence: locked, oldPhone: true, phone: reject, pushes: "phone"},
+		{name: "locked Mac disconnects", presence: locked, oldPhone: true, afterPush: "disconnect", pushes: "phone mac"},
+		{name: "locked Mac outdated", presence: locked, phone: reject, afterPush: "old Mac", undeliverable: true, pushes: "phone mac"},
+		{name: "poke fails", presence: unlocked, phone: reject, pushes: "mac+phone"},
+		{name: "poke and push fail", presence: unlocked, mac: reject, phone: reject, undeliverable: true, pushes: "mac+phone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, store, clk, notif, _, macID, mac, phoneID, phone, hostID, host, key := setupTestEnv(t)
+			ctx := t.Context()
+			srv.cfg.RequireSealedReader = true
+			current := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Header.Set("X-Agent-Access-Sealed-Requests", "1")
+				srv.Handler().ServeHTTP(w, r)
+			})
+			check := func(code, want int) {
+				t.Helper()
+				if code != want {
+					t.Fatalf("status %d, want %d", code, want)
+				}
+			}
+			update := func(id, bearer, token string, old bool) {
+				var handler http.Handler = current
+				if old {
+					handler = srv.Handler()
+				}
+				check(doProto(t, handler, "PUT", "/v1/devices/"+id+"/apns-token", bearer, &pb.UpdateAPNsTokenRequest{ApnsToken: token}, nil), 204)
+			}
+			update(macID, mac, "mac", false)
+			update(phoneID, phone, "phone", tc.oldPhone)
+			if tc.presence != 0 {
+				conn := &WSMacRecord{UserID: "user-1", DeviceID: macID, ConnID: "conn", Status: tc.presence, ExpiresAt: clk.Now().Add(time.Minute)}
+				if err := store.PutWSMac(ctx, conn); err != nil {
+					t.Fatal(err)
+				}
+				srv.LocalGateway().SetPostInterceptor(func(string, []byte, func([]byte) error) error { return errors.New("gateway unavailable") })
+			}
+
+			var pushes []string
+			outcomes := map[string]apnsPushErrKind{"mac": tc.mac, "phone": tc.phone}
+			notif.onPush = func(devs []*StoredDevice) (result MobilePushResult) {
+				var tokens []string
+				for _, d := range devs {
+					tokens = append(tokens, d.APNSToken)
+					result.record(d.ID, outcomes[d.APNSToken])
+					if outcomes[d.APNSToken] == outage {
+						delete(outcomes, d.APNSToken)
+					}
+				}
+				slices.Sort(tokens)
+				pushes = append(pushes, strings.Join(tokens, "+"))
+				if len(pushes) == 1 {
+					switch tc.duringPush {
+					case "old phone":
+						check(doProto(t, srv.Handler(), "GET", "/v1/requests", phone, nil, nil), 426)
+					case "replace":
+						update(phoneID, phone, "replacement", tc.oldPhone)
+					}
+				}
+				return result
+			}
+			ids := []string{testReqID(940)}
+			if tc.afterPush == "upgrade" {
+				ids = append(ids, testReqID(941))
+			}
+			for _, id := range ids {
+				req := &pb.CreateRequestRequest{Id: id, Payload: dummyEnvelope(t, key, id, hostID)}
+				check(doProto(t, srv.Handler(), "POST", "/v1/requests", host, req, nil), 201)
+			}
+			switch tc.afterPush {
+			case "disconnect":
+				srv.handleMacGone(ctx, "user-1", macID, "conn", clk.Now(), "")
+			case "upgrade", "poll":
+				for _, token := range []string{phone, phone, mac} {
+					check(doProto(t, current, "GET", "/v1/requests", token, nil, nil), 200)
+				}
+			case "old Mac":
+				check(doProto(t, srv.Handler(), "GET", "/v1/requests", mac, nil, nil), 426)
+			case "old phone":
+				check(doProto(t, srv.Handler(), "GET", "/v1/requests", phone, nil, nil), 426)
+			}
+			if tc.mac == outage || tc.phone == outage {
+				for range 2 {
+					clk.Advance(srv.cfg.APNsRetryBackoff)
+					srv.FireDueTimers(ctx)
+				}
+			}
+			for _, id := range ids {
+				var rec pb.AuthRequestRecord
+				check(doProto(t, srv.Handler(), "GET", "/v1/requests/"+id, host, nil, &rec), 200)
+				if rec.Undeliverable != tc.undeliverable {
+					t.Errorf("undeliverable=%v, want %v", rec.Undeliverable, tc.undeliverable)
+				}
+			}
+			if got := strings.Join(pushes, " "); got != tc.pushes {
+				t.Errorf("pushes %q, want %q", got, tc.pushes)
+			}
+		})
 	}
 }
 
