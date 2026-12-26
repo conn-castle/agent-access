@@ -3999,6 +3999,8 @@ func TestDeliveryAcrossAppVersions(t *testing.T) {
 		{"outdated app reports in while its alert is in flight", "reject:mac inflight-list-old:phone submit", true, "mac+phone mac+phone"},
 		{"current apps do not repeat failed alerts", "reject:mac reject:phone submit list-new:phone list-new:mac", true, "mac+phone"},
 		{"token replaced while the old one fails", "reject:mac reject:phone inflight-token:phone submit", false, "mac+phone mac+phone2"},
+		{"outdated app replaces its token while the old one fails", "list-old:phone reject:mac reject:phone inflight-token-old:phone submit", true, "mac+phone mac+phone2"},
+		{"outdated app replaces its token after accepting the alert", "list-old:phone reject:mac inflight-token-old:phone submit", true, "mac+phone"},
 		{"alert reached only an app later found outdated", "reject:mac submit list-old:phone", true, "mac+phone mac+phone"},
 		{"alert also reached a current app", "submit list-old:phone", false, "mac+phone"},
 		{"current app outage alerts outdated app once", "list-old:phone outage:mac submit accept:mac retry retry", false, "mac+phone mac"},
@@ -4026,11 +4028,11 @@ func TestDeliveryAcrossAppVersions(t *testing.T) {
 					t.Fatalf("%s %s status %d, want %d", method, path, code, want)
 				}
 			}
-			putToken := func(device, token string) {
-				call(device, "PUT", "/v1/devices/"+ids[device]+"/apns-token", "1", &pb.UpdateAPNsTokenRequest{ApnsToken: token}, 204)
+			putToken := func(device, token, sealed string) {
+				call(device, "PUT", "/v1/devices/"+ids[device]+"/apns-token", sealed, &pb.UpdateAPNsTokenRequest{ApnsToken: token}, 204)
 			}
-			putToken("mac", "mac")
-			putToken("phone", "phone")
+			putToken("mac", "mac", "1")
+			putToken("phone", "phone", "1")
 
 			var pushes, requests []string
 			var inflight string
@@ -4072,7 +4074,9 @@ func TestDeliveryAcrossAppVersions(t *testing.T) {
 				case "list-new":
 					call(arg, "GET", "/v1/requests", "1", nil, 200)
 				case "token":
-					putToken(arg, arg+"2")
+					putToken(arg, arg+"2", "1")
+				case "token-old":
+					putToken(arg, arg+"2", "")
 				case "submit":
 					id := testReqID(940 + len(requests))
 					requests = append(requests, id)

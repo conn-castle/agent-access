@@ -133,8 +133,10 @@ func (s *Server) restartIfDevicesChanged(ctx context.Context, meta *RequestMeta)
 	}
 	overturned := !anyCurrentReader(devs, meta.AlertedDevices)
 	if meta.Record.Undeliverable {
+		// An untried token overturns it, as does an alerted app that was since updated.
 		overturned = slices.ContainsFunc(apnsTargets(devs, nil), func(d *StoredDevice) bool {
-			return !d.OutdatedReader && !slices.Contains(meta.RejectedPushes, apnsPushID(d))
+			alerted := d.OutdatedReader && slices.Contains(meta.AlertedDevices, d.ID)
+			return !alerted && !slices.Contains(meta.RejectedPushes, apnsPushID(d))
 		})
 	}
 	if !overturned {

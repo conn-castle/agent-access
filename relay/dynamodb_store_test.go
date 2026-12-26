@@ -1459,11 +1459,12 @@ func TestDynamoDBStoreRequestStateMachineExpiryAndConcurrency(t *testing.T) {
 }
 
 func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
-	store, _ := newTestDDBStore(t)
+	store, db := newTestDDBStore(t)
 	clk := newFakeClock(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	cfg := DefaultConfig()
 	cfg.EnableDevAuth = true
-	srv := NewServer(store, clk, &recordingNotifier{}, nil, cfg)
+	notif := &recordingNotifier{}
+	srv := NewServer(store, clk, notif, nil, cfg)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1490,6 +1491,21 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 		Payload: dummyEnvelope(t, hostKey, reqE2EID, "host-ddb"),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create request status %d", code)
+	}
+
+	// A request that an earlier relay escalated without any push target has no
+	// outcome attributes. It must still reach an app that registers after the upgrade.
+	row := db.items[memCompositeKey(requestPK(reqE2EID), metaSK())]
+	for _, attr := range []string{"undeliverable", "alerted_devices", "rejected_pushes"} {
+		delete(row, attr)
+	}
+	for range 2 {
+		if code := doProto(t, srv.Handler(), http.MethodPut, "/v1/devices/"+authResp.Device.Id+"/apns-token", authResp.DeviceToken, &pb.UpdateAPNsTokenRequest{ApnsToken: "mac"}, nil); code != http.StatusNoContent {
+			t.Fatalf("update token status %d", code)
+		}
+		if pushes, _ := notif.counts(); pushes != 1 {
+			t.Fatalf("expected the earlier request to be delivered once, got %d pushes", pushes)
+		}
 	}
 
 	var listResp pb.ListRequestsResponse

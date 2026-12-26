@@ -3827,7 +3827,9 @@ func (s *DynamoDBStore) RestartRequestDelivery(ctx context.Context, observed *Re
 	}
 	unchanged := "undeliverable = :true"
 	if !observed.Record.Undeliverable {
-		unchanged = "undeliverable = :false AND mobile_escalated = :true AND alerted_devices = :alerted"
+		// Requests escalated by an earlier relay version have neither outcome attribute.
+		unchanged = "mobile_escalated = :true AND (attribute_not_exists(undeliverable) OR undeliverable = :false)" +
+			" AND (attribute_not_exists(alerted_devices) OR alerted_devices = :alerted)"
 		values[":alerted"] = stringListAV(observed.AlertedDevices)
 	}
 	return s.updatePendingDelivery(ctx, observed.Record.Id,
