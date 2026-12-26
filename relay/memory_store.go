@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -103,6 +104,8 @@ func cloneRequestMeta(m *RequestMeta) *RequestMeta {
 	cp := *m
 	cp.Record = cloneRecord(m.Record)
 	cp.HostNonce = bytes.Clone(m.HostNonce)
+	cp.AlertedDevices = slices.Clone(m.AlertedDevices)
+	cp.RejectedPushes = slices.Clone(m.RejectedPushes)
 	return &cp
 }
 
@@ -136,6 +139,8 @@ func resetDeliveryFields(m *RequestMeta) {
 	m.MobileEscalated = false
 	m.MacGraceUntil = 0
 	m.APNsRetryAt = 0
+	m.AlertedDevices = nil
+	m.RejectedPushes = nil
 	m.Record.Undeliverable = false
 }
 
@@ -1164,7 +1169,7 @@ func (s *MemoryStore) SnoozeRequest(_ context.Context, userID, requestID string,
 	if r.State != pb.RequestState_REQUEST_STATE_PENDING && r.State != pb.RequestState_REQUEST_STATE_SNOOZED {
 		return nil, false, ErrInvalidState
 	}
-	wasMobileEscalated := m.MobileEscalated
+	hadAlerts := m.alertsShown()
 	trigUnix := triggerAt.Unix()
 	if trigUnix >= r.ExpiresAt {
 		trigUnix = r.ExpiresAt
@@ -1180,7 +1185,7 @@ func (s *MemoryStore) SnoozeRequest(_ context.Context, userID, requestID string,
 	r.ActiveDeviceId = nil
 	m.AttemptLeaseUntil = 0
 	resetDeliveryFields(m)
-	return cloneRecord(r), wasMobileEscalated, nil
+	return cloneRecord(r), hadAlerts, nil
 }
 
 func (s *MemoryStore) ResumeSnoozedRequest(_ context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error) {
@@ -1443,36 +1448,29 @@ func (s *MemoryStore) ClearRequestMacGrace(_ context.Context, userID, requestID 
 	return true, nil
 }
 
-func (s *MemoryStore) MarkRequestMobileEscalated(_ context.Context, requestID string, undeliverable bool) (bool, error) {
+func (s *MemoryStore) SaveDeliveryAttempt(_ context.Context, meta *RequestMeta) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.requests[requestID]
+	m, ok := s.requests[meta.Record.Id]
 	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
 		return false, nil
 	}
-	m.MobileEscalated = true
-	m.APNsRetryAt = 0
-	m.Record.Undeliverable = undeliverable && !m.MacAcked
+	m.MobileEscalated = meta.MobileEscalated
+	m.APNsRetryAt = meta.APNsRetryAt
+	m.Record.Undeliverable = meta.Record.Undeliverable && !m.MacAcked
+	m.AlertedDevices = slices.Clone(meta.AlertedDevices)
+	m.RejectedPushes = slices.Clone(meta.RejectedPushes)
 	return true, nil
 }
 
-func (s *MemoryStore) SetRequestAPNsRetryAt(_ context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error) {
+func (s *MemoryStore) RestartRequestDelivery(_ context.Context, observed *RequestMeta) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.requests[requestID]
-	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MobileEscalated {
+	m, ok := s.requests[observed.Record.Id]
+	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MacAcked || m.Record.Undeliverable != observed.Record.Undeliverable {
 		return false, nil
 	}
-	m.APNsRetryAt = retryAt
-	m.Record.Undeliverable = undeliverable && !m.MacAcked
-	return true, nil
-}
-
-func (s *MemoryStore) RestartRequestDelivery(_ context.Context, requestID string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, ok := s.requests[requestID]
-	if !ok || m.Record.State != pb.RequestState_REQUEST_STATE_PENDING || m.MacAcked || (!m.MobileEscalated && !m.Record.Undeliverable) {
+	if !m.Record.Undeliverable && (!m.MobileEscalated || !slices.Equal(m.AlertedDevices, observed.AlertedDevices)) {
 		return false, nil
 	}
 	resetDeliveryFields(m)

@@ -257,13 +257,15 @@ type ddbRequestItem struct {
 	AppAttempt        uint32 `dynamodbav:"app_attempt,omitempty"`
 	AttemptLeaseUntil int64  `dynamodbav:"attempt_lease_until,omitempty"`
 
-	MacNotifiedAt   int64 `dynamodbav:"mac_notified_at,omitempty"`
-	MacAcked        bool  `dynamodbav:"mac_acked,omitempty"`
-	MobileEscalated bool  `dynamodbav:"mobile_escalated,omitempty"`
-	MacGraceUntil   int64 `dynamodbav:"mac_grace_until,omitempty"`
-	APNsRetryAt     int64 `dynamodbav:"apns_retry_at,omitempty"`
-	Undeliverable   bool  `dynamodbav:"undeliverable,omitempty"`
-	ScheduledFireAt int64 `dynamodbav:"scheduled_fire_at,omitempty"`
+	MacNotifiedAt   int64    `dynamodbav:"mac_notified_at,omitempty"`
+	MacAcked        bool     `dynamodbav:"mac_acked,omitempty"`
+	MobileEscalated bool     `dynamodbav:"mobile_escalated,omitempty"`
+	MacGraceUntil   int64    `dynamodbav:"mac_grace_until,omitempty"`
+	APNsRetryAt     int64    `dynamodbav:"apns_retry_at,omitempty"`
+	Undeliverable   bool     `dynamodbav:"undeliverable,omitempty"`
+	AlertedDevices  []string `dynamodbav:"alerted_devices,omitempty"`
+	RejectedPushes  []string `dynamodbav:"rejected_pushes,omitempty"`
+	ScheduledFireAt int64    `dynamodbav:"scheduled_fire_at,omitempty"`
 }
 
 type ddbWSConnItem struct {
@@ -546,6 +548,8 @@ func (item *ddbRequestItem) toRequestMeta() *RequestMeta {
 		MobileEscalated:   item.MobileEscalated,
 		MacGraceUntil:     item.MacGraceUntil,
 		APNsRetryAt:       item.APNsRetryAt,
+		AlertedDevices:    item.AlertedDevices,
+		RejectedPushes:    item.RejectedPushes,
 		ScheduledFireAt:   item.ScheduledFireAt,
 	}
 }
@@ -2968,8 +2972,9 @@ func (s *DynamoDBStore) TryAcquireReadyLock(ctx context.Context, userID, request
 }
 
 const (
-	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false"
-	releaseAttemptUpdate = resetPendingFields + " REMOVE active_device_id, attempt_lease_until"
+	// Ends with a REMOVE clause, so callers append only attributes to remove.
+	resetPendingFields   = "#state = :pending, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE alerted_devices, rejected_pushes"
+	releaseAttemptUpdate = resetPendingFields + ", active_device_id, attempt_lease_until"
 )
 
 func (s *DynamoDBStore) ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error) {
@@ -3145,7 +3150,7 @@ func (s *DynamoDBStore) SnoozeRequest(ctx context.Context, userID, requestID str
 		TableName: &s.tableName,
 		Key:       ddbKey(requestPK(requestID), metaSK()),
 		UpdateExpression: aws.String(
-			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE active_device_id, attempt_lease_until",
+			"SET #state = :snoozed, trigger_at = :trig, escalate_at = :esc, snooze_until = :trig, mac_notified_at = :zero, mac_acked = :false, mobile_escalated = :false, mac_grace_until = :zero, apns_retry_at = :zero, undeliverable = :false REMOVE alerted_devices, rejected_pushes, active_device_id, attempt_lease_until",
 		),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND user_id = :uid AND (#state = :pending OR #state = :snoozed) AND expires_at > :nowSec",
@@ -3177,7 +3182,7 @@ func (s *DynamoDBStore) SnoozeRequest(ctx context.Context, userID, requestID str
 		updated.EscalateAt = escUnix
 		updated.SnoozeUntil = &trigUnix
 		updated.ActiveDeviceId = nil
-		return updated, oldItem.MobileEscalated, nil
+		return updated, oldItem.toRequestMeta().alertsShown(), nil
 	}
 	if !isConditionFailed(err) {
 		return nil, false, err
@@ -3204,7 +3209,7 @@ func (s *DynamoDBStore) ResumeSnoozedRequest(ctx context.Context, requestID stri
 		TableName: &s.tableName,
 		Key:       ddbKey(requestPK(requestID), metaSK()),
 		UpdateExpression: aws.String(
-			"SET " + resetPendingFields + " REMOVE snooze_until",
+			"SET " + resetPendingFields + ", snooze_until",
 		),
 		ConditionExpression: aws.String(
 			"attribute_exists(pk) AND relay_mode = :serverlessMode AND #state = :snoozed AND trigger_at <= :nowSec AND expires_at > :nowSec",
@@ -3800,38 +3805,43 @@ func (s *DynamoDBStore) ClearRequestMacGrace(ctx context.Context, userID, reques
 		})
 }
 
-func (s *DynamoDBStore) MarkRequestMobileEscalated(ctx context.Context, requestID string, undeliverable bool) (bool, error) {
-	return s.updatePendingDelivery(ctx, requestID,
-		"SET mobile_escalated = :true, apns_retry_at = :zero, undeliverable = :undeliverable",
+func (s *DynamoDBStore) SaveDeliveryAttempt(ctx context.Context, meta *RequestMeta) (bool, error) {
+	return s.updatePendingDelivery(ctx, meta.Record.Id,
+		"SET mobile_escalated = :escalated, apns_retry_at = :retryAt, undeliverable = :undeliverable, alerted_devices = :alerted, rejected_pushes = :rejected",
 		notEscalated,
 		map[string]types.AttributeValue{
-			":true":          &types.AttributeValueMemberBOOL{Value: true},
+			":escalated":     &types.AttributeValueMemberBOOL{Value: meta.MobileEscalated},
+			":retryAt":       &types.AttributeValueMemberN{Value: strconv.FormatInt(meta.APNsRetryAt, 10)},
+			":undeliverable": &types.AttributeValueMemberBOOL{Value: meta.Record.Undeliverable},
+			":alerted":       stringListAV(meta.AlertedDevices),
+			":rejected":      stringListAV(meta.RejectedPushes),
 			":false":         &types.AttributeValueMemberBOOL{Value: false},
-			":zero":          &types.AttributeValueMemberN{Value: "0"},
-			":undeliverable": &types.AttributeValueMemberBOOL{Value: undeliverable},
 		})
 }
 
-func (s *DynamoDBStore) SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error) {
-	return s.updatePendingDelivery(ctx, requestID,
-		"SET apns_retry_at = :retryAt, undeliverable = :undeliverable",
-		notEscalated,
-		map[string]types.AttributeValue{
-			":retryAt":       &types.AttributeValueMemberN{Value: strconv.FormatInt(retryAt, 10)},
-			":false":         &types.AttributeValueMemberBOOL{Value: false},
-			":undeliverable": &types.AttributeValueMemberBOOL{Value: undeliverable},
-		})
-}
-
-func (s *DynamoDBStore) RestartRequestDelivery(ctx context.Context, requestID string) (bool, error) {
-	return s.updatePendingDelivery(ctx, requestID,
+func (s *DynamoDBStore) RestartRequestDelivery(ctx context.Context, observed *RequestMeta) (bool, error) {
+	values := map[string]types.AttributeValue{
+		":true":  &types.AttributeValueMemberBOOL{Value: true},
+		":false": &types.AttributeValueMemberBOOL{Value: false},
+		":zero":  &types.AttributeValueMemberN{Value: "0"},
+	}
+	unchanged := "undeliverable = :true"
+	if !observed.Record.Undeliverable {
+		unchanged = "undeliverable = :false AND mobile_escalated = :true AND alerted_devices = :alerted"
+		values[":alerted"] = stringListAV(observed.AlertedDevices)
+	}
+	return s.updatePendingDelivery(ctx, observed.Record.Id,
 		"SET "+resetPendingFields,
-		"(mobile_escalated = :true OR undeliverable = :true) AND (attribute_not_exists(mac_acked) OR mac_acked = :false)",
-		map[string]types.AttributeValue{
-			":true":  &types.AttributeValueMemberBOOL{Value: true},
-			":false": &types.AttributeValueMemberBOOL{Value: false},
-			":zero":  &types.AttributeValueMemberN{Value: "0"},
-		})
+		unchanged+" AND (attribute_not_exists(mac_acked) OR mac_acked = :false)",
+		values)
+}
+
+func stringListAV(values []string) types.AttributeValue {
+	list := make([]types.AttributeValue, 0, len(values))
+	for _, v := range values {
+		list = append(list, &types.AttributeValueMemberS{Value: v})
+	}
+	return &types.AttributeValueMemberL{Value: list}
 }
 
 func (s *DynamoDBStore) UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error {

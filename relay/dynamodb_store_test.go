@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -827,6 +828,10 @@ func compareAV(lhs types.AttributeValue, op string, rhs types.AttributeValue) (b
 			return lv.Value == rv.Value, nil
 		case "<>":
 			return lv.Value != rv.Value, nil
+		}
+	case *types.AttributeValueMemberL:
+		if op == "=" {
+			return reflect.DeepEqual(lhs, rhs), nil
 		}
 	}
 	return false, fmt.Errorf("unsupported comparison %T %s %T", lhs, op, rhs)
@@ -1817,8 +1822,8 @@ func TestDynamoDBStoreServerlessIsolatesLegacyECSRequestRows(t *testing.T) {
 	if ok, err := store.SetRequestMacGrace(ctx, "user-1", legacyReqID, now.Add(45*time.Second).Unix(), now.Unix()); err != nil || ok {
 		t.Fatalf("SetRequestMacGrace legacy: ok=%v err=%v", ok, err)
 	}
-	if ok, err := store.MarkRequestMobileEscalated(ctx, legacyReqID, true); err != nil || ok {
-		t.Fatalf("MarkRequestMobileEscalated legacy: ok=%v err=%v", ok, err)
+	if ok, err := store.SaveDeliveryAttempt(ctx, &RequestMeta{Record: &pb.AuthRequestRecord{Id: legacyReqID}, MobileEscalated: true}); err != nil || ok {
+		t.Fatalf("SaveDeliveryAttempt legacy: ok=%v err=%v", ok, err)
 	}
 
 	// Confirm the legacy row in DynamoDB remained completely unmodified (still PENDING, no bindings).

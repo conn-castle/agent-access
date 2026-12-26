@@ -70,9 +70,16 @@ type RequestMeta struct {
 	MacNotifiedAt   int64 // unix seconds; 0 = not notified
 	MacAcked        bool
 	MobileEscalated bool
-	MacGraceUntil   int64 // unix seconds; 0 = none
-	APNsRetryAt     int64 // unix seconds; 0 = none
-	ScheduledFireAt int64 // unix seconds; 0 = none
+	MacGraceUntil   int64    // unix seconds; 0 = none
+	APNsRetryAt     int64    // unix seconds; 0 = none
+	AlertedDevices  []string // Devices that accepted an APNs alert in this delivery cycle.
+	RejectedPushes  []string // apnsPushID of each permanently failed alert in this delivery cycle.
+	ScheduledFireAt int64    // unix seconds; 0 = none
+}
+
+// alertsShown reports whether devices may be showing alerts that need clearing.
+func (m *RequestMeta) alertsShown() bool {
+	return m.MobileEscalated || len(m.AlertedDevices) > 0
 }
 
 // BindHostResult reports the atomic outcome of HostSessionJoin.
@@ -240,11 +247,14 @@ type Store interface {
 	MarkRequestMacAcked(ctx context.Context, userID, requestID string) (bool, error)
 	SetRequestMacGrace(ctx context.Context, userID, requestID string, graceUntil, nowSec int64) (bool, error)
 	ClearRequestMacGrace(ctx context.Context, userID, requestID string) (bool, error)
-	// A Mac ack always wins over undeliverable: the human has already seen the request.
-	MarkRequestMobileEscalated(ctx context.Context, requestID string, undeliverable bool) (bool, error)
-	SetRequestAPNsRetryAt(ctx context.Context, requestID string, retryAt int64, undeliverable bool) (bool, error)
-	// RestartRequestDelivery resets a finished or undeliverable delivery cycle that no Mac has acked.
-	RestartRequestDelivery(ctx context.Context, requestID string) (bool, error)
+	// SaveDeliveryAttempt stores meta's push outcome: MobileEscalated, APNsRetryAt,
+	// Undeliverable, AlertedDevices, and RejectedPushes. It reports false if the
+	// delivery cycle already finished. A Mac ack always wins over undeliverable:
+	// the human has already seen the request.
+	SaveDeliveryAttempt(ctx context.Context, meta *RequestMeta) (bool, error)
+	// RestartRequestDelivery resets an undeliverable request, or a delivered one
+	// whose alerted devices are still the observed ones, unless a Mac acked it.
+	RestartRequestDelivery(ctx context.Context, observed *RequestMeta) (bool, error)
 	UpdateRequestScheduledFireAt(ctx context.Context, requestID string, fireAt, evalTime int64) error
 
 	// WebSocket connection, parked Mac presence, and shared APNs JWT cache.

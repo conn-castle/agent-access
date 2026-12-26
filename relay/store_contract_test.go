@@ -598,13 +598,24 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				t.Fatalf("undeliverable: rec=%+v want=%v err=%v", rec, want, err)
 			}
 		}
-		if ok, err := store.MarkRequestMobileEscalated(ctx, reqID, true); err != nil || !ok {
-			t.Fatalf("MarkRequestMobileEscalated: ok=%v err=%v", ok, err)
+		save := func(escalated, undeliverable bool, alerted ...string) {
+			t.Helper()
+			meta := &RequestMeta{Record: &pb.AuthRequestRecord{Id: reqID, Undeliverable: undeliverable}, MobileEscalated: escalated, AlertedDevices: alerted, RejectedPushes: []string{"bad"}}
+			if ok, err := store.SaveDeliveryAttempt(ctx, meta); err != nil || !ok {
+				t.Fatalf("SaveDeliveryAttempt: ok=%v err=%v", ok, err)
+			}
 		}
+		restart := func(want, observedUndeliverable bool, observedAlerted ...string) {
+			t.Helper()
+			observed := &RequestMeta{Record: &pb.AuthRequestRecord{Id: reqID, Undeliverable: observedUndeliverable}, AlertedDevices: observedAlerted}
+			if ok, err := store.RestartRequestDelivery(ctx, observed); err != nil || ok != want {
+				t.Fatalf("RestartRequestDelivery: ok=%v want=%v err=%v", ok, want, err)
+			}
+		}
+		save(true, true)
 		undeliverable(false) // Already shown on a Mac, so a new push token must not restart it.
-		if ok, err := store.RestartRequestDelivery(ctx, reqID); err != nil || ok {
-			t.Fatalf("RestartRequestDelivery acked: ok=%v err=%v", ok, err)
-		}
+		restart(false, true)
+		restart(false, false)
 		snoozed, wasEsc, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now)
 		if err != nil || !wasEsc || snoozed.State != pb.RequestState_REQUEST_STATE_SNOOZED {
 			t.Fatalf("SnoozeRequest: rec=%+v wasEsc=%v err=%v", snoozed, wasEsc, err)
@@ -614,15 +625,28 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if _, err := store.ResumeSnoozedRequest(ctx, reqID, now.Add(5*time.Minute)); err != nil {
 			t.Fatalf("ResumeSnoozedRequest: %v", err)
 		}
-		if ok, err := store.SetRequestAPNsRetryAt(ctx, reqID, now.Unix(), true); err != nil || !ok {
-			t.Fatalf("SetRequestAPNsRetryAt: ok=%v err=%v", ok, err)
-		}
+		save(false, true, "old")
 		undeliverable(true)
-		for _, want := range []bool{true, false} {
-			if ok, err := store.RestartRequestDelivery(ctx, reqID); err != nil || ok != want {
-				t.Fatalf("RestartRequestDelivery: ok=%v want=%v err=%v", ok, want, err)
-			}
-			undeliverable(false)
+		restart(true, true)
+		undeliverable(false)
+		restart(false, true)
+
+		// A delivered request only restarts for a caller that saw which devices were alerted.
+		save(true, false, "new")
+		restart(false, true)
+		restart(false, false, "old")
+		restart(true, false, "new")
+		if meta, err := store.GetRequestMeta(ctx, reqID); err != nil || meta.MobileEscalated || len(meta.AlertedDevices)+len(meta.RejectedPushes) != 0 {
+			t.Fatalf("expected a fresh delivery cycle, got %+v err=%v", meta, err)
+		}
+
+		// Alerts already shown by an unfinished cycle must be cleared on snooze too.
+		save(false, false, "new")
+		if _, hadAlerts, err := store.SnoozeRequest(ctx, "user-sl", reqID, now.Add(5*time.Minute), now.Add(10*time.Minute), now); err != nil || !hadAlerts {
+			t.Fatalf("SnoozeRequest: hadAlerts=%v err=%v", hadAlerts, err)
+		}
+		if _, err := store.ResumeSnoozedRequest(ctx, reqID, now.Add(5*time.Minute)); err != nil {
+			t.Fatalf("ResumeSnoozedRequest: %v", err)
 		}
 
 		// Complete attempt 3 preserves host_conn_id/app_conn_id/app_attempt; stale UnbindAppSession(app-2, 2) cannot touch attempt 3;

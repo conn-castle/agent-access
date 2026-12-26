@@ -462,15 +462,18 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 			s.writeError(w, http.StatusUnauthorized, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "invalid or revoked token")
 			return
 		}
-		if principal.Kind != PrincipalHost && strings.HasPrefix(r.URL.Path, "/v1/requests") && s.isOutdatedReader(r) {
+		if principal.Kind != PrincipalHost && strings.HasPrefix(r.URL.Path, "/v1/requests") {
+			outdated := s.isOutdatedReader(r)
 			if principal.Kind == PrincipalDevice {
-				if err := s.recordReader(r.Context(), principal.UserID, principal.DeviceID, true); err != nil {
-					s.logger.Warn("failed recording outdated app", slog.String("device_id", principal.DeviceID), slog.String("error", err.Error()))
+				if err := s.recordReader(r.Context(), principal.UserID, principal.DeviceID, outdated, false); err != nil {
+					s.logger.Warn("failed recording app version support", slog.String("device_id", principal.DeviceID), slog.String("error", err.Error()))
 				}
 			}
-			s.writeError(w, http.StatusUpgradeRequired, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST,
-				"Update Agent Access from the App Store or TestFlight on this device to open requests. Keep your existing pairing.")
-			return
+			if outdated {
+				s.writeError(w, http.StatusUpgradeRequired, pb.ErrorCode_ERROR_CODE_INVALID_REQUEST,
+					"Update Agent Access from the App Store or TestFlight on this device to open requests. Keep your existing pairing.")
+				return
+			}
 		}
 		next(w, r, principal)
 	}
@@ -638,7 +641,7 @@ func (s *Server) disconnectAndClearUser(ctx context.Context, userID string, macs
 			_ = s.postSocketFrame(ctx, m.AppConnID, closed)
 			_ = s.gateway.DeleteConnection(ctx, m.AppConnID)
 		}
-		if m.MobileEscalated && len(targets) > 0 && s.notifier != nil {
+		if m.alertsShown() && len(targets) > 0 && s.notifier != nil {
 			s.notifier.ClearNotifications(ctx, userID, m.Record.Id, targets)
 		}
 	}
@@ -768,7 +771,7 @@ func (s *Server) handleUpdateAPNsToken(w http.ResponseWriter, r *http.Request, p
 		s.writeStoreError(w, err)
 		return
 	}
-	if err := s.recordReader(r.Context(), principal.UserID, deviceID, s.isOutdatedReader(r)); err != nil {
+	if err := s.recordReader(r.Context(), principal.UserID, deviceID, s.isOutdatedReader(r), true); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
@@ -1216,7 +1219,7 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, pr
 	)
 	if dev.APNSToken != "" {
 		// The device exists and its token is only returned here, so never fail the registration.
-		if err := s.recordReader(r.Context(), principal.UserID, devID, s.isOutdatedReader(r)); err != nil {
+		if err := s.recordReader(r.Context(), principal.UserID, devID, s.isOutdatedReader(r), true); err != nil {
 			s.logger.Warn("failed restarting delivery for new device", slog.String("device_id", devID), slog.String("error", err.Error()))
 		}
 	}
@@ -1616,7 +1619,7 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 	triggerAt := now.Add(time.Duration(req.DurationSeconds) * time.Second)
 	escalateAt := triggerAt.Add(s.cfg.EscalateDelay)
 
-	rec, wasMobileEscalated, err := s.store.SnoozeRequest(r.Context(), principal.UserID, reqID, triggerAt, escalateAt, now)
+	rec, hadAlerts, err := s.store.SnoozeRequest(r.Context(), principal.UserID, reqID, triggerAt, escalateAt, now)
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
 			s.NotifyRequestTerminal(r.Context(), reqID, true)
@@ -1628,7 +1631,7 @@ func (s *Server) handleSnoozeRequest(w http.ResponseWriter, r *http.Request, pri
 		slog.String("request_id", reqID),
 		slog.Int64("trigger_at", rec.TriggerAt),
 	)
-	if wasMobileEscalated {
+	if hadAlerts {
 		s.clearMobileNotifications(r.Context(), rec.UserId, reqID)
 	}
 	s.pokeMacs(r.Context(), rec.UserId, now, reqID)
