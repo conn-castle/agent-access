@@ -296,6 +296,12 @@ private actor RecordedLoopbackRequests {
     v4Forwarder.stop()
     #expect(!v4Forwarder.isListening)
 
+    // stop() returns before the port is free; the next bind on it must wait rather than collide.
+    let replacement = LoopbackForwarder(target: v4Forwarder.target, context: context)
+    try await replacement.start()
+    #expect(replacement.isListening)
+    replacement.stop()
+
     // 2. [::1] binds IPv6 only.
     let v6Port = try await findFreeLoopbackPort()
     let v6Forwarder = LoopbackForwarder(

@@ -166,7 +166,8 @@ private final class TestSubscriptionController: SubscriptionControlling, @unchec
     func manageSubscriptions() async throws {}
 }
 
-@Suite("iOS App Tests")
+// Serialized because several tests present Safari in the app's only window.
+@Suite("iOS App Tests", .serialized)
 struct iOSAppTests {
     @Test
     func extractLoopbackTargetFromCapturedURL() throws {
@@ -628,37 +629,44 @@ struct iOSAppTests {
         controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false)
     }
 
-    /// Every step runs while UIKit is still animating the previous one. A queued or dropped presentation
-    /// leaves the visible browser different from the one the controller tracks.
+    /// Every step runs while UIKit is still animating the previous one, and every session reuses the same
+    /// two ports. A queued or dropped presentation leaves the visible browser different from the one the
+    /// controller tracks; a listener that outlives its session blocks the next bind.
     @Test
     @MainActor
     func safariReopenedMidTransitionKeepsOnlyTheCurrentSession() async throws {
         let controller = SafariAuthController()
-        let recorded = RecordedForwardRequests()
         let url = URL(string: "https://auth.example.com/authorize?request_uri=urn:example")!
-        func makeContext(_ targets: [LoopbackTarget] = []) -> LoopbackForwardContext {
-            LoopbackForwardContext(
-                requestID: "req", attempt: 1, sessionInstanceID: UUID(), hostID: "host-1",
-                isLocalMacHost: false, discoveredLoopbackTargets: targets
+        let ports = [try await findAvailableLoopbackPort(), try await findAvailableLoopbackPort()]
+        func makeContext() -> LoopbackForwardContext {
+            let sessionID = UUID()
+            return LoopbackForwardContext(
+                requestID: "req", attempt: 1, sessionInstanceID: sessionID, hostID: "host-1", isLocalMacHost: false,
+                discoveredLoopbackTargets: ports.map { LoopbackTarget(port: $0, expectedPath: nil, host: "127.0.0.1") }
             ) { req in
-                await recorded.append(req)
                 var resp = Agentaccess_V1_LoopbackHTTPResponse()
                 resp.correlationID = req.correlationID
                 resp.statusCode = 200
+                resp.body = Data(sessionID.uuidString.utf8)
                 return resp
             }
         }
-        /// Opens a session on its own port and checks that its browser is the visible one.
-        func open() async throws -> LoopbackForwarder {
-            let target = LoopbackTarget(port: try await findAvailableLoopbackPort(), expectedPath: nil, host: "127.0.0.1")
-            try await controller.openCapturedURL(url, context: makeContext([target]))
+        /// Opens a session and checks that it owns both the visible browser and every callback port.
+        func open() async throws {
+            let context = makeContext()
+            try await controller.openCapturedURL(url, context: context)
             let visible = UIApplication.shared.connectedScenes
                 .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController?.presentedViewController }.first
             #expect(try #require(visible) === controller.presentedSafariController)
-            return try #require(controller.activeForwarder)
+            for port in ports {
+                let reply = try await sendRawTCPHTTPRequest(
+                    host: .ipv4(.loopback), port: port, request: "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                )
+                #expect(String(decoding: reply, as: UTF8.self).hasSuffix(context.sessionInstanceID.uuidString))
+            }
         }
 
-        var current = try await open()
+        try await open()
         let interruptions: [@MainActor () async throws -> Void] = [
             { controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false) },
             { controller.syncActiveSession(sessionInstanceID: UUID(), isCompleted: false) },
@@ -666,25 +674,18 @@ struct iOSAppTests {
             {},
         ]
         for interrupt in interruptions {
-            let previous = current
             try await interrupt()
-            current = try await open()
-            #expect(!previous.isListening)
+            try await open()
         }
 
-        // A session change must also cancel an open that is still waiting for the screen.
+        // A session change cancels an open that is still replacing its predecessor, and the next open must
+        // not bind until that predecessor has released its ports.
+        let replaced = try #require(controller.activeForwarder)
         let superseded = Task { try await controller.openCapturedURL(url, context: makeContext()) }
-        while current.isListening { await Task.yield() }
+        while replaced.isListening { await Task.yield() }
         controller.syncActiveSession(sessionInstanceID: UUID(), isCompleted: false)
+        try await open()
         await #expect(throws: CancellationError.self) { try await superseded.value }
-
-        current = try await open()
-        let port = current.target.port
-        let reply = try await sendRawTCPHTTPRequest(
-            host: .ipv4(.loopback), port: port, request: "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
-        )
-        #expect(String(decoding: reply, as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
-        #expect(await recorded.requests.map(\.port) == [UInt32(port)])
         controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false)
     }
 
