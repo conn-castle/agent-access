@@ -166,7 +166,8 @@ private final class TestSubscriptionController: SubscriptionControlling, @unchec
     func manageSubscriptions() async throws {}
 }
 
-@Suite("iOS App Tests")
+// Serialized because several tests present Safari in the app's only window.
+@Suite("iOS App Tests", .serialized)
 struct iOSAppTests {
     @Test
     func extractLoopbackTargetFromCapturedURL() throws {
@@ -570,6 +571,7 @@ struct iOSAppTests {
         ) { _ in Agentaccess_V1_LoopbackHTTPResponse() }
         let url4 = URL(string: "https://auth.example.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A\(port4)%2Fcb")!
         try await controller.openCapturedURL(url4, context: ctx4)
+        #expect(controller.presentedSafariController?.presentingViewController != nil)
         let fourthForwarder = try #require(controller.activeForwarder)
         #expect(fourthForwarder.isListening)
         try await controller.clearBrowserSession()
@@ -582,11 +584,11 @@ struct iOSAppTests {
         let parTarget = LoopbackTarget(port: parPort, expectedPath: nil, host: "127.0.0.1")
         let parSessionID = UUID()
         let parRecorded = RecordedForwardRequests()
-        func makeParContext(targets: [LoopbackTarget]) -> LoopbackForwardContext {
+        func makeParContext(targets: [LoopbackTarget], sessionID: UUID = parSessionID) -> LoopbackForwardContext {
             LoopbackForwardContext(
                 requestID: "req-par",
                 attempt: 1,
-                sessionInstanceID: parSessionID,
+                sessionInstanceID: sessionID,
                 hostID: "host-1",
                 isLocalMacHost: false,
                 discoveredLoopbackTargets: targets
@@ -595,7 +597,7 @@ struct iOSAppTests {
                 var resp = Agentaccess_V1_LoopbackHTTPResponse()
                 resp.correlationID = req.correlationID
                 resp.statusCode = 200
-                resp.body = Data("IOS PAR OK".utf8)
+                resp.body = Data(sessionID.uuidString.utf8)
                 return resp
             }
         }
@@ -625,6 +627,43 @@ struct iOSAppTests {
         let rebindProbe = LoopbackForwarder(target: parTarget, context: makeParContext(targets: [parTarget]))
         try await rebindProbe.start()
         await rebindProbe.stopAndWait()
+
+        // Replace Safari mid-transition, reusing both ports. Each callback must reach the new session.
+        let targets = [firstForwarder.target, secondForwarder.target]
+        func reopen() async throws {
+            let context = makeParContext(targets: targets, sessionID: UUID())
+            try await controller.openCapturedURL(parURL, context: context)
+            let visible = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController?.presentedViewController }.first
+            #expect(try #require(visible) === controller.presentedSafariController)
+            for target in targets {
+                let port = target.port
+                let reply = try await sendRawTCPHTTPRequest(
+                    host: .ipv4(.loopback), port: port, request: "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                )
+                #expect(String(decoding: reply, as: UTF8.self).hasSuffix(context.sessionInstanceID.uuidString))
+            }
+        }
+
+        try await reopen()
+        controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false)
+        try await reopen()
+        controller.syncActiveSession(sessionInstanceID: UUID(), isCompleted: false)
+        try await reopen()
+        try await controller.clearBrowserSession()
+        try await reopen()
+        try await reopen()
+
+        // The queued main-actor task interrupts the open at its first suspension.
+        let replacement = Task {
+            controller.syncActiveSession(sessionInstanceID: UUID(), isCompleted: false)
+            try await reopen()
+        }
+        do {
+            try await controller.openCapturedURL(parURL, context: makeParContext(targets: targets))
+            Issue.record("Superseded Safari open succeeded")
+        } catch is CancellationError {}
+        try await replacement.value
         controller.syncActiveSession(sessionInstanceID: nil, isCompleted: false)
     }
 
