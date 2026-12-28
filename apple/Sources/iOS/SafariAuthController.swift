@@ -246,6 +246,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
             for forwarder in activeForwarders {
                 try await forwarder.rebindIfNeeded()
             }
+            guard forwarderGeneration == expectedGeneration else { return }
             lastForwarderError = nil
         } catch is CancellationError {
             return

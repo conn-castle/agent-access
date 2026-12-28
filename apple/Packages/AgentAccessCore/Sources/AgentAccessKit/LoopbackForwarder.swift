@@ -166,12 +166,14 @@ public final class LoopbackForwarder: @unchecked Sendable {
             needsRebindOnForeground = false
             generation &+= 1
             defer {
-                listeners.removeAll()
                 activeConnections.removeAll()
                 connectionTimeouts.removeAll()
                 completedConnections.removeAll()
             }
-            return (generation, listeners, Array(activeConnections.values), Array(connectionTimeouts.values))
+            return (
+                generation, takeListenersToClose(),
+                Array(activeConnections.values), Array(connectionTimeouts.values)
+            )
         }
         for timeout in oldTimeouts {
             timeout.cancel()
@@ -185,10 +187,19 @@ public final class LoopbackForwarder: @unchecked Sendable {
         return (newGeneration, oldListeners.count, oldConnections.count)
     }
 
-    /// Cancels a started listener and tracks it until its port is free. Its existing state handler still
-    /// runs so that a `start()` waiting on the listener fails instead of hanging.
+    /// Call with `lock` held, then `close` each result. Counting them as closing before the lock is released
+    /// means a concurrent `stop()` that finds no listeners still leaves the next bind waiting for them.
+    private func takeListenersToClose() -> [NWListener] {
+        for _ in listeners {
+            Self.closingListeners.enter()
+        }
+        defer { listeners.removeAll() }
+        return listeners
+    }
+
+    /// Cancels a listener from `takeListenersToClose` and reports when its port is free. Its existing state
+    /// handler still runs so that a `start()` waiting on the listener fails instead of hanging.
     private func close(_ listener: NWListener) {
-        Self.closingListeners.enter()
         queue.async {
             switch listener.state {
             case .cancelled, .failed:
@@ -367,10 +378,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
             // Cancel any partial binds immediately before surfacing the failure; a concurrent stop() already did.
             let partialListeners = lock.withLock { () -> [NWListener] in
                 guard generation == activeGeneration else { return [] }
-                isStarted = preserveRetryOnFailure
-                needsRebindOnForeground = preserveRetryOnFailure
-                defer { listeners.removeAll() }
-                return listeners
+                isStarted = preserveRetryOnFailure && !isStopped
+                needsRebindOnForeground = isStarted
+                return takeListenersToClose()
             }
             for listener in partialListeners {
                 close(listener)
