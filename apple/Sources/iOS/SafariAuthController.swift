@@ -13,7 +13,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     public private(set) var lastOpenedURL: URL?
     public private(set) var lastForwarderError: String?
 
-    private weak var presentedSafariController: SFSafariViewController?
+    private(set) weak var presentedSafariController: SFSafariViewController?
     private var activeOpenedSession: (sessionInstanceID: UUID, url: URL)?
     private var startingForwarders: [LoopbackForwarder] = []
     private var forwarderGeneration: UInt64 = 0
@@ -70,18 +70,23 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     }
 
     public func openCapturedURL(_ url: URL, context: LoopbackForwardContext) async throws {
-        let expectedGeneration = await stopForwardingAndWait(clearOpenedSession: true)
-        guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        lastForwarderError = nil
+        // Claim the session before suspending so a session change or late dismissal of the old browser
+        // acts on the right one.
+        dismissPresentedSafari(reason: "replaced", animated: false)
+        activeOpenedSession = (sessionInstanceID: context.sessionInstanceID, url: url)
+        let expectedGeneration = await stopForwardingAndWait()
 
-        if !context.isLocalMacHost {
-            let targets = LoopbackForwarder.resolveTargets(
-                for: url,
-                discoveredTargets: context.discoveredLoopbackTargets
-            )
-            do {
+        do {
+            guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            lastForwarderError = nil
+
+            if !context.isLocalMacHost {
+                let targets = LoopbackForwarder.resolveTargets(
+                    for: url,
+                    discoveredTargets: context.discoveredLoopbackTargets
+                )
                 for target in targets {
                     let forwarder = LoopbackForwarder(target: target, context: context)
                     startingForwarders.append(forwarder)
@@ -93,27 +98,19 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
                 }
                 activeForwarders = startingForwarders
                 startingForwarders.removeAll()
-            } catch {
-                guard forwarderGeneration == expectedGeneration else { throw CancellationError() }
-                stopForwarding()
-                if !(error is CancellationError) {
-                    lastForwarderError = error.localizedDescription
-                }
-                throw error
             }
-        }
 
-        lastOpenedURL = url
-        do {
             try await presentSafariViewController(url: url, expectedGeneration: expectedGeneration)
+            lastOpenedURL = url
         } catch {
-            if forwarderGeneration == expectedGeneration {
-                stopForwarding()
+            guard forwarderGeneration == expectedGeneration else { throw CancellationError() }
+            activeOpenedSession = nil
+            stopForwarding()
+            if !(error is CancellationError) {
+                lastForwarderError = error.localizedDescription
             }
             throw error
         }
-
-        activeOpenedSession = (sessionInstanceID: context.sessionInstanceID, url: url)
     }
 
     public func reconcileLoopbackListeners(context: LoopbackForwardContext) async throws {
@@ -124,7 +121,8 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         }
 
         if context.isLocalMacHost {
-            await stopForwardingAndWait(clearOpenedSession: true)
+            self.activeOpenedSession = nil
+            await stopForwardingAndWait()
             lastForwarderError = nil
             return
         }
@@ -134,7 +132,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
             discoveredTargets: context.discoveredLoopbackTargets
         )
         if desiredTargets.isEmpty {
-            await stopForwardingAndWait(clearOpenedSession: false)
+            await stopForwardingAndWait()
             lastForwarderError = nil
             return
         }
@@ -230,10 +228,7 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
             dismissPresentedSafari(reason: reason, animated: true)
             return
         }
-        let currentSessionID = activeOpenedSession?.sessionInstanceID
-            ?? activeForwarders.first?.sessionInstanceID
-            ?? startingForwarders.first?.sessionInstanceID
-        if let currentSessionID, currentSessionID != sessionInstanceID {
+        if let openedSession = activeOpenedSession, openedSession.sessionInstanceID != sessionInstanceID {
             activeOpenedSession = nil
             stopForwarding()
             dismissPresentedSafari(reason: "session_changed", animated: false)
@@ -294,12 +289,9 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
     }
 
     @discardableResult
-    private func stopForwardingAndWait(clearOpenedSession: Bool) async -> UInt64 {
+    private func stopForwardingAndWait() async -> UInt64 {
         forwarderGeneration &+= 1
         let expectedGeneration = forwarderGeneration
-        if clearOpenedSession {
-            activeOpenedSession = nil
-        }
         let toStop = startingForwarders + activeForwarders
         startingForwarders.removeAll()
         activeForwarders.removeAll()
@@ -309,34 +301,39 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         return expectedGeneration
     }
 
+    /// UIKit defers presentations and dismissals made during a transition and may drop them later, so
+    /// present only once the screen is idle and clear; the outcome is then known synchronously.
     private func presentSafariViewController(url: URL, expectedGeneration: UInt64) async throws {
-        if let existing = presentedSafariController {
-            presentedSafariController = nil
-            if existing.presentingViewController != nil {
+        while true {
+            guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            guard let presenter = Self.topViewController() else {
+                throw Self.presentationError
+            }
+            if let transition = presenter.transitionCoordinator {
                 await withCheckedContinuation { continuation in
-                    existing.dismiss(animated: false) {
-                        continuation.resume()
-                    }
+                    transition.animate(alongsideTransition: nil) { _ in continuation.resume() }
                 }
+            } else if let previousSafari = presenter.presentedViewController {
+                await withCheckedContinuation { continuation in
+                    previousSafari.dismiss(animated: false) { continuation.resume() }
+                }
+            } else {
+                return try presentNewSafariViewController(url: url, from: presenter)
             }
         }
-        guard forwarderGeneration == expectedGeneration, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        try presentNewSafariViewController(url: url)
     }
 
-    private func presentNewSafariViewController(url: URL) throws {
-        guard let presenter = Self.topViewController() else {
-            let err = NSError(
-                domain: "SafariAuthController",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Unable to open browser right now. Return to the app and try again."]
-            )
-            lastForwarderError = err.localizedDescription
-            throw err
-        }
+    private static var presentationError: NSError {
+        NSError(
+            domain: "SafariAuthController",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Unable to open browser right now. Return to the app and try again."]
+        )
+    }
 
+    private func presentNewSafariViewController(url: URL, from presenter: UIViewController) throws {
         let configuration = SFSafariViewController.Configuration()
         configuration.entersReaderIfAvailable = false
         configuration.barCollapsingEnabled = false
@@ -345,12 +342,15 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         safariVC.delegate = self
         safariVC.dismissButtonStyle = .done
         safariVC.modalPresentationStyle = .pageSheet
+        presenter.present(safariVC, animated: true)
+        guard safariVC.presentingViewController != nil else {
+            throw Self.presentationError
+        }
         presentedSafariController = safariVC
         presentationCount += 1
         DiagnosticLog.info("ios.safari", "safari_present", fields: [
             "has_forwarder": activeForwarders.isEmpty ? "false" : "true",
         ])
-        presenter.present(safariVC, animated: true)
     }
 
     private static func topViewController() -> UIViewController? {
