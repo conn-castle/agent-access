@@ -272,13 +272,10 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
 
     public func stopForwarding() {
         forwarderGeneration &+= 1
-        for forwarder in startingForwarders {
+        for forwarder in startingForwarders + activeForwarders {
             forwarder.stop()
         }
         startingForwarders.removeAll()
-        for forwarder in activeForwarders {
-            forwarder.stop()
-        }
         activeForwarders.removeAll()
     }
 
@@ -306,13 +303,11 @@ public final class SafariAuthController: NSObject, LoopbackSessionHandling {
         }
     }
 
-    private static var presentationError: NSError {
-        NSError(
-            domain: "SafariAuthController",
-            code: 1,
-            userInfo: [NSLocalizedDescriptionKey: "Unable to open browser right now. Return to the app and try again."]
-        )
-    }
+    private static let presentationError = NSError(
+        domain: "SafariAuthController",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Unable to open browser right now. Return to the app and try again."]
+    )
 
     private func presentNewSafariViewController(url: URL, from presenter: UIViewController) throws {
         let configuration = SFSafariViewController.Configuration()

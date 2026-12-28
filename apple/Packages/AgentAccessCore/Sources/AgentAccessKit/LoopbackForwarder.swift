@@ -9,8 +9,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
     public var attempt: UInt32 { context.attempt }
     public var sessionInstanceID: UUID { context.sessionInstanceID }
 
-    /// Stopped listeners whose sockets are still closing. Ports are shared by the whole process, so every
-    /// bind waits for these, whichever forwarder owned them.
+    // A replacement forwarder may need a port still closing on another instance.
     private static let closingListeners = DispatchGroup()
 
     private let readTimeout: Duration
@@ -141,17 +140,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
         try await startListeners()
     }
 
-    /// Final: a `start()` or rebind already under way fails instead of reviving the listener.
+    /// Permanently stop this forwarder, including any in-flight start or rebind.
     public func stop() {
-        lock.withLock { isStopped = true }
-        let closed = closeActiveResources()
-        if closed.listeners > 0 || closed.connections > 0 {
-            DiagnosticLog.info("loopback", "loopback_stop", fields: [
-                "port": "\(target.port)",
-                "listeners": "\(closed.listeners)",
-                "connections": "\(closed.connections)",
-            ])
-        }
+        closeActiveResources(stopping: true)
     }
 
     public func stopAndWait() async {
@@ -160,71 +151,43 @@ public final class LoopbackForwarder: @unchecked Sendable {
     }
 
     @discardableResult
-    private func closeActiveResources() -> (generation: UInt64, listeners: Int, connections: Int) {
-        let (newGeneration, oldListeners, oldConnections, oldTimeouts) = lock.withLock {
+    private func closeActiveResources(stopping: Bool) -> UInt64 {
+        let (currentGeneration, listenerCount, oldConnections, oldTimeouts) = lock.withLock {
+            if stopping { isStopped = true }
             isStarted = false
             needsRebindOnForeground = false
             generation &+= 1
             defer {
+                cancelListeners()
                 activeConnections.removeAll()
                 connectionTimeouts.removeAll()
                 completedConnections.removeAll()
             }
-            return (
-                generation, takeListenersToClose(),
-                Array(activeConnections.values), Array(connectionTimeouts.values)
-            )
+            return (generation, listeners.count, activeConnections.values, connectionTimeouts.values)
+        }
+        if stopping && (listenerCount > 0 || !oldConnections.isEmpty) {
+            DiagnosticLog.info("loopback", "loopback_stop", fields: [
+                "port": "\(target.port)",
+                "listeners": "\(listenerCount)",
+                "connections": "\(oldConnections.count)",
+            ])
         }
         for timeout in oldTimeouts {
             timeout.cancel()
         }
-        for listener in oldListeners {
-            close(listener)
-        }
         for connection in oldConnections {
             connection.cancel()
         }
-        return (newGeneration, oldListeners.count, oldConnections.count)
+        return currentGeneration
     }
 
-    /// Call with `lock` held, then `close` each result. Counting them as closing before the lock is released
-    /// means a concurrent `stop()` that finds no listeners still leaves the next bind waiting for them.
-    private func takeListenersToClose() -> [NWListener] {
-        for _ in listeners {
+    // Under lock, count each listener exactly once until its final .cancelled callback.
+    private func cancelListeners() {
+        for listener in listeners {
             Self.closingListeners.enter()
+            listener.cancel()
         }
-        defer { listeners.removeAll() }
-        return listeners
-    }
-
-    /// Cancels a listener from `takeListenersToClose` and reports when its port is free. Its existing state
-    /// handler still runs so that a `start()` waiting on the listener fails instead of hanging.
-    private func close(_ listener: NWListener) {
-        queue.async {
-            switch listener.state {
-            case .cancelled, .failed:
-                listener.stateUpdateHandler = nil
-                listener.cancel()
-                Self.closingListeners.leave()
-            default:
-                let gate = OnceContinuationGate()
-                let startHandler = listener.stateUpdateHandler
-                listener.newConnectionHandler = nil
-                listener.stateUpdateHandler = { state in
-                    startHandler?(state)
-                    switch state {
-                    case .cancelled, .failed:
-                        if gate.claim() {
-                            listener.stateUpdateHandler = nil
-                            Self.closingListeners.leave()
-                        }
-                    default:
-                        break
-                    }
-                }
-                listener.cancel()
-            }
-        }
+        listeners.removeAll()
     }
 
     private static func waitForClosingListeners() async {
@@ -360,7 +323,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
     }
 
     private func startListeners(preserveRetryOnFailure: Bool = false) async throws {
-        let activeGeneration = closeActiveResources().generation
+        let activeGeneration = closeActiveResources(stopping: false)
         await Self.waitForClosingListeners()
 
         guard let nwPort = NWEndpoint.Port(rawValue: target.port) else {
@@ -374,16 +337,13 @@ public final class LoopbackForwarder: @unchecked Sendable {
                 try Task.checkCancellation()
                 try await startListener(host: host, port: nwPort, expectedGeneration: activeGeneration)
             }
+            try Task.checkCancellation()
         } catch {
-            // Cancel any partial binds immediately before surfacing the failure; a concurrent stop() already did.
-            let partialListeners = lock.withLock { () -> [NWListener] in
-                guard generation == activeGeneration else { return [] }
+            lock.withLock {
+                guard generation == activeGeneration else { return }
+                cancelListeners()
                 isStarted = preserveRetryOnFailure && !isStopped
                 needsRebindOnForeground = isStarted
-                return takeListenersToClose()
-            }
-            for listener in partialListeners {
-                close(listener)
             }
             if error is CancellationError {
                 throw error
@@ -394,16 +354,9 @@ public final class LoopbackForwarder: @unchecked Sendable {
             throw LoopbackForwarderError.bindFailed(error.localizedDescription)
         }
 
-        let committed = lock.withLock { () -> Bool in
-            guard generation == activeGeneration else {
-                return false
-            }
+        try lock.withLock {
+            guard generation == activeGeneration else { throw CancellationError() }
             isStarted = true
-            needsRebindOnForeground = false
-            return true
-        }
-        guard committed else {
-            throw LoopbackForwarderError.bindFailed("listener cancelled before activation")
         }
         DiagnosticLog.info("loopback", "loopback_ready", fields: [
             "port": "\(target.port)",
@@ -442,7 +395,6 @@ public final class LoopbackForwarder: @unchecked Sendable {
                                 "port": "\(portValue)",
                                 "error": error.localizedDescription,
                             ])
-                            listener.cancel()
                             continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): \(error.localizedDescription)"))
                         } else if let self {
                             // Post-ready listener failure (e.g., iOS reclaimed listening socket while backgrounded).
@@ -472,6 +424,7 @@ public final class LoopbackForwarder: @unchecked Sendable {
                             }
                         }
                     case .cancelled:
+                        Self.closingListeners.leave()
                         if gate.claim() {
                             continuation.resume(throwing: LoopbackForwarderError.bindFailed("\(host): listener cancelled"))
                         }
@@ -481,19 +434,22 @@ public final class LoopbackForwarder: @unchecked Sendable {
                 }
 
                 // Register before the port is bound so that stop() also closes a listener still starting.
-                let isCurrent = lock.withLock { () -> Bool in
-                    guard !isStopped, generation == expectedGeneration else { return false }
+                lock.withLock {
+                    guard !isStopped, generation == expectedGeneration, !Task.isCancelled else {
+                        listener.stateUpdateHandler = nil
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     listeners.append(listener)
                     listener.start(queue: queue)
-                    return true
-                }
-                if !isCurrent, gate.claim() {
-                    listener.stateUpdateHandler = nil
-                    continuation.resume(throwing: LoopbackForwarderError.bindFailed("listener cancelled before activation"))
                 }
             }
         } onCancel: {
-            listener.cancel()
+            self.lock.withLock {
+                if self.generation == expectedGeneration {
+                    self.cancelListeners()
+                }
+            }
         }
     }
 
