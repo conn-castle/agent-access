@@ -2625,7 +2625,8 @@ private func waitUntil(
                   "az login --tenant 12345678-1234-1234-1234-1234567890ab",
                   "aws sso login --profile prod-us-east-1-administrator-access",
                   "agent-access-ui-revamp-20270101-staging",
-                  "GitHub token is expired", "A password is required for prod-2"] {
+                  "GitHub token is expired", "A password is required for prod-2",
+                  "Use the device code flow on prod-2", "Retry after exit code 128"] {
         #expect(URLUtilities.safeRequestMetadata(value) == value)
     }
     for value in ["Authorization: Bearer sample", "cli --api-key example", "cli --access-token=example",
@@ -2633,7 +2634,8 @@ private func waitUntil(
                   "abc12345678901234567890123456789",
                   "Your device code is 123456", "Your password is example123",
                   "Your device code is ABCDEFGH", "Your password is samplephrase",
-                  "Your token is expired-example", "Your secret is two words"] {
+                  "Your token is expired-example", "Your secret is two words",
+                  "Enter device code 123456", "Enter device code ABCDEFGH"] {
         #expect(URLUtilities.safeRequestMetadata(value) == "Hidden for privacy")
     }
 }

@@ -43,7 +43,9 @@ extension URLUtilities {
         let label = #"[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|private[_-]?key|code)"#
         // Credentials can be letters only. Exempt complete status messages, never a value prefix.
         let status = #"(?:expired|invalid|missing|revoked|required(?:\s+for\s+[\w.-]+)?)\s*[.!]?\s*$"#
-        let assignment = #"(?i)(?:\b\#(label)(?:\s*[:=]|\s+is\s+(?!\#(status))\S)|\bbearer\s+\S|--\#(label)\s+[^-\s])"#
+        // With no separator, only a value shaped like a code counts, so "device code flow" stays visible.
+        let code = #"(?-i:[A-Z0-9-]{6,})(?![\w-])"#
+        let assignment = #"(?i)(?:\b\#(label)(?:\s*[:=]|\s+is\s+(?!\#(status))\S|\s+\#(code))|\bbearer\s+\S|--\#(label)\s+[^-\s])"#
         let opaque = #"\b(?=\w{32,}\b)(?=\w*[0-9])(?=\w*[a-zA-Z])\w+\b|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]+"#
         guard ![link, assignment, opaque].contains(where: { value.range(of: $0, options: .regularExpression) != nil }),
               extractDeviceCodes(from: value).isEmpty else { return String(localized: "Hidden for privacy") }
