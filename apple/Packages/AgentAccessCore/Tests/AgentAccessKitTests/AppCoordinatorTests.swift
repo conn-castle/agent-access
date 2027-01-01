@@ -2624,12 +2624,14 @@ private func waitUntil(
                   "az login --use-device-code", "project-with-an-ordinary-long-directory-name",
                   "az login --tenant 12345678-1234-1234-1234-1234567890ab",
                   "aws sso login --profile prod-us-east-1-administrator-access",
-                  "agent-access-ui-revamp-20270101-staging"] {
+                  "agent-access-ui-revamp-20270101-staging",
+                  "GitHub token is expired", "A password is required for prod-2"] {
         #expect(URLUtilities.safeRequestMetadata(value) == value)
     }
     for value in ["Authorization: Bearer sample", "cli --api-key example", "cli --access-token=example",
                   "127.0.0.1:8080/callback", "device code: ABCD-EFGH", "ghp_synthetic",
-                  "abc12345678901234567890123456789"] {
+                  "abc12345678901234567890123456789",
+                  "Your device code is 123456", "Your password is example123"] {
         #expect(URLUtilities.safeRequestMetadata(value) == "Hidden for privacy")
     }
 }

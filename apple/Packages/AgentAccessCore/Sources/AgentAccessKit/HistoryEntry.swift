@@ -40,7 +40,8 @@ extension URLUtilities {
     /// return just a partial URL, credential or device code in a metadata view.
     static func safeRequestMetadata(_ value: String) -> String {
         let link = #"(?i)://|%3a%2f%2f|(?:localhost|127\.0\.0\.1|\[::1\])[:/]"#
-        let assignment = #"(?i)(?:\b[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|private[_-]?key|code)\s*[:=]|\bbearer\s+\S|--[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|private[_-]?key|code)\s+[^-\s])"#
+        // After "is", only a value with a digit counts, so "token is expired" stays visible.
+        let assignment = #"(?i)(?:\b[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|private[_-]?key|code)(?:\s*[:=]|\s+is\s+(?=\S*[0-9]))|\bbearer\s+\S|--[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|private[_-]?key|code)\s+[^-\s])"#
         let opaque = #"\b(?=\w{32,}\b)(?=\w*[0-9])(?=\w*[a-zA-Z])\w+\b|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]+"#
         guard ![link, assignment, opaque].contains(where: { value.range(of: $0, options: .regularExpression) != nil }),
               extractDeviceCodes(from: value).isEmpty else { return String(localized: "Hidden for privacy") }
