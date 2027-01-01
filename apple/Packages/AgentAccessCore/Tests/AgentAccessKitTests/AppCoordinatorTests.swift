@@ -2631,7 +2631,9 @@ private func waitUntil(
     for value in ["Authorization: Bearer sample", "cli --api-key example", "cli --access-token=example",
                   "127.0.0.1:8080/callback", "device code: ABCD-EFGH", "ghp_synthetic",
                   "abc12345678901234567890123456789",
-                  "Your device code is 123456", "Your password is example123"] {
+                  "Your device code is 123456", "Your password is example123",
+                  "Your device code is ABCDEFGH", "Your password is samplephrase",
+                  "Your token is expired-example", "Your secret is two words"] {
         #expect(URLUtilities.safeRequestMetadata(value) == "Hidden for privacy")
     }
 }
