@@ -398,6 +398,20 @@ private func makePendingRequestCoordinator(
     return (makeTestCoordinator(keychain: keychain, relay: relay), hostKey)
 }
 
+// AppKit can track a button synchronously during mouseDown. Queue the release
+// before dispatching the press so a nested tracking loop can always receive it.
+@MainActor
+private func clickPanel(_ panel: NSPanel, at point: NSPoint) async throws {
+    try await Task.sleep(for: .milliseconds(100))
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try #require(NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        NSApp.postEvent(event, atStart: false)
+    }
+}
+
 @MainActor
 @Test func floatingPanelDenyReasonKeyboardEntryKeepsExplicitSizeAndSealsReason() async throws {
     let sample = makeSampleRequest()
@@ -433,21 +447,10 @@ private func makePendingRequestCoordinator(
             charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
         )))
     }
-    // Deny sits on the leading side of the action row. Scan vertically for the row
-    // because the preceding request text can wrap differently across macOS versions.
     func openDenyConfirmation(sourceLocation: SourceLocation = #_sourceLocation) async throws -> NSTextField {
-        let denyX: CGFloat = 50
-        for y in stride(from: CGFloat(8), to: panel.frame.height - 60, by: 8) where reasonField(in: content) == nil {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                panel.sendEvent(try #require(NSEvent.mouseEvent(
-                    with: type, location: NSPoint(x: denyX, y: y), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-                )))
-            }
-            try await Task.sleep(for: .milliseconds(40))
-            content.layoutSubtreeIfNeeded()
-        }
+        // Leading Deny button below the plan banner and sample request.
+        try await clickPanel(panel, at: NSPoint(x: 50, y: panel.frame.height - 310))
+        try await settle(sourceLocation: sourceLocation) { reasonField(in: content) != nil }
         let field = try #require(reasonField(in: content), sourceLocation: sourceLocation)
         #expect(field.stringValue.isEmpty, sourceLocation: sourceLocation)
         #expect(panel.makeFirstResponder(field), sourceLocation: sourceLocation)
@@ -1578,15 +1581,7 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
     controller.expand()
     panel.makeKeyAndOrderFront(nil)
 
-    // The trailing Info control is vertically centered beside the two-line test title.
-    try await Task.sleep(for: .milliseconds(100))
-    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        panel.sendEvent(try #require(NSEvent.mouseEvent(
-            with: type, location: NSPoint(x: panel.frame.width - 25, y: panel.frame.height - 68),
-            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-        )))
-    }
+    try await clickPanel(panel, at: NSPoint(x: panel.frame.width - 25, y: panel.frame.height - 68))
     for _ in 0..<30 where !controller.viewModel.infoPresented {
         try await Task.sleep(for: .milliseconds(20))
     }
