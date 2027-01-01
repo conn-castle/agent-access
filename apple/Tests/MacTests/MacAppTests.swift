@@ -330,7 +330,19 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     #expect(FloatingPanelController.visiblePanelRequests(from: [snoozed]).isEmpty)
     #expect(FloatingPanelController.visiblePanelRequests(from: [sensitiveRequest, snoozed]).map(\.id) == ["req-1"])
 
+    let editorWindow = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 240, height: 36),
+                                styleMask: .titled, backing: .buffered, defer: false)
+    let field = NSTextField(string: "Fixture draft")
+    editorWindow.contentView = field
+    editorWindow.makeKeyAndOrderFront(nil)
+    defer { editorWindow.orderOut(nil) }
+    try #require(editorWindow.makeFirstResponder(field))
+    let editor = try #require(field.currentEditor())
+    let frontmost = try #require(NSWorkspace.shared.frontmostApplication?.processIdentifier)
     controller.update(requests: [sensitiveRequest, snoozed], activeSession: nil)
+    #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost)
+    #expect(editorWindow.firstResponder === editor)
+    #expect(!controller.panel.isKeyWindow)
     #expect(controller.isVisible)
     #expect(controller.panel.frame.size == NSSize(width: 320, height: 60))
     #expect(displayedBatches == [["req-1"]])
@@ -421,13 +433,14 @@ private func makePendingRequestCoordinator(
             charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
         )))
     }
-    // Scan upward for the trailing Deny button because the card height varies with text layout.
+    // Deny sits on the leading side of the action row. Scan vertically for the row
+    // because the preceding request text can wrap differently across macOS versions.
     func openDenyConfirmation(sourceLocation: SourceLocation = #_sourceLocation) async throws -> NSTextField {
-        let x = FloatingPanelController.expandedSize.width - 16 - 16 - 25
-        for y in stride(from: CGFloat(8), to: FloatingPanelController.expandedSize.height - 60, by: 8) where reasonField(in: content) == nil {
+        let denyX: CGFloat = 50
+        for y in stride(from: CGFloat(8), to: panel.frame.height - 60, by: 8) where reasonField(in: content) == nil {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 panel.sendEvent(try #require(NSEvent.mouseEvent(
-                    with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                    with: type, location: NSPoint(x: denyX, y: y), modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1
                 )))
@@ -1261,10 +1274,11 @@ struct MacLoopbackHandlerTests {
         coordinator: coordinator,
         launchAtLoginManager: launchManager,
         authCoordinator: authCoordinator,
-        onOpenMainWindow: { _ in },
+        onOpenWelcome: {},
         onQuit: {}
     )
 
+    defer { menuBar.removeStatusItem() }
     #expect(menuBar.currentBadgeCount == 0)
     #expect(menuBar.statusItem.button?.title == "")
 
@@ -1280,43 +1294,25 @@ struct MacLoopbackHandlerTests {
 @MainActor
 @Test func launchAtLoginManagerTogglesSMAppServiceWrapper() {
     let mockController = MockLaunchAtLoginController()
-    let suite = "dev.agentaccess.launch-onboarding.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
-    func makeManager() -> LaunchAtLoginManager {
-        LaunchAtLoginManager(controller: mockController, userDefaults: defaults)
-    }
-
-    let manager = makeManager()
-    #expect(manager.shouldShowOnboardingPrompt && mockController.registerCalls == 0)
-    #expect(!manager.isEnabled)
-    #expect(!manager.requiresApproval)
+    let manager = LaunchAtLoginManager(controller: mockController)
+    #expect(mockController.registerCalls == 0)
+    #expect(!manager.isEnabled && !manager.requiresApproval)
 
     manager.setEnabled(true)
     #expect(mockController.registerCalls == 1)
-    #expect(manager.isEnabled)
-    #expect(manager.lastError == nil)
+    #expect(manager.isEnabled && manager.lastError == nil)
 
     manager.setEnabled(false)
     #expect(mockController.unregisterCalls == 1)
-    #expect(!manager.isEnabled)
-    #expect(manager.lastError == nil)
+    #expect(!manager.isEnabled && manager.lastError == nil)
 
-    #expect(!makeManager().shouldShowOnboardingPrompt)
-
-    defaults.removePersistentDomain(forName: suite)
     mockController.setStatus(.requiresApproval)
-    let fresh = makeManager()
-    #expect(!fresh.isEnabled && fresh.requiresApproval && !fresh.shouldShowOnboardingPrompt)
+    manager.refresh()
+    #expect(!manager.isEnabled && manager.requiresApproval)
     mockController.setStatus(.notRegistered)
-    fresh.refresh()
     mockController.errorToThrow = CocoaError(.fileWriteNoPermission)
-    fresh.setEnabled(true)
-    #expect(fresh.lastError != nil && fresh.shouldShowOnboardingPrompt)
-    let calls = mockController.registerCalls
-    fresh.dismissOnboardingPrompt()
-    #expect(!fresh.shouldShowOnboardingPrompt && !makeManager().shouldShowOnboardingPrompt)
-    #expect(mockController.registerCalls == calls)
+    manager.setEnabled(true)
+    #expect(!manager.isEnabled && !manager.requiresApproval && manager.lastError != nil)
 }
 
 @MainActor
@@ -1406,7 +1402,7 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
     var registerCalls = 0
     let push = MacPushNotificationCoordinator(
         coordinator: coordinator, center: center, registerForRemoteNotifications: { registerCalls += 1 },
-        awaitInitialRestore: {}, surfacePendingRequests: {}
+        awaitInitialRestore: {}, surfacePendingRequests: { _ in }
     )
     #expect(center.delegate === push)
     let token = Data([0x0A, 0xFF, 0x00, 0x1B])
@@ -1443,11 +1439,15 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
 
     let center = MockMacNotificationCenter()
     var restoredRequests = pending
-    var surfaced: [String] = []
+    var surfaced: [[String]] = []
+    var tappedIDs: [String?] = []
     let push = MacPushNotificationCoordinator(
         coordinator: coordinator, center: center,
         awaitInitialRestore: { relay.listResponse.requests = restoredRequests },
-        surfacePendingRequests: { surfaced = coordinator.requests.map(\.id) }
+        surfacePendingRequests: { id in
+            surfaced.append(coordinator.requests.map(\.id))
+            tappedIDs.append(id)
+        }
     )
     #expect((await push.handleForegroundNotification()).isEmpty)
     #expect(coordinator.requests.map(\.id) == [sample.id])
@@ -1474,6 +1474,131 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
     #expect(coordinator.requests.isEmpty && center.delivered.isEmpty && surfaced.isEmpty)
 
     restoredRequests = pending
-    await push.handleNotificationTap()
-    #expect(surfaced == [sample.id] && center.removeDeliveredCalls == 2)
+    let collapseID = "65122ba8cdc5e886f1811502ae425e0165a346d55b5629d065086b53189fb3fd"
+    center.delivered = [
+        DeliveredMacNotification(identifier: "notif-a", collapseID: collapseID),
+        DeliveredMacNotification(identifier: "notif-b", collapseID: "cid-b"),
+    ]
+    await push.handleNotificationTap(collapseID: collapseID)
+    #expect(surfaced == [[sample.id]] && tappedIDs == [sample.id])
+    #expect(center.removeDeliveredCalls == 1 && center.delivered.map(\.identifier) == ["notif-b"])
+
+    await push.handleNotificationTap(collapseID: "unknown")
+    #expect(surfaced == [[sample.id], [sample.id]] && tappedIDs == [sample.id, nil])
+}
+
+@MainActor
+@Test func menuBarRestoresOnlyUnfinishedPairingAndSettingsBackReturnsToHistory() {
+    let navigation = MacPopoverNavigation()
+    navigation.open(.history)
+    navigation.openSettings()
+    #expect(navigation.page == .settings(.overview) && navigation.previousPage == .history)
+    navigation.back()
+    #expect(navigation.page == .history)
+
+    navigation.dismiss(signedIn: true)
+    navigation.reopen()
+    #expect(navigation.page == .requests)
+    navigation.open(.addHost)
+    navigation.dismiss(signedIn: true)
+    navigation.reopen()
+    #expect(navigation.page == .addHost && navigation.previousPage == .devices)
+
+    navigation.dismiss(signedIn: true)
+    navigation.pairingFinished()
+    navigation.reopen()
+    #expect(navigation.page == .requests)
+
+    navigation.open(.addHost)
+    navigation.openSettings()
+    #expect(navigation.previousPage == .requests)
+    navigation.back()
+    navigation.open(.addHost)
+    navigation.dismiss(signedIn: false)
+    navigation.reopen()
+    #expect(navigation.page == .requests)
+}
+
+@MainActor
+@Test func expandedFloatingPanelAcknowledgesOnlyItsSelectedPendingRequest() {
+    var displayed: Set<String> = []
+    let controller = FloatingPanelController(
+        coordinator: makeTestCoordinator(),
+        onDisplayedUnlockedRequests: { displayed.formUnion($0) }
+    )
+    defer { controller.hide() }
+    let first = makeSampleRequest()
+    let second = makeSampleRequest(id: "req-2")
+    let third = makeSampleRequest(id: "req-3")
+    controller.update(requests: [first, second], activeSession: nil)
+    displayed.removeAll()
+
+    #expect(controller.expand(requestID: second.id))
+    controller.update(requests: [first, second, third], activeSession: nil)
+    #expect(controller.viewModel.scopedRequestID == second.id)
+    #expect(displayed == [second.id])
+    #expect(!controller.expand(requestID: "gone"))
+}
+
+@MainActor
+@Test func historyAndSettingsDoNotCountAsShowingTheActiveQueue() async throws {
+    let relay = DummyRelayClient()
+    let (coordinator, _) = try makePendingRequestCoordinator(sample: makeSampleRequest(), relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    let controller = MenuBarController(
+        coordinator: coordinator,
+        launchAtLoginManager: LaunchAtLoginManager(controller: MockLaunchAtLoginController()),
+        authCoordinator: AppleAuthCoordinator(),
+        onOpenWelcome: {}
+    )
+    controller.popoverDidShow(Notification(name: NSPopover.didShowNotification))
+    defer {
+        controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        controller.removeStatusItem()
+    }
+    #expect(controller.isShowingRequests)
+
+    controller.navigation.open(.history)
+    #expect(!controller.isShowingRequests)
+    controller.navigation.openSettings()
+    #expect(!controller.isShowingRequests)
+
+    controller.navigation.showRequests()
+    #expect(controller.isShowingRequests)
+}
+
+@MainActor
+@Test func escapeClosesRequestInfoBeforeCollapsingPanel() async throws {
+    let coordinator = makeTestCoordinator()
+    try coordinator.startTestRequest()
+    let controller = FloatingPanelController(coordinator: coordinator, fixture: true)
+    let panel = controller.panel
+    defer { controller.hide() }
+    controller.update(requests: [], activeSession: coordinator.activeSession)
+    controller.expand()
+    panel.makeKeyAndOrderFront(nil)
+
+    // The trailing Info control is vertically centered beside the two-line test title.
+    try await Task.sleep(for: .milliseconds(100))
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        panel.sendEvent(try #require(NSEvent.mouseEvent(
+            with: type, location: NSPoint(x: panel.frame.width - 25, y: panel.frame.height - 68),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        )))
+    }
+    for _ in 0..<30 where !controller.viewModel.infoPresented {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(controller.viewModel.infoPresented)
+    panel.sendEvent(try #require(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: panel.windowNumber, context: nil, characters: "\u{1B}",
+        charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53
+    )))
+    for _ in 0..<30 where controller.viewModel.infoPresented {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(!controller.viewModel.infoPresented)
+    #expect(controller.isExpanded)
 }

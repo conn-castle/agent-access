@@ -797,6 +797,18 @@ func ValidateAuthRequestRecord(r *pb.AuthRequestRecord) error {
 	if r.ExpiresAt <= r.CreatedAt {
 		return errors.New("expires_at must be > created_at")
 	}
+	if r.ResolvedAt != nil {
+		if !IsTerminalState(r.State) {
+			return errors.New("resolved_at is only valid on terminal requests")
+		}
+		if r.State == pb.RequestState_REQUEST_STATE_EXPIRED {
+			if *r.ResolvedAt != r.ExpiresAt {
+				return errors.New("resolved_at must equal expires_at when state is EXPIRED")
+			}
+		} else if *r.ResolvedAt < r.CreatedAt || *r.ResolvedAt >= r.ExpiresAt {
+			return errors.New("resolved_at must be within [created_at, expires_at)")
+		}
+	}
 	if r.ActiveDeviceId != nil {
 		if err := requireNonEmpty("active_device_id", *r.ActiveDeviceId); err != nil {
 			return err
@@ -919,7 +931,7 @@ func ValidatePairingPollResponse(r *pb.PairingPollResponse) error {
 	return nil
 }
 
-// ValidateListRequestsResponse validates GET /v1/requests response.
+// ValidateListRequestsResponse validates active and history request lists.
 func ValidateListRequestsResponse(r *pb.ListRequestsResponse) error {
 	if r == nil {
 		return errors.New("list requests response is required")

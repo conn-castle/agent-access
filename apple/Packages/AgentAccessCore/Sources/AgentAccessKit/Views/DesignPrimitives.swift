@@ -35,6 +35,25 @@ public struct PrimaryActionButtonStyle: ButtonStyle {
     }
 }
 
+#if os(iOS)
+/// Tells its content whether a list and its detail fit side by side.
+/// Narrower layouts, including iPad with the tab sidebar open, push details instead.
+public struct WideLayoutReader<Content: View>: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private let content: (Bool) -> Content
+
+    public init(@ViewBuilder content: @escaping (_ isWide: Bool) -> Content) {
+        self.content = content
+    }
+
+    public var body: some View {
+        GeometryReader { geometry in
+            content(sizeClass == .regular && geometry.size.width >= 700)
+        }
+    }
+}
+#endif
+
 public enum StatusBannerTone: Sendable {
     case info
     case warning

@@ -151,6 +151,22 @@ make check-infra  # AWS CDK TypeScript tests and synth verification
 make check-web    # Static website and Cloudflare Pages Function tests
 ```
 
+### Native Apple screenshots
+
+On a Mac with Xcode, XcodeGen and an unlocked desktop, run the following from the repository root. Choose iOS runtimes with both iPhone and iPad support.
+
+```bash
+xcodegen generate --spec apple/project.yml --project apple
+make screenshots
+make screenshots PLATFORM=mac SCENE=devices APPEARANCE=dark
+make screenshots PLATFORM=iphone SCENE=history.detail
+make screenshots PLATFORM=ipad BASELINE=".agent-layer/cache/screenshots/<previous-run>"
+```
+
+The runner builds unsigned Debug apps with a separate bundle ID and synthetic data. Mac captures use ScreenCaptureKit for the fixture’s own windows. Leave menu bar space for the shield. Simulator runs create or reuse dedicated devices named `Agent Access Capture iPhone` and `Agent Access Capture iPad`. They install and remove the test app and temporarily change appearance, text size and status bar. Keep these devices free of personal data. Use `IPHONE_UDID` or `IPAD_UDID` to select among matching devices.
+
+Open `index.html` under the printed run directory to compare PNGs. Check `manifest.json` for failures and unchecked interactions. Run `python3 -B apple/scripts/screenshots.py --help` for scene names. The optional `AgentAccessCaptureUITests` scheme exercises the History and live session controls on Simulator with `AGENT_ACCESS_BUNDLE_ID=com.conncastle.agentaccess.capture` and signing and entitlements disabled.
+
 For delivery, migration and rollback, see [Releases](RELEASE.md).
 
 See [NORTH_STAR.md](NORTH_STAR.md) for product invariants and scope principles.

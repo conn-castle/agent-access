@@ -2,6 +2,9 @@ import AgentAccessKit
 import AgentAccessProtocol
 import AppKit
 import AuthenticationServices
+#if DEBUG
+import ServiceManagement
+#endif
 import Observation
 import SwiftUI
 
@@ -22,6 +25,7 @@ public final class AppleAuthCoordinator {
     }
 
     public func signIn(using coordinator: AppCoordinator) async {
+        guard !isAuthenticating else { return }
         lastAuthError = nil
         isAuthenticating = true
         defer { isAuthenticating = false }
@@ -36,6 +40,7 @@ public final class AppleAuthCoordinator {
     }
 
     public func reauthenticateAndDeleteAccount(using coordinator: AppCoordinator) async {
+        guard !isAuthenticating else { return }
         lastAuthError = nil
         isAuthenticating = true
         defer { isAuthenticating = false }
@@ -93,30 +98,33 @@ public struct MacSignInView: View {
     @Bindable private var coordinator: AppCoordinator
     @Bindable private var authCoordinator: AppleAuthCoordinator
     @Environment(\.colorScheme) private var colorScheme
+    private let fixture: Bool
 
-    public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator) {
+    public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator, fixture: Bool = false) {
         self.coordinator = coordinator
         self.authCoordinator = authCoordinator
+        self.fixture = fixture
     }
 
     public var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             Spacer(minLength: 8)
 
             Image(systemName: "lock.shield.fill")
                 .font(.system(size: 46))
                 .foregroundStyle(.tint)
 
-            Text("Agent Access")
+            Text("Sign in to get requests")
                 .font(.title2.bold())
 
-            Text("When an AI agent needs you to sign in, get the request here and finish it in seconds. End-to-end encrypted.")
+            Text("Complete agent sign-ins on your Apple devices. End-to-end encrypted.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
 
             AppleSignInButton {
+                guard !fixture else { return }
                 Task {
                     await authCoordinator.signIn(using: coordinator)
                 }
@@ -158,264 +166,6 @@ public struct MacSignInView: View {
     }
 }
 
-public struct MacSettingsContainerView: View {
-    @Bindable private var coordinator: AppCoordinator
-    @Bindable private var launchAtLoginManager: LaunchAtLoginManager
-    @Bindable private var authCoordinator: AppleAuthCoordinator
-    private let onStartedTestSession: () -> Void
-
-    @State private var showPaywall = false
-
-    public init(
-        coordinator: AppCoordinator,
-        launchAtLoginManager: LaunchAtLoginManager,
-        authCoordinator: AppleAuthCoordinator,
-        onStartedTestSession: @escaping () -> Void = {}
-    ) {
-        self.coordinator = coordinator
-        self.launchAtLoginManager = launchAtLoginManager
-        self.authCoordinator = authCoordinator
-        self.onStartedTestSession = onStartedTestSession
-    }
-
-    public var body: some View {
-        SettingsView(
-            coordinator: coordinator,
-            onShowPaywall: { showPaywall = true },
-            onStartedTestSession: onStartedTestSession,
-            onRequestDeleteAccountReauth: {
-                Task {
-                    await authCoordinator.reauthenticateAndDeleteAccount(using: coordinator)
-                }
-            },
-            leadingSections: {
-                Section("General") {
-                    Toggle(
-                        "Launch at Login",
-                        isOn: Binding(
-                            get: { launchAtLoginManager.isEnabled },
-                            set: { launchAtLoginManager.setEnabled($0) }
-                        )
-                    )
-
-                    if launchAtLoginManager.requiresApproval {
-                        Text("Approve Agent Access in System Settings → General → Login Items.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-
-                    if let error = launchAtLoginManager.lastError {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-        )
-        .onAppear {
-            launchAtLoginManager.refresh()
-        }
-        .alert("Account Deletion Failed", isPresented: Binding(
-            get: { authCoordinator.lastAuthError != nil },
-            set: { if !$0 { authCoordinator.lastAuthError = nil } }
-        )) {
-            Button("OK", role: .cancel) {
-                authCoordinator.lastAuthError = nil
-            }
-        } message: {
-            Text(authCoordinator.lastAuthError ?? "")
-        }
-        .sheet(isPresented: $showPaywall) {
-            NavigationStack {
-                PaywallView(coordinator: coordinator) {
-                    showPaywall = false
-                }
-            }
-            .frame(minWidth: 420, minHeight: 500)
-        }
-    }
-}
-
-@MainActor
-@Observable
-public final class MacMainWindowRouter {
-    public var selectedTab: MacNavigationTab? = .requests
-    public var showAddHostSheet: Bool = false
-    public var showPaywallSheet: Bool = false
-
-    public init() {}
-
-    public func navigate(to destination: MacWindowDestination) {
-        switch destination {
-        case .tab(let tab):
-            selectedTab = tab
-        case .addHost:
-            selectedTab = .devices
-            showAddHostSheet = true
-        case .paywall:
-            selectedTab = .settings
-            showPaywallSheet = true
-        }
-    }
-}
-
-public struct MacMainContentView: View {
-    @Bindable private var coordinator: AppCoordinator
-    private let launchAtLoginManager: LaunchAtLoginManager
-    private let authCoordinator: AppleAuthCoordinator
-    @Bindable private var router: MacMainWindowRouter
-
-    public init(
-        coordinator: AppCoordinator,
-        launchAtLoginManager: LaunchAtLoginManager,
-        authCoordinator: AppleAuthCoordinator,
-        router: MacMainWindowRouter = MacMainWindowRouter()
-    ) {
-        self.coordinator = coordinator
-        self.launchAtLoginManager = launchAtLoginManager
-        self.authCoordinator = authCoordinator
-        self.router = router
-    }
-
-    public var body: some View {
-        Group {
-            if !coordinator.isSignedIn {
-                MacSignInView(coordinator: coordinator, authCoordinator: authCoordinator)
-            } else {
-                NavigationSplitView {
-                    List(MacNavigationTab.allCases, selection: $router.selectedTab) { tab in
-                        Label(tab.rawValue, systemImage: tab.systemImage)
-                            .badge(tab == .requests ? coordinator.pendingCount : 0)
-                            .tag(tab)
-                    }
-                    .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-                } detail: {
-                    detailView(for: router.selectedTab ?? .requests)
-                }
-            }
-        }
-        .frame(minWidth: 680, minHeight: 500)
-        .sheet(isPresented: $router.showAddHostSheet) {
-            NavigationStack {
-                AddHostView(
-                    coordinator: coordinator,
-                    onPaired: { _ in
-                        router.showAddHostSheet = false
-                    }
-                )
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") {
-                            router.showAddHostSheet = false
-                        }
-                    }
-                }
-            }
-            .frame(minWidth: 440, minHeight: 360)
-        }
-        .sheet(isPresented: $router.showPaywallSheet) {
-            NavigationStack {
-                PaywallView(coordinator: coordinator) {
-                    router.showPaywallSheet = false
-                }
-            }
-            .frame(minWidth: 420, minHeight: 500)
-        }
-    }
-
-    @ViewBuilder
-    private func detailView(for tab: MacNavigationTab) -> some View {
-        switch tab {
-        case .requests:
-            VStack(spacing: 0) {
-                if coordinator.activeSession == nil && launchAtLoginManager.shouldShowOnboardingPrompt {
-                    LaunchAtLoginPromptBanner(manager: launchAtLoginManager)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                }
-                RequestListView(
-                    coordinator: coordinator,
-                    onAddHost: { router.navigate(to: .addHost) },
-                    onShowPaywall: { router.navigate(to: .paywall) }
-                )
-            }
-        case .devices:
-            DevicesView(
-                coordinator: coordinator,
-                onAddHost: { router.showAddHostSheet = true }
-            )
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        router.showAddHostSheet = true
-                    } label: {
-                        Label("Add Host", systemImage: "plus")
-                    }
-                }
-            }
-        case .settings:
-            MacSettingsContainerView(
-                coordinator: coordinator,
-                launchAtLoginManager: launchAtLoginManager,
-                authCoordinator: authCoordinator,
-                onStartedTestSession: {
-                    router.selectedTab = .requests
-                }
-            )
-        }
-    }
-}
-
-@MainActor
-public final class MacMainWindowController {
-    private var window: NSWindow?
-    private let coordinator: AppCoordinator
-    private let launchAtLoginManager: LaunchAtLoginManager
-    private let authCoordinator: AppleAuthCoordinator
-    public let router = MacMainWindowRouter()
-
-    public init(
-        coordinator: AppCoordinator,
-        launchAtLoginManager: LaunchAtLoginManager,
-        authCoordinator: AppleAuthCoordinator
-    ) {
-        self.coordinator = coordinator
-        self.launchAtLoginManager = launchAtLoginManager
-        self.authCoordinator = authCoordinator
-    }
-
-    public func showWindow(destination: MacWindowDestination? = nil) {
-        if let destination {
-            router.navigate(to: destination)
-        }
-        if let existing = window {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            authCoordinator.setAnchorWindow(existing)
-            return
-        }
-
-        let contentView = MacMainContentView(
-            coordinator: coordinator,
-            launchAtLoginManager: launchAtLoginManager,
-            authCoordinator: authCoordinator,
-            router: router
-        )
-        let hostingController = NSHostingController(rootView: contentView)
-        let createdWindow = NSWindow(contentViewController: hostingController)
-        createdWindow.title = "Agent Access"
-        createdWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        createdWindow.setContentSize(NSSize(width: 760, height: 540))
-        createdWindow.center()
-        createdWindow.isReleasedWhenClosed = false
-        self.window = createdWindow
-
-        createdWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        authCoordinator.setAnchorWindow(createdWindow)
-    }
-}
-
 @MainActor
 public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private static let relayURLDefaultsKey = "agentAccessRelayURL"
@@ -430,7 +180,11 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     public private(set) var loopbackHandler: MacAppLoopbackHandler?
     public private(set) var floatingPanelController: FloatingPanelController?
     public private(set) var menuBarController: MenuBarController?
-    public private(set) var mainWindowController: MacMainWindowController?
+    private var welcomeWindow: NSWindow?
+    private var reauthWindow: NSPanel?
+    #if DEBUG
+    private var isRenderingDebugScene = false
+    #endif
 
     private var pushCoordinator: MacPushNotificationCoordinator?
     private var initialRestoreTask: Task<Void, Never>?
@@ -441,10 +195,20 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private var wakeObserverToken: NSObjectProtocol?
     private var hasCompletedInitialRestore = false
     private var lastObservedSessionInstanceID: UUID?
+    private var lastPresentedSessionInstanceID: UUID?
     private var wasSignedIn = false
     private var wasSocketConnected = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if let fixture = CaptureScenario.current {
+            Task {
+                do { try await capture(fixture) }
+                catch { fatalError("Cannot capture \(fixture.scene): \(error)") }
+            }
+            return
+        }
+        #endif
         let baseURL = Self.configuredRelayURL()
         let wsOverride = Self.configuredWSBaseURL()
         let relayClient: URLSessionRelayClient
@@ -468,53 +232,36 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             pushCoordinator = MacPushNotificationCoordinator(
                 coordinator: coordinator,
                 awaitInitialRestore: { [weak self] in await self?.initialRestoreTask?.value },
-                surfacePendingRequests: { [weak self] in self?.surfacePendingRequestsFromNotification() }
+                surfacePendingRequests: { [weak self] requestID in
+                    self?.surfacePendingRequestsFromNotification(requestID: requestID)
+                }
             )
         }
         let launchAtLoginManager = LaunchAtLoginManager()
         let authCoordinator = AppleAuthCoordinator()
-        let mainWindowController = MacMainWindowController(
-            coordinator: coordinator,
-            launchAtLoginManager: launchAtLoginManager,
-            authCoordinator: authCoordinator
-        )
         let presenceMonitor = MacPresenceMonitor(coordinator: coordinator)
         let floatingPanelController = FloatingPanelController(
             coordinator: coordinator,
-            onDisplayedUnlockedRequests: { [weak presenceMonitor, weak coordinator] shownIDs in
-                guard let coordinator else {
-                    presenceMonitor?.markRequestsDisplayed(shownIDs)
-                    return
-                }
-                let pendingByID = Dictionary(
-                    uniqueKeysWithValues: coordinator.requests
-                        .filter { $0.state == .pending }
-                        .map { ($0.id, $0) }
-                )
-                presenceMonitor?.markRequestsDisplayed(shownIDs.compactMap { pendingByID[$0] })
+            onDisplayedUnlockedRequests: { [weak self] shownIDs in
+                self?.acknowledgePanelDelivery(shownIDs)
             }
         )
         let menuBarController = MenuBarController(
             coordinator: coordinator,
             launchAtLoginManager: launchAtLoginManager,
             authCoordinator: authCoordinator,
-            onOpenMainWindow: { [weak mainWindowController] destination in
-                mainWindowController?.showWindow(destination: destination)
+            onOpenWelcome: { [weak self] in
+                guard let self, self.hasCompletedInitialRestore else { return }
+                self.showWelcome()
             },
-            onPopoverVisibilityChanged: { [weak presenceMonitor, weak coordinator] isVisible in
-                guard isVisible, let coordinator else { return }
-                let pendingRequests = coordinator.requests.filter { $0.state == .pending }
-                if !pendingRequests.isEmpty {
-                    presenceMonitor?.markRequestsDisplayed(pendingRequests)
-                }
-            }
+            onReauthenticate: { [weak self] in self?.reauthenticateForAccountDeletion() },
+            onShowRequests: { [weak self] in self?.acknowledgeVisibleQueue() }
         )
 
         self.coordinator = coordinator
         self.launchAtLoginManager = launchAtLoginManager
         self.authCoordinator = authCoordinator
         self.loopbackHandler = loopbackHandler
-        self.mainWindowController = mainWindowController
         self.presenceMonitor = presenceMonitor
         self.floatingPanelController = floatingPanelController
         self.menuBarController = menuBarController
@@ -543,12 +290,12 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
         initialRestoreTask = Task { [weak self] in
             await coordinator.restoreExistingSession()
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.hasCompletedInitialRestore = true
             self.startObservingCoordinator(coordinator)
             self.syncUIWithCoordinator()
             if !coordinator.isSignedIn {
-                mainWindowController.showWindow()
+                self.showWelcome()
             }
         }
     }
@@ -613,24 +360,120 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         }
         presenceMonitor?.handleWillTerminate()
         presenceMonitor?.stopMonitoring()
+        #if DEBUG
+        if !isRenderingDebugScene { coordinator?.stopTransactionListener() }
+        #else
         coordinator?.stopTransactionListener()
+        #endif
+        menuBarController?.removeStatusItem()
     }
 
-    private func surfacePendingRequestsFromNotification() {
-        syncUIWithCoordinator()
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        menuBarController?.showPopover()
+        return false
+    }
+
+    @objc func openMenuSettings(_ sender: Any?) {
+        guard menuBarController?.isFocused == true else { return }
+        menuBarController?.openSettings()
+    }
+
+    private func surfacePendingRequestsFromNotification(requestID: String?) {
         guard coordinator?.isSignedIn == true else {
-            mainWindowController?.showWindow()
+            showWelcome()
             return
         }
+        syncUIWithCoordinator()
+        let menu = menuBarController
         if let floatingPanelController, floatingPanelController.isVisible {
-            NSApp.activate(ignoringOtherApps: true)
-            floatingPanelController.expand()
-            floatingPanelController.panel.makeKeyAndOrderFront(nil)
-        } else if let menuBarController, menuBarController.statusItem.button != nil {
-            menuBarController.showPopover()
-        } else {
-            mainWindowController?.showWindow(destination: .tab(.requests))
+            let expanded: Bool
+            if let requestID {
+                expanded = floatingPanelController.expand(requestID: requestID)
+            } else if coordinator?.activeSession != nil {
+                floatingPanelController.expand()
+                expanded = true
+            } else {
+                expanded = false
+            }
+            if expanded {
+                menu?.returnToRequests(show: false)
+                menu?.closePopover()
+                floatingPanelController.panel.makeKey()
+                return
+            }
         }
+        menu?.returnToRequests(show: true)
+    }
+
+    @discardableResult
+    private func showWelcome(fixture: Bool = false) -> NSWindow? {
+        guard let coordinator, let authCoordinator, fixture || !coordinator.isSignedIn else { return nil }
+        if let welcomeWindow {
+            welcomeWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return welcomeWindow
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false
+        )
+        window.title = "Agent Access"
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: MacSignInView(
+            coordinator: coordinator, authCoordinator: authCoordinator, fixture: fixture
+        ))
+        window.center()
+        welcomeWindow = window
+        authCoordinator.setAnchorWindow(window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        return window
+    }
+
+    private func reauthenticateForAccountDeletion() {
+        guard let coordinator, let authCoordinator, let menuBarController,
+              coordinator.isSignedIn, reauthWindow == nil else { return }
+        let returnPath = menuBarController.navigation.path
+        let window = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 104),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.title = "Delete Account"
+        let hosting = NSHostingController(rootView: VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Waiting for Sign in with Apple…")
+        }.frame(width: 360, height: 104))
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.center()
+        reauthWindow = window
+        menuBarController.closePopover()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        authCoordinator.setAnchorWindow(window)
+        Task {
+            await authCoordinator.reauthenticateAndDeleteAccount(using: coordinator)
+            window.close()
+            self.reauthWindow = nil
+            if coordinator.isSignedIn {
+                authCoordinator.setAnchorWindow(nil)
+                menuBarController.showPath(returnPath)
+            }
+        }
+    }
+
+    private func acknowledgeVisibleQueue() {
+        guard menuBarController?.isShowingRequests == true, let coordinator else { return }
+        presenceMonitor?.markRequestsDisplayed(coordinator.requests.filter { $0.state == .pending })
+    }
+
+    private func acknowledgePanelDelivery(_ ids: [String]) {
+        // The panel reports only its own visible requests, independently of the popover.
+        guard let coordinator else { return }
+        let shown = Set(ids)
+        presenceMonitor?.markRequestsDisplayed(coordinator.requests.filter { shown.contains($0.id) && $0.state == .pending })
     }
 
     private func handleWakeOrActivation() async {
@@ -679,6 +522,15 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             && currentSession?.isCompleted == false
             && currentSession?.isFailed == false
         let currentSessionID = isSessionActive ? currentSession?.sessionInstanceID : nil
+        if lastPresentedSessionInstanceID != currentSession?.sessionInstanceID {
+            lastPresentedSessionInstanceID = currentSession?.sessionInstanceID
+            menuBarController?.resizeForSessionChange()
+            if currentSession?.isTestSession == true, isSessionActive {
+                menuBarController?.closePopover()
+                floatingPanelController?.expand()
+            }
+        }
+        acknowledgeVisibleQueue()
         let signedInTransition = !wasSignedIn && coordinator.isSignedIn
         let signedOutTransition = wasSignedIn && !coordinator.isSignedIn
         let isSocketConnected = presenceMonitor?.isSocketConnected ?? false
@@ -694,10 +546,19 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
             presenceMonitor?.updateConnectionLifecycle()
             pushRegistrationTask?.cancel()
             if signedInTransition {
+                let shouldShowRequests = welcomeWindow?.isVisible == true
+                welcomeWindow?.close()
+                welcomeWindow = nil
+                authCoordinator?.setAnchorWindow(nil)
+                if shouldShowRequests { menuBarController?.returnToRequests(show: true) }
                 pushRegistrationTask = Task { [pushCoordinator] in
                     await pushCoordinator?.requestAuthorizationAndRegister()
                 }
             } else {
+                menuBarController?.closePopover()
+                menuBarController?.returnToRequests(show: false)
+                floatingPanelController?.hide()
+                showWelcome()
                 pushRegistrationTask = nil
                 pushCoordinator?.resetSyncedToken()
             }
@@ -789,30 +650,131 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
-public struct AgentAccessMacApp: App {
-    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
+#if DEBUG
+public enum MacDebugScene {
+    case welcome, requests, history, settings, devices, addHost
+    case host(id: String), device(id: String), revokeHost(id: String), revokeDevice(id: String)
+    case account, plan, diagnostics, supportAndLegal, deleteAccount
+    case incoming, requestPanel
 
-    public init() {}
-
-    public var body: some Scene {
-        Settings {
-            if let coordinator = appDelegate.coordinator,
-               let launchAtLoginManager = appDelegate.launchAtLoginManager,
-               let authCoordinator = appDelegate.authCoordinator {
-                MacSettingsContainerView(
-                    coordinator: coordinator,
-                    launchAtLoginManager: launchAtLoginManager,
-                    authCoordinator: authCoordinator,
-                    onStartedTestSession: {
-                        appDelegate.mainWindowController?.showWindow(destination: .tab(.requests))
-                    }
-                )
-                .frame(minWidth: 460, minHeight: 520)
-            } else {
-                Text("Agent Access")
-                    .padding()
-            }
+    fileprivate var path: [MacPopoverPage] {
+        let requests: [MacPopoverPage] = [.requests]
+        let settings = requests + [.settings(.overview)]
+        let devices = settings + [.devices]
+        let account = settings + [.settings(.account)]
+        switch self {
+        case .welcome, .requests, .incoming, .requestPanel: return requests
+        case .history: return requests + [.history]
+        case .settings: return settings
+        case .devices: return devices
+        case .addHost: return devices + [.addHost]
+        case .host(let id): return devices + [.device(.host(id))]
+        case .device(let id): return devices + [.device(.device(id))]
+        case .revokeHost(let id): return devices + [.device(.host(id)), .revoke(.host(id))]
+        case .revokeDevice(let id): return devices + [.device(.device(id)), .revoke(.device(id))]
+        case .account: return account
+        case .plan: return account + [.plan]
+        case .diagnostics: return settings + [.settings(.diagnostics)]
+        case .supportAndLegal: return settings + [.settings(.supportAndLegal)]
+        case .deleteAccount: return account + [.settings(.deleteAccount)]
         }
+    }
+}
+
+private struct CaptureLaunchAtLoginController: LaunchAtLoginControlling {
+    var status: SMAppService.Status { .enabled }
+    func register() throws {}
+    func unregister() throws {}
+}
+
+extension MacAppDelegate {
+    /// Presents production views using a caller-owned fixture before normal application setup.
+    @discardableResult
+    func showDebugScene(_ scene: MacDebugScene, coordinator: AppCoordinator) async throws -> NSWindow? {
+        precondition(self.coordinator == nil || isRenderingDebugScene, "Load the fixture before normal startup.")
+        isRenderingDebugScene = true
+        welcomeWindow?.close()
+        welcomeWindow = nil
+        menuBarController?.removeStatusItem()
+        menuBarController = nil
+        floatingPanelController?.hide()
+        floatingPanelController = nil
+        self.coordinator = coordinator
+        let auth = AppleAuthCoordinator()
+        let login = LaunchAtLoginManager(controller: CaptureLaunchAtLoginController())
+        authCoordinator = auth
+        launchAtLoginManager = login
+        let menu = MenuBarController(
+            coordinator: coordinator, launchAtLoginManager: login, authCoordinator: auth,
+            onOpenWelcome: { [weak self] in self?.showWelcome(fixture: true) }, fixture: true
+        )
+        menuBarController = menu
+
+        switch scene {
+        case .welcome:
+            return showWelcome(fixture: true)
+        case .incoming, .requestPanel:
+            let panel = FloatingPanelController(coordinator: coordinator, fixture: true)
+            floatingPanelController = panel
+            panel.update(requests: coordinator.requests, activeSession: coordinator.activeSession)
+            if case .requestPanel = scene, panel.isVisible { panel.expand() }
+            return panel.isVisible ? panel.panel : nil
+        default:
+            guard coordinator.isSignedIn else { return nil }
+            // AppKit gives the button real bounds while its status window is still zero-height.
+            for _ in 0..<100 {
+                if let anchor = menu.statusItem.button?.window, anchor.isVisible,
+                   anchor.screen != nil, !anchor.frame.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard let anchor = menu.statusItem.button?.window, anchor.isVisible,
+                  anchor.screen != nil, !anchor.frame.isEmpty else {
+                fatalError("No menu bar anchor. Check available menu bar space and the active display.")
+            }
+            menu.popover.appearance = NSApp.appearance
+            menu.showPath(scene.path)
+            for _ in 0..<100 {
+                if menu.popover.isShown, let window = menu.popover.contentViewController?.view.window { return window }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            return nil
+        }
+    }
+}
+#endif
+
+@main
+@MainActor
+public enum AgentAccessMacApp {
+    public static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = MacAppDelegate()
+        app.delegate = delegate
+
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        let settings = NSMenuItem(
+            title: "Settings…", action: #selector(MacAppDelegate.openMenuSettings(_:)), keyEquivalent: ","
+        )
+        settings.target = delegate
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Agent Access", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+        app.mainMenu = mainMenu
+
+        withExtendedLifetime(delegate) { app.run() }
     }
 }

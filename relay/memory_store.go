@@ -179,6 +179,7 @@ func applyExpiryInPlace(r *pb.AuthRequestRecord, now time.Time) bool {
 	}
 	if now.Unix() >= r.ExpiresAt {
 		r.State = pb.RequestState_REQUEST_STATE_EXPIRED
+		r.ResolvedAt = proto.Int64(r.ExpiresAt)
 		r.ActiveDeviceId = nil
 		r.SnoozeUntil = nil
 		return true
@@ -1041,6 +1042,25 @@ func (s *MemoryStore) ListActiveRequests(_ context.Context, userID string, now t
 	return out, nil
 }
 
+func (s *MemoryStore) ListRequestHistory(_ context.Context, userID string, now time.Time) ([]*pb.AuthRequestRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cutoff := now.Add(-requestHistoryWindow).Unix()
+	var records []*pb.AuthRequestRecord
+	for _, m := range s.requests {
+		rec := m.Record
+		if rec.UserId != userID || rec.CreatedAt < cutoff {
+			continue
+		}
+		view := cloneRecord(rec)
+		applyExpiryInPlace(view, now)
+		if protocol.IsTerminalState(view.State) {
+			records = append(records, view)
+		}
+	}
+	return newestRequestHistory(records), nil
+}
+
 func (s *MemoryStore) ListActiveRequestMetas(_ context.Context, userID string) ([]*RequestMeta, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1148,6 +1168,7 @@ func (s *MemoryStore) CompleteRequest(_ context.Context, requestID string, attem
 		return nil, ErrInvalidState
 	}
 	r.State = pb.RequestState_REQUEST_STATE_COMPLETED
+	r.ResolvedAt = proto.Int64(max(now.Unix(), r.CreatedAt))
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
 	m.AttemptLeaseUntil = 0
@@ -1228,6 +1249,7 @@ func (s *MemoryStore) DenyRequest(_ context.Context, userID, requestID string, d
 		return nil, ErrInvalidState
 	}
 	r.State = pb.RequestState_REQUEST_STATE_DENIED
+	r.ResolvedAt = proto.Int64(max(now.Unix(), r.CreatedAt))
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
 	r.DenyReason = proto.CloneOf(denyReason)
@@ -1251,6 +1273,7 @@ func (s *MemoryStore) CancelRequest(_ context.Context, userID, hostID, requestID
 		return nil, ErrInvalidState
 	}
 	r.State = pb.RequestState_REQUEST_STATE_CANCELLED
+	r.ResolvedAt = proto.Int64(max(now.Unix(), r.CreatedAt))
 	r.ActiveDeviceId = nil
 	r.SnoozeUntil = nil
 	m.AttemptLeaseUntil = 0

@@ -2837,8 +2837,9 @@ type AuthRequestRecord struct {
 	Attempt        uint32                 `protobuf:"varint,10,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	Payload        *SealedEnvelope        `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`
 	SnoozeUntil    *int64                 `protobuf:"varint,12,opt,name=snooze_until,json=snoozeUntil,proto3,oneof" json:"snooze_until,omitempty"`
-	DenyReason     *SealedEnvelope        `protobuf:"bytes,13,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"` // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
-	Undeliverable  bool                   `protobuf:"varint,14,opt,name=undeliverable,proto3" json:"undeliverable,omitempty"`            // No Agent Access app able to open it could be notified. The request stays open; only meaningful while state is PENDING.
+	DenyReason     *SealedEnvelope        `protobuf:"bytes,13,opt,name=deny_reason,json=denyReason,proto3" json:"deny_reason,omitempty"`        // Optional encrypted DenyReasonPayload; only valid when state is DENIED.
+	Undeliverable  bool                   `protobuf:"varint,14,opt,name=undeliverable,proto3" json:"undeliverable,omitempty"`                   // No Agent Access app able to open it could be notified. The request stays open; only meaningful while state is PENDING.
+	ResolvedAt     *int64                 `protobuf:"varint,15,opt,name=resolved_at,json=resolvedAt,proto3,oneof" json:"resolved_at,omitempty"` // Unix seconds at terminal transition (expires_at for EXPIRED). May be absent on older records.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2969,6 +2970,13 @@ func (x *AuthRequestRecord) GetUndeliverable() bool {
 		return x.Undeliverable
 	}
 	return false
+}
+
+func (x *AuthRequestRecord) GetResolvedAt() int64 {
+	if x != nil && x.ResolvedAt != nil {
+		return *x.ResolvedAt
+	}
+	return 0
 }
 
 type CreateRequestRequest struct {
@@ -4626,7 +4634,7 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\x13mac_presence_update\x18\n" +
 	" \x01(\v2!.agentaccess.v1.MacPresenceUpdateH\x00R\x11macPresenceUpdate\x12L\n" +
 	"\x10requests_changed\x18\v \x01(\v2\x1f.agentaccess.v1.RequestsChangedH\x00R\x0frequestsChangedB\x06\n" +
-	"\x04kind\"\xbf\x04\n" +
+	"\x04kind\"\xf5\x04\n" +
 	"\x11AuthRequestRecord\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x17\n" +
@@ -4647,9 +4655,12 @@ const file_agentaccess_proto_rawDesc = "" +
 	"\fsnooze_until\x18\f \x01(\x03H\x01R\vsnoozeUntil\x88\x01\x01\x12?\n" +
 	"\vdeny_reason\x18\r \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\n" +
 	"denyReason\x12$\n" +
-	"\rundeliverable\x18\x0e \x01(\bR\rundeliverableB\x13\n" +
+	"\rundeliverable\x18\x0e \x01(\bR\rundeliverable\x12$\n" +
+	"\vresolved_at\x18\x0f \x01(\x03H\x02R\n" +
+	"resolvedAt\x88\x01\x01B\x13\n" +
 	"\x11_active_device_idB\x0f\n" +
-	"\r_snooze_until\"`\n" +
+	"\r_snooze_untilB\x0e\n" +
+	"\f_resolved_at\"`\n" +
 	"\x14CreateRequestRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x128\n" +
 	"\apayload\x18\x02 \x01(\v2\x1e.agentaccess.v1.SealedEnvelopeR\apayload\"U\n" +

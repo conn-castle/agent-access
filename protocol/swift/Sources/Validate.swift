@@ -781,6 +781,20 @@ public func validateAuthRequestRecord(_ r: Agentaccess_V1_AuthRequestRecord) thr
     guard r.expiresAt > r.createdAt else {
         throw ProtocolValidationError("expires_at must be > created_at")
     }
+    if r.hasResolvedAt {
+        switch r.state {
+        case .expired:
+            guard r.resolvedAt == r.expiresAt else {
+                throw ProtocolValidationError("resolved_at must equal expires_at when state is EXPIRED")
+            }
+        case .completed, .denied, .cancelled:
+            guard r.resolvedAt >= r.createdAt && r.resolvedAt < r.expiresAt else {
+                throw ProtocolValidationError("resolved_at must be within [created_at, expires_at)")
+            }
+        default:
+            throw ProtocolValidationError("resolved_at is only valid on terminal requests")
+        }
+    }
     if r.hasActiveDeviceID {
         try requireNonEmpty("active_device_id", r.activeDeviceID)
     }

@@ -6,6 +6,7 @@ import UIKit
 
 public enum iOSTab: Hashable, Sendable {
     case requests
+    case history
     case devices
     case settings
 }
@@ -50,6 +51,10 @@ public struct iOSRootView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: iOSTab = .requests
+    @State private var selectedRequestID: String?
+    @State private var requestColumns: NavigationSplitViewVisibility = .all
+
+    private var runsLifecycleSideEffects = true
     @State private var showAddHost = false
     @State private var showQRScanner = false
     @State private var scannedPairingCode: String?
@@ -71,6 +76,32 @@ public struct iOSRootView: View {
         self.pushCoordinator = pushCoordinator
     }
 
+    #if DEBUG
+    public struct CaptureConfiguration {
+        public let tab: iOSTab
+        public let requestID: String?
+
+        public init(tab: iOSTab = .requests, requestID: String? = nil) {
+            self.tab = tab
+            self.requestID = requestID
+        }
+    }
+
+    public init(
+        coordinator: AppCoordinator,
+        safariAuthController: SafariAuthController,
+        pushCoordinator: PushNotificationCoordinator,
+        capture: CaptureConfiguration
+    ) {
+        self.init(coordinator: coordinator, safariAuthController: safariAuthController, pushCoordinator: pushCoordinator)
+        runsLifecycleSideEffects = false
+        _showAddHost = State(initialValue: CaptureScenario.current?.scene == "pairing")
+        _showPaywall = State(initialValue: CaptureScenario.current?.scene == "plan")
+        _selectedTab = State(initialValue: capture.tab)
+        _selectedRequestID = State(initialValue: capture.requestID)
+    }
+    #endif
+
     public var body: some View {
         Group {
             if coordinator.isSignedIn {
@@ -80,14 +111,11 @@ public struct iOSRootView: View {
             }
         }
         .onAppear {
-            pushCoordinator.attach(coordinator: coordinator) {
-                selectedTab = .requests
-                showPaywall = false
-                showAddHost = false
-                showQRScanner = false
-            }
+            guard runsLifecycleSideEffects else { return }
+            pushCoordinator.attach(coordinator: coordinator, onOpenPendingList: returnToRequests)
         }
         .onChange(of: scenePhase) { _, newPhase in
+            guard runsLifecycleSideEffects else { return }
             foregroundRefreshTask?.cancel()
             foregroundRefreshTask = nil
             if newPhase == .active {
@@ -101,7 +129,15 @@ public struct iOSRootView: View {
             }
         }
         .onChange(of: coordinator.activeSession?.sessionInstanceID) { _, newSessionID in
+            if newSessionID != nil {
+                selectedRequestID = nil
+            }
             syncActiveSessionSideEffects(sessionInstanceID: newSessionID)
+        }
+        .onChange(of: coordinator.requests.map(\.id)) { oldIDs, newIDs in
+            if let id = selectedRequestID, oldIDs.contains(id), !newIDs.contains(id) {
+                selectedRequestID = nil
+            }
         }
         .onChange(of: coordinator.activeSession?.isCompleted) { _, _ in
             syncActiveSessionSideEffects(sessionInstanceID: coordinator.activeSession?.sessionInstanceID)
@@ -111,23 +147,21 @@ public struct iOSRootView: View {
         }
         .onChange(of: coordinator.isSignedIn) { _, signedIn in
             if signedIn {
-                Task {
-                    await pushCoordinator.syncTokenIfPossible()
+                if runsLifecycleSideEffects {
+                    Task { await pushCoordinator.syncTokenIfPossible() }
                 }
             } else {
-                pushCoordinator.resetSyncedToken()
-                backgroundTaskKeeper.setActive(false)
-                safariAuthController.syncActiveSession(sessionInstanceID: nil, isCompleted: false, isFailed: false)
-                selectedTab = .requests
-                showPaywall = false
-                showAddHost = false
-                showQRScanner = false
-                scannedPairingCode = nil
+                if runsLifecycleSideEffects {
+                    pushCoordinator.resetSyncedToken()
+                    syncActiveSessionSideEffects(sessionInstanceID: nil)
+                }
+                returnToRequests()
             }
         }
     }
 
     private func syncActiveSessionSideEffects(sessionInstanceID: UUID?) {
+        guard runsLifecycleSideEffects else { return }
         let isCompleted = coordinator.activeSession?.isCompleted ?? false
         let isFailed = coordinator.activeSession?.isFailed ?? false
         safariAuthController.syncActiveSession(
@@ -142,6 +176,7 @@ public struct iOSRootView: View {
     // MARK: - Scene & Foreground Lifecycle
 
     func handleScenePhaseChange(_ newPhase: ScenePhase) async {
+        guard runsLifecycleSideEffects else { return }
         DiagnosticLog.info("ios.lifecycle", "scene_phase_change", fields: [
             "phase": "\(newPhase)",
             "signed_in": coordinator.isSignedIn ? "true" : "false",
@@ -169,7 +204,7 @@ public struct iOSRootView: View {
     }
 
     func refreshForegroundAccountAndRequests() async {
-        guard !Task.isCancelled, coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
+        guard runsLifecycleSideEffects, !Task.isCancelled, coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
         if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
             await coordinator.retryAccountKeySync()
         } else {
@@ -201,7 +236,10 @@ public struct iOSRootView: View {
                 Text("Agent Access")
                     .font(.largeTitle.bold())
 
-                Text("When an AI agent needs you to sign in, get the request here and finish it in seconds. End-to-end encrypted.")
+                Text("Sign in to get requests")
+                    .font(.title3.weight(.semibold))
+
+                Text("Complete agent sign-ins on your Apple devices. End-to-end encrypted.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -229,7 +267,7 @@ public struct iOSRootView: View {
             .id(colorScheme)
             .frame(height: 50)
             .frame(maxWidth: 320)
-            .disabled(coordinator.isBusy)
+            .disabled(coordinator.isBusy || !runsLifecycleSideEffects)
 
             if coordinator.isBusy {
                 ProgressView("Signing in…")
@@ -252,25 +290,28 @@ public struct iOSRootView: View {
 
     private var signedInTabView: some View {
         TabView(selection: $selectedTab) {
-            requestsTab
-                .tabItem {
-                    Label("Requests", systemImage: "checkmark.shield")
-                }
-                .badge(coordinator.pendingCount)
-                .tag(iOSTab.requests)
+            Tab("Requests", systemImage: "checkmark.shield", value: .requests) {
+                requestsTab
+            }
+            .badge(coordinator.pendingCount)
+            .accessibilityIdentifier("tab.requests")
 
-            devicesTab
-                .tabItem {
-                    Label("Devices", systemImage: "desktopcomputer")
-                }
-                .tag(iOSTab.devices)
+            Tab("History", systemImage: "clock.arrow.circlepath", value: .history) {
+                HistoryView(coordinator: coordinator)
+            }
+            .accessibilityIdentifier("tab.history")
 
-            settingsTab
-                .tabItem {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .tag(iOSTab.settings)
+            Tab("Devices", systemImage: "desktopcomputer", value: .devices) {
+                DevicesView(coordinator: coordinator, onAddHost: presentAddHost, refreshOnEntry: runsLifecycleSideEffects)
+            }
+            .accessibilityIdentifier("tab.devices")
+
+            Tab("Settings", systemImage: "gearshape", value: .settings) {
+                settingsTab
+            }
+            .accessibilityIdentifier("tab.settings")
         }
+        .tabViewStyle(.sidebarAdaptable)
         .sheet(isPresented: $showAddHost) {
             addHostSheet
         }
@@ -284,50 +325,58 @@ public struct iOSRootView: View {
     }
 
     private var requestsTab: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if let forwarderError = safariAuthController.lastForwarderError {
-                    StatusBanner(
-                        tone: .error,
-                        message: forwarderError,
-                        onDismiss: { safariAuthController.clearForwarderError() }
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+        WideLayoutReader { isWide in
+            // An empty queue has nothing to select, so its status uses the full width.
+            if isWide && (!coordinator.requests.isEmpty || coordinator.activeSession != nil) {
+                NavigationSplitView(columnVisibility: $requestColumns) {
+                    requestView(.splitQueue(selectedID: selectedRequestID, onSelect: selectRequest))
+                        .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 330)
+                } detail: {
+                    requestView(.detail(selectedRequestID))
                 }
-
-                RequestListView(
-                    coordinator: coordinator,
-                    onAddHost: {
-                        scannedPairingCode = nil
-                        showAddHost = true
-                    },
-                    onShowPaywall: {
-                        showPaywall = true
-                    },
-                    forwarderError: safariAuthController.lastForwarderError
-                )
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                NavigationStack {
+                    requestView(.compactQueue(onSelect: selectRequest))
+                        .navigationDestination(item: $selectedRequestID) { requestID in
+                            requestView(.detail(requestID, showsBanners: true))
+                        }
+                }
             }
         }
     }
 
-    private var devicesTab: some View {
-        NavigationStack {
-            DevicesView(
-                coordinator: coordinator,
-                onAddHost: { showAddHost = true }
-            )
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        scannedPairingCode = nil
-                        showAddHost = true
-                    } label: {
-                        Label("Add Host", systemImage: "plus")
-                    }
-                }
-            }
-        }
+    private func selectRequest(_ requestID: String) {
+        selectedRequestID = requestID
+    }
+
+    private func requestView(_ presentation: RequestListView.Presentation) -> some View {
+        RequestListView(
+            coordinator: coordinator,
+            onAddHost: presentAddHost,
+            onShowPaywall: { showPaywall = true },
+            forwarderError: safariAuthController.lastForwarderError,
+            onDismissForwarderError: { safariAuthController.clearForwarderError() },
+            onCopyText: runsLifecycleSideEffects ? nil : { _ in true },
+            presentation: presentation,
+            loadsAutomatically: runsLifecycleSideEffects
+        )
+        .toolbarTitleDisplayMode(.inlineLarge)
+    }
+
+    private func returnToRequests() {
+        selectedTab = .requests
+        selectedRequestID = nil
+        requestColumns = .all
+        showPaywall = false
+        showAddHost = false
+        showQRScanner = false
+        scannedPairingCode = nil
+    }
+
+    private func presentAddHost() {
+        scannedPairingCode = nil
+        showAddHost = true
     }
 
     private var addHostSheet: some View {
@@ -335,7 +384,7 @@ public struct iOSRootView: View {
             AddHostView(
                 coordinator: coordinator,
                 onScanQR: {
-                    showQRScanner = true
+                    if runsLifecycleSideEffects { showQRScanner = true }
                 },
                 onPaired: { _ in
                     showAddHost = false
@@ -358,29 +407,27 @@ public struct iOSRootView: View {
     }
 
     private var settingsTab: some View {
-        NavigationStack {
-            SettingsView(
-                coordinator: coordinator,
-                onShowPaywall: {
-                    showPaywall = true
-                },
-                onStartedTestSession: {
-                    selectedTab = .requests
-                },
-                onRequestDeleteAccountReauth: {
-                    performDeleteAccountReauth()
-                }
-            )
-            .alert("Account Deletion Failed", isPresented: Binding(
-                get: { deleteAccountError != nil },
-                set: { if !$0 { deleteAccountError = nil } }
-            )) {
-                Button("OK", role: .cancel) {
-                    deleteAccountError = nil
-                }
-            } message: {
-                Text(deleteAccountError ?? "")
+        SettingsView(
+            coordinator: coordinator,
+            onShowPaywall: {
+                showPaywall = true
+            },
+            onStartedTestSession: {
+                selectedTab = .requests
+            },
+            onRequestDeleteAccountReauth: {
+                performDeleteAccountReauth()
             }
+        )
+        .alert("Account Deletion Failed", isPresented: Binding(
+            get: { deleteAccountError != nil },
+            set: { if !$0 { deleteAccountError = nil } }
+        )) {
+            Button("OK", role: .cancel) {
+                deleteAccountError = nil
+            }
+        } message: {
+            Text(deleteAccountError ?? "")
         }
     }
 
@@ -417,6 +464,7 @@ public struct iOSRootView: View {
     }
 
     private func performDeleteAccountReauth() {
+        guard runsLifecycleSideEffects else { return }
         deleteAccountError = nil
         Task {
             do {

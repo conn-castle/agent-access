@@ -23,6 +23,7 @@ public final class FloatingPanelViewModel {
     public var isExpanded: Bool = false
     public var pendingCount: Int = 0
     public var hasActiveSession: Bool = false
+    var infoPresented = false
     public var scopedRequestID: String?
 
     public init() {}
@@ -46,13 +47,15 @@ public final class FloatingPanelController {
     private let onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)?
     private var previousHadActiveSession: Bool = false
     private var frontRequestID: String?
+    private var visibleRequests: [DecryptedRequest] = []
     private var draggedTopLeft: NSPoint?
     public let hostingController: NSHostingController<FloatingPanelRootView>
 
     public init(
         coordinator: AppCoordinator,
         visibleFrameProvider: (@MainActor () -> NSRect?)? = nil,
-        onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil
+        onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil,
+        fixture: Bool = false
     ) {
         self.visibleFrameProvider = visibleFrameProvider
         self.onDisplayedUnlockedRequests = onDisplayedUnlockedRequests
@@ -84,7 +87,8 @@ public final class FloatingPanelController {
             },
             onCollapse: {
                 weakSelf?.collapse()
-            }
+            },
+            fixture: fixture
         )
         let hostingController = NSHostingController(rootView: rootView)
         // AppKit owns explicit collapsed/expanded sizing; never let SwiftUI intrinsic sizing drive NSPanel layout.
@@ -144,7 +148,7 @@ public final class FloatingPanelController {
     }
 
     public func update(requests: [DecryptedRequest], activeSession: ActiveLiveSession?) {
-        let visibleRequests = Self.visiblePanelRequests(from: requests)
+        visibleRequests = Self.visiblePanelRequests(from: requests)
         let pendingRequests = requests.filter { $0.state == .pending }
         viewModel.pendingCount = pendingRequests.count
         viewModel.hasActiveSession = (activeSession != nil)
@@ -175,18 +179,40 @@ public final class FloatingPanelController {
             panel.orderFrontRegardless()
         }
 
-        if !pendingRequests.isEmpty {
-            onDisplayedUnlockedRequests?(pendingRequests.map(\.id))
-        }
+        reportDisplayedRequests()
     }
 
     public func expand() {
+        reveal(requestID: panel.displayedRequestID)
+    }
+
+    @discardableResult
+    func expand(requestID: String) -> Bool {
+        let canShow = viewModel.hasActiveSession
+            ? frontRequestID == requestID
+            : visibleRequests.contains { $0.id == requestID }
+        guard canShow else { return false }
+        reveal(requestID: requestID)
+        return true
+    }
+
+    private func reveal(requestID: String?) {
         viewModel.isExpanded = true
-        viewModel.scopedRequestID = panel.displayedRequestID
+        viewModel.scopedRequestID = requestID
+        setDisplayedRequest(requestID)
         applyExplicitFrame(size: Self.expandedSize)
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        reportDisplayedRequests()
+    }
+
+    private func reportDisplayedRequests() {
+        guard panel.isVisible, !viewModel.hasActiveSession else { return }
+        let displayedIDs = visibleRequests.filter { request in
+            request.state == .pending && (!viewModel.isExpanded || request.id == viewModel.scopedRequestID)
+        }.map(\.id)
+        if !displayedIDs.isEmpty { onDisplayedUnlockedRequests?(displayedIDs) }
     }
 
     public func collapse() {
@@ -208,6 +234,7 @@ public final class FloatingPanelController {
         viewModel.isExpanded = false
         viewModel.scopedRequestID = nil
         frontRequestID = nil
+        visibleRequests = []
         setDisplayedRequest(nil)
         applyExplicitFrame(size: Self.collapsedSize)
         panel.orderOut(nil)
@@ -221,18 +248,21 @@ public final class FloatingPanelController {
     }
 
     private func applyExplicitFrame(size: NSSize) {
-        let target: NSRect
+        let available = visibleFrame(on: draggedTopLeft == nil ? nil : panel.screen)
+        let size = available.map {
+            NSSize(width: min(size.width, $0.width), height: min(size.height, $0.height))
+        } ?? size
+        let preferred: NSRect
         if let draggedTopLeft {
             let origin = NSPoint(x: draggedTopLeft.x, y: draggedTopLeft.y - size.height)
-            target = reachableFrame(NSRect(origin: origin, size: size), in: visibleFrame(on: panel.screen))
-        } else if let visibleFrame = visibleFrame(on: nil) {
-            target = Self.topRightFrame(for: size, in: visibleFrame)
+            preferred = NSRect(origin: origin, size: size)
+        } else if let available {
+            preferred = Self.topRightFrame(for: size, in: available)
         } else {
-            target = NSRect(origin: panel.frame.origin, size: size)
+            preferred = NSRect(origin: panel.frame.origin, size: size)
         }
-        if panel.frame == target {
-            return
-        }
+        let target = reachableFrame(preferred, in: available)
+        if panel.frame == target { return }
         panel.setContentSize(size)
         panel.setFrame(target, display: true)
     }
@@ -266,17 +296,20 @@ public struct FloatingPanelRootView: View {
     @Bindable private var viewModel: FloatingPanelViewModel
     private let onExpand: () -> Void
     private let onCollapse: () -> Void
+    private let fixture: Bool
 
     public init(
         coordinator: AppCoordinator,
         viewModel: FloatingPanelViewModel,
         onExpand: @escaping () -> Void,
-        onCollapse: @escaping () -> Void
+        onCollapse: @escaping () -> Void,
+        fixture: Bool = false
     ) {
         self.coordinator = coordinator
         self.viewModel = viewModel
         self.onExpand = onExpand
         self.onCollapse = onCollapse
+        self.fixture = fixture
     }
 
     public var body: some View {
@@ -288,6 +321,7 @@ public struct FloatingPanelRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onPreferenceChange(RequestInfoPresented.self) { viewModel.infoPresented = $0 }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -367,7 +401,7 @@ public struct FloatingPanelRootView: View {
                         .padding(6)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
+                .keyboardShortcut(viewModel.infoPresented ? nil : .cancelAction)
                 .help("Collapse panel")
                 .accessibilityLabel("Collapse panel")
             }
@@ -378,8 +412,11 @@ public struct FloatingPanelRootView: View {
             RequestListView(
                 coordinator: coordinator,
                 includeSnoozed: false,
-                scopedRequestID: viewModel.scopedRequestID
+                scopedRequestID: viewModel.scopedRequestID,
+                onCopyText: fixture ? { _ in true } : nil,
+                loadsAutomatically: !fixture
             )
+
         }
     }
 }

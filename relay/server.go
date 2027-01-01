@@ -426,6 +426,7 @@ func (s *Server) registerRoutes() {
 	// Auth requests (always return immediately; no wait_seconds long-poll).
 	s.mux.HandleFunc("POST /v1/requests", s.requireAuth(s.handleCreateRequest))
 	s.mux.HandleFunc("GET /v1/requests", s.requireAuth(s.handleListRequests))
+	s.mux.HandleFunc("GET /v1/requests/history", s.requireAuth(s.handleRequestHistory))
 	s.mux.HandleFunc("GET /v1/requests/{id}", s.requireAuth(s.handleGetRequest))
 	s.mux.HandleFunc("POST /v1/requests/{id}/cancel", s.requireAuth(s.handleCancelRequest))
 	s.mux.HandleFunc("POST /v1/requests/{id}/ready", s.requireAuth(s.handleReadyRequest))
@@ -1506,6 +1507,29 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request, prin
 		return
 	}
 	s.writeProto(w, http.StatusOK, &pb.ListRequestsResponse{Requests: active})
+}
+
+func (s *Server) handleRequestHistory(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {
+	if principal.Kind == PrincipalHost {
+		s.writeError(w, http.StatusForbidden, pb.ErrorCode_ERROR_CODE_UNAUTHORIZED, "user or device token required")
+		return
+	}
+	records, err := s.store.ListRequestHistory(r.Context(), principal.UserID, s.clock.Now())
+	if err != nil {
+		s.logger.Error("failed listing request history", slog.String("error", err.Error()))
+		s.writeStoreError(w, err)
+		return
+	}
+	resp := &pb.ListRequestsResponse{Requests: records}
+	// Leave room under Lambda's 6 MB response limit for base64 and the proxy wrapper.
+	const maxHistoryResponseBytes = 4 * 1024 * 1024
+	if size := proto.Size(resp); size > maxHistoryResponseBytes {
+		s.logger.Error("request history exceeds response size limit", slog.Int("bytes", size))
+		s.writeError(w, http.StatusInternalServerError, pb.ErrorCode_ERROR_CODE_SERVICE_UNREACHABLE, "request history exceeds response size limit")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeProto(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, principal *AuthPrincipal) {

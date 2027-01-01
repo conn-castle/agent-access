@@ -156,6 +156,10 @@ private final class MockRelayClient: RelayClientProtocol, @unchecked Sendable {
         try await approvePairingHandler(lookupID, request)
     }
 
+    var history = Agentaccess_V1_ListRequestsResponse()
+
+    func requestHistory() async throws -> Agentaccess_V1_ListRequestsResponse { history }
+
     func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse {
         try await listRequestsHandler(nil)
     }
@@ -353,6 +357,8 @@ private func makeEncryptedRecord(
     attempt: UInt32 = 0,
     createdAt: Int64 = 1_700_000_000,
     expiresAt: Int64 = 2_000_000_000,
+    command: [String] = ["gh", "auth", "login"],
+    reason: String = "Authenticate GitHub CLI for repo access",
     ttlSeconds: UInt32? = 300
 ) throws -> Agentaccess_V1_AuthRequestRecord {
     let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: hostID)
@@ -369,8 +375,8 @@ private func makeEncryptedRecord(
     requester.kind = .agent(agent)
 
     var payload = Agentaccess_V1_RequestPayload()
-    payload.command = ["gh", "auth", "login"]
-    payload.reason = "Authenticate GitHub CLI for repo access"
+    payload.command = command
+    payload.reason = reason
     payload.project = project
     payload.account = "work-profile"
     payload.requester = requester
@@ -2576,4 +2582,54 @@ private func waitUntil(
     #expect(loopbackHandler.reconciledContexts.last?.discoveredLoopbackTargets.isEmpty == true)
 
     await coordinator.abortActiveSession()
+}
+
+@Test @MainActor func historyPreservesUnreadableRowsWithoutChangingQueue() async throws {
+    let keychain = InMemoryKeychainStore()
+    let relay = MockRelayClient()
+    let key = try E2EE.generateAccountKey()
+    try keychain.saveAccountKey(key, userID: "11111111-1111-1111-1111-111111111111")
+    let coordinator = makeCoordinator(keychain: keychain, relay: relay)
+    try await coordinator.signInWithApple(identityToken: "tok")
+    var completed = try makeEncryptedRecord(accountKey: key, requestID: "req_00000000000000000000000000000001", state: .completed)
+    completed.resolvedAt = completed.createdAt + 20
+    let unreadable = try makeEncryptedRecord(accountKey: E2EE.generateAccountKey(),
+        requestID: "req_00000000000000000000000000000002", state: .expired)
+    let denied = try makeEncryptedRecord(accountKey: key, requestID: "req_00000000000000000000000000000003",
+        hostName: "https://example.invalid/?code=private", state: .denied,
+        command: ["cli", "--token", "synthetic"], reason: "Your device code is TEST-1234")
+    relay.history.requests = [completed, unreadable, denied]
+    let rows = try await coordinator.requestHistory()
+    #expect(rows.map(\.id) == [completed.id, unreadable.id, denied.id])
+    #expect(rows[0].details?.command == "gh auth login")
+    #expect(rows[0].resolved == rows[0].requested.addingTimeInterval(20))
+    #expect(rows[1].details == nil)
+    #expect(rows[1].resolved == Date(timeIntervalSince1970: Double(unreadable.expiresAt)))
+    #expect(rows[2].resolved == nil)
+    #expect(rows[2].details?.host == "Hidden for privacy")
+    #expect(rows[2].details?.reason == "Hidden for privacy")
+    #expect(rows[2].details?.command == "Hidden for privacy")
+    #expect(coordinator.requests.isEmpty)
+    relay.history.requests[0].userID = "another"
+    await #expect(throws: RelayClientError.self) { try await coordinator.requestHistory() }
+    relay.history.requests = [completed, completed]
+    await #expect(throws: RelayClientError.self) { try await coordinator.requestHistory() }
+    relay.history.requests = [denied]
+    relay.history.requests[0].state = .pending
+    await #expect(throws: RelayClientError.self) { try await coordinator.requestHistory() }
+}
+
+@Test func requestMetadataDistinguishesAuthDescriptionsFromCredentials() {
+    for value in ["Renew GitHub token", "Refresh AWS credentials", "Need authorization to deploy",
+                  "az login --use-device-code", "project-with-an-ordinary-long-directory-name",
+                  "az login --tenant 12345678-1234-1234-1234-1234567890ab",
+                  "aws sso login --profile prod-us-east-1-administrator-access",
+                  "agent-access-ui-revamp-20270101-staging"] {
+        #expect(URLUtilities.safeRequestMetadata(value) == value)
+    }
+    for value in ["Authorization: Bearer sample", "cli --api-key example", "cli --access-token=example",
+                  "127.0.0.1:8080/callback", "device code: ABCD-EFGH", "ghp_synthetic",
+                  "abc12345678901234567890123456789"] {
+        #expect(URLUtilities.safeRequestMetadata(value) == "Hidden for privacy")
+    }
 }

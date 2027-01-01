@@ -308,6 +308,18 @@ func (m *memDynamoDB) Query(_ context.Context, params *dynamodb.QueryInput, _ ..
 			"cursor": &types.AttributeValueMemberS{Value: memCompositeKey(attrString(last["pk"]), attrString(last["sk"]))},
 		}
 	}
+	if filter := aws.ToString(params.FilterExpression); filter != "" {
+		out.Items = nil
+		for _, item := range matched[start:end] {
+			keep, err := evalCondition(filter, item, params.ExpressionAttributeNames, params.ExpressionAttributeValues)
+			if err != nil {
+				return nil, err
+			}
+			if keep {
+				out.Items = append(out.Items, item)
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -1535,6 +1547,84 @@ func TestDynamoDBStoreWithRelayServerIntegration(t *testing.T) {
 	_ = proto.Unmarshal(w.Body.Bytes(), &rec)
 	if rec.State != pb.RequestState_REQUEST_STATE_DENIED {
 		t.Fatalf("expected DENIED state, got %v", rec.State)
+	}
+	if code := doProto(t, srv.Handler(), http.MethodGet, "/v1/requests/history", hostToken, nil, nil); code != http.StatusForbidden {
+		t.Fatalf("host history status=%d, want 403", code)
+	}
+}
+
+func TestRequestHistoryHTTP(t *testing.T) {
+	ctx := context.Background()
+	store, db := newTestDDBStore(t)
+	db.queryPage = 2
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	srv := NewServer(store, newFakeClock(now), nil, nil, DefaultConfig())
+	const path = "/v1/requests/history"
+	const token = "history-device-token"
+	uid, _, _, _, err := store.SignInWithApple(ctx, "history-sub", "Phone", pb.DevicePlatform_DEVICE_PLATFORM_IOS, token, e2ee.HashToken(token), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const other = "another-account"
+	if err := store.EnsureAccount(ctx, other, now.Add(time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	add := func(id int, user string, state pb.RequestState, created, expires time.Time) {
+		t.Helper()
+		reqID := testReqID(id)
+		if err := store.CreateRequest(ctx, &pb.AuthRequestRecord{
+			Id: reqID, UserId: user, HostId: "history-host", State: state,
+			CreatedAt: created.Unix(), TriggerAt: created.Unix(), EscalateAt: created.Unix(), ExpiresAt: expires.Unix(),
+			Payload: dummyEnvelope(t, make([]byte, e2ee.KeySize), reqID, "history-host"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, completed := pb.RequestState_REQUEST_STATE_PENDING, pb.RequestState_REQUEST_STATE_COMPLETED
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	expires := now.Add(time.Hour)
+	add(1, uid, completed, cutoff.Add(-time.Second), expires)
+	add(2, uid, completed, cutoff.Add(-time.Second), expires)
+	add(3, uid, pending, now, expires)
+	add(4, uid, completed, cutoff, expires)
+	add(5, uid, pending, now.Add(-time.Hour), now)
+	add(6, other, completed, now, expires)
+
+	if code := doProto(t, srv.Handler(), http.MethodGet, path, "", nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated history status=%d, want 401", code)
+	}
+	get := func() []*pb.AuthRequestRecord {
+		t.Helper()
+		var resp pb.ListRequestsResponse
+		if code := doProto(t, srv.Handler(), http.MethodGet, path+"?user_id="+other, token, nil, &resp); code != http.StatusOK {
+			t.Fatalf("history status=%d", code)
+		}
+		if err := protocol.ValidateListRequestsResponse(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Requests
+	}
+	got := get()
+	if len(got) != 2 || got[0].Id != testReqID(5) || got[0].State != pb.RequestState_REQUEST_STATE_EXPIRED ||
+		got[0].GetResolvedAt() != now.Unix() || got[1].Id != testReqID(4) || got[1].ResolvedAt != nil {
+		t.Fatalf("history should show derived expiry and the legacy record on the cutoff: %v", got)
+	}
+	if meta, err := store.GetRequestMeta(ctx, testReqID(5)); err != nil || meta.Record.State != pending {
+		t.Fatalf("history read changed the stored request: %v, %v", meta, err)
+	}
+
+	for id := 10; id <= 110; id++ {
+		add(id, uid, completed, now.Add(-time.Second), expires)
+	}
+	add(111, uid, completed, now, expires)
+	got = get()
+	if len(got) != 100 || got[0].Id != testReqID(111) {
+		t.Fatalf("history must find the newest record on the last DynamoDB page and cap at 100, got %d records", len(got))
+	}
+	for i, rec := range got[1:] {
+		if want := testReqID(10 + i); rec.Id != want {
+			t.Fatalf("history[%d] id=%q, want %q", i+1, rec.Id, want)
+		}
 	}
 }
 

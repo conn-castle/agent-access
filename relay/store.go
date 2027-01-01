@@ -20,6 +20,25 @@ var (
 	ErrHostOffline       = errors.New("host offline")
 )
 
+const (
+	requestHistoryWindow = 7 * 24 * time.Hour
+	maxHistoryRequests   = 100
+)
+
+func newestRequestHistory(records []*pb.AuthRequestRecord) []*pb.AuthRequestRecord {
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].CreatedAt == records[j].CreatedAt {
+			return records[i].Id < records[j].Id
+		}
+		return records[i].CreatedAt > records[j].CreatedAt
+	})
+	if len(records) > maxHistoryRequests {
+		clear(records[maxHistoryRequests:])
+		return records[:maxHistoryRequests]
+	}
+	return records
+}
+
 // WSRole identifies the authenticated role of a WebSocket connection.
 type WSRole string
 
@@ -224,6 +243,7 @@ type Store interface {
 	GetRequest(ctx context.Context, requestID string, now time.Time) (*pb.AuthRequestRecord, error)
 	GetRequestMeta(ctx context.Context, requestID string) (*RequestMeta, error)
 	ListActiveRequests(ctx context.Context, userID string, now time.Time) ([]*pb.AuthRequestRecord, error)
+	ListRequestHistory(ctx context.Context, userID string, now time.Time) ([]*pb.AuthRequestRecord, error)
 	ListActiveRequestMetas(ctx context.Context, userID string) ([]*RequestMeta, error)
 	TryAcquireReadyLock(ctx context.Context, userID, requestID, deviceID string, leaseUntil, now time.Time) (*pb.AuthRequestRecord, error)
 	ReleaseReadyLock(ctx context.Context, requestID string, attempt uint32, now time.Time) (*pb.AuthRequestRecord, bool, error)

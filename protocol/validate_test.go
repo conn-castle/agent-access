@@ -729,6 +729,14 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		if err := ValidateAuthRequestRecord(rec); err != nil {
 			t.Fatalf("expected valid %v record, got %v", st, err)
 		}
+		resolved := rec.CreatedAt
+		if st == pb.RequestState_REQUEST_STATE_EXPIRED {
+			resolved = rec.ExpiresAt
+		}
+		rec.ResolvedAt = i64Ptr(resolved)
+		if err := ValidateAuthRequestRecord(rec); err != nil {
+			t.Fatalf("expected valid resolved_at for %v, got %v", st, err)
+		}
 		rec.DenyReason = validSealedEnvelope()
 		if err := ValidateAuthRequestRecord(rec); (err == nil) != (st == pb.RequestState_REQUEST_STATE_DENIED) {
 			t.Fatalf("unexpected deny_reason validation for %v: %v", st, err)
@@ -753,6 +761,15 @@ func TestValidateAuthRequestRecord(t *testing.T) {
 		{"zero escalate_at", func(r *pb.AuthRequestRecord) { r.EscalateAt = 0 }},
 		{"zero expires_at", func(r *pb.AuthRequestRecord) { r.ExpiresAt = 0 }},
 		{"expires_at <= created_at", func(r *pb.AuthRequestRecord) { r.ExpiresAt = r.CreatedAt }},
+		{"resolved_at on pending", func(r *pb.AuthRequestRecord) { r.ResolvedAt = i64Ptr(r.CreatedAt) }},
+		{"resolved_at before creation", func(r *pb.AuthRequestRecord) {
+			r.State = pb.RequestState_REQUEST_STATE_COMPLETED
+			r.ResolvedAt = i64Ptr(r.CreatedAt - 1)
+		}},
+		{"expired resolved_at differs from expires_at", func(r *pb.AuthRequestRecord) {
+			r.State = pb.RequestState_REQUEST_STATE_EXPIRED
+			r.ResolvedAt = i64Ptr(r.ExpiresAt + 1)
+		}},
 		{"empty active_device_id when set", func(r *pb.AuthRequestRecord) { r.ActiveDeviceId = strPtr("  ") }},
 		{"in-progress missing active_device_id", func(r *pb.AuthRequestRecord) {
 			r.State = pb.RequestState_REQUEST_STATE_IN_PROGRESS

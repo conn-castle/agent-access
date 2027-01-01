@@ -6,243 +6,351 @@ import AppKit
 import UIKit
 #endif
 
-public struct DevicesView: View {
-    @Bindable private var coordinator: AppCoordinator
-    private let onAddHost: (() -> Void)?
+public enum PairedDeviceSelection: Hashable, Sendable {
+    case host(String)
+    case device(String)
 
-    @State private var pendingRevokeID: String?
-    @State private var pendingRevokeName: String = ""
-    @State private var pendingRevokeIsCurrentDevice: Bool = false
+    var id: String {
+        switch self {
+        case .host(let id), .device(let id): id
+        }
+    }
+
+    var isHost: Bool {
+        if case .host = self { return true }
+        return false
+    }
+}
+
+public struct DevicesView: View {
+    private let coordinator: AppCoordinator
+    private let onAddHost: (() -> Void)?
+    private let onSelect: ((PairedDeviceSelection) -> Void)?
+    private let refreshOnEntry: Bool
+    #if os(iOS)
+    @State private var selection: PairedDeviceSelection?
+    #endif
 
     public init(
         coordinator: AppCoordinator,
-        onAddHost: (() -> Void)? = nil
+        onAddHost: (() -> Void)? = nil,
+        onSelect: ((PairedDeviceSelection) -> Void)? = nil,
+        refreshOnEntry: Bool = true
     ) {
         self.coordinator = coordinator
         self.onAddHost = onAddHost
+        self.onSelect = onSelect
+        self.refreshOnEntry = refreshOnEntry
+        #if DEBUG && os(iOS)
+        if CaptureScenario.current?.scene == "revoke" {
+            _selection = State(initialValue: .host("build-host"))
+        }
+        #endif
     }
 
     public var body: some View {
-        List {
-            if let error = coordinator.lastError {
-                Section {
-                    StatusBanner(
-                        tone: .error,
-                        message: error,
-                        onDismiss: { coordinator.clearError() }
-                    )
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                }
-            }
-
-            Section("Hosts") {
-                if coordinator.hosts.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("No paired hosts yet. Run `agent-access init` on a machine to pair it.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-
-                        if let onAddHost {
-                            Button("Pair a Host", action: onAddHost)
-                                .buttonStyle(PrimaryActionButtonStyle(compact: true))
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } else {
-                    ForEach(coordinator.hosts, id: \.id) { host in
-                        HStack(spacing: 12) {
-                            Image(systemName: "terminal")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(host.name)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-
-                                Text(coordinator.localPairedHostIDs.contains(host.id) ? "This Mac" : "Paired host")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Spacer(minLength: 8)
-
-                            Button("Revoke", role: .destructive) {
-                                pendingRevokeID = host.id
-                                pendingRevokeName = host.name
-                                pendingRevokeIsCurrentDevice = false
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.subheadline)
-                            .foregroundStyle(.red)
-                        }
-                        .contextMenu {
-                            if coordinator.platform == .macos {
-                                let isLocal = coordinator.localPairedHostIDs.contains(host.id)
-                                Button {
-                                    do {
-                                        try coordinator.setLocalMacHost(host.id, isLocal: !isLocal)
-                                    } catch {
-                                        coordinator.lastError = error.localizedDescription
-                                    }
-                                } label: {
-                                    Label(
-                                        isLocal ? "Unmark as This Mac" : "Mark as This Mac",
-                                        systemImage: isLocal ? "laptopcomputer.slash" : "laptopcomputer"
-                                    )
-                                }
-                            }
-                            Button {
-                                copyID(host.id)
-                            } label: {
-                                Label("Copy Host ID", systemImage: "doc.on.doc")
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("Your Devices") {
-                if coordinator.devices.isEmpty {
-                    Text("No registered Apple devices.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(coordinator.devices, id: \.id) { device in
-                        let isCurrent = device.id == coordinator.deviceID
-                        HStack(spacing: 12) {
-                            Image(systemName: platformSymbol(device.platform))
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(device.name)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-
-                                HStack(spacing: 6) {
-                                    Text(platformLabel(device.platform))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize()
-
-                                    if isCurrent {
-                                        Text("This Device")
-                                            .font(.caption2.weight(.medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                            .foregroundStyle(.tint)
-                                            .fixedSize()
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Button("Revoke", role: .destructive) {
-                                pendingRevokeID = device.id
-                                pendingRevokeName = device.name
-                                pendingRevokeIsCurrentDevice = isCurrent
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.subheadline)
-                            .foregroundStyle(.red)
-                            .fixedSize()
-                        }
-                        .contextMenu {
-                            Button {
-                                copyID(device.id)
-                            } label: {
-                                Label("Copy Device ID", systemImage: "doc.on.doc")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Devices")
-        .task {
-            guard coordinator.isSignedIn else { return }
-            do {
-                try await coordinator.refreshDevices()
-            } catch is CancellationError {
-                // Ignore task cancellation.
-            } catch {
-                coordinator.lastError = error.localizedDescription
-            }
-        }
-        .refreshable {
-            do {
-                try await coordinator.refreshDevices()
-            } catch is CancellationError {
-                // Ignore task cancellation.
-            } catch {
-                coordinator.lastError = error.localizedDescription
-            }
-        }
-        .confirmationDialog(
-            pendingRevokeIsCurrentDevice
-                ? "Revoke this device?"
-                : "Revoke \(pendingRevokeName)?",
-            isPresented: Binding(
-                get: { pendingRevokeID != nil },
-                set: { if !$0 { pendingRevokeID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(pendingRevokeIsCurrentDevice ? "Revoke & Sign Out" : "Revoke", role: .destructive) {
-                guard let id = pendingRevokeID else { return }
-                pendingRevokeID = nil
-                Task {
-                    do {
-                        try await coordinator.revokeDeviceOrHost(id: id)
-                    } catch is CancellationError {
-                        // Ignore task cancellation.
-                    } catch {
-                        coordinator.lastError = error.localizedDescription
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingRevokeID = nil
-            }
-        } message: {
-            if pendingRevokeIsCurrentDevice {
-                Text("You will be signed out on this device and any active session will stop.")
-            } else {
-                Text("\(pendingRevokeName) will stop receiving requests immediately.")
-            }
-        }
-    }
-
-    private func platformLabel(_ platform: Agentaccess_V1_DevicePlatform) -> String {
-        switch platform {
-        case .macos: return "macOS"
-        case .ios: return "iOS"
-        case .ipados: return "iPadOS"
-        default: return "Apple"
-        }
-    }
-
-    private func platformSymbol(_ platform: Agentaccess_V1_DevicePlatform) -> String {
-        switch platform {
-        case .macos: return "laptopcomputer"
-        case .ios: return "iphone"
-        case .ipados: return "ipad"
-        default: return "apple.logo"
-        }
-    }
-
-    private func copyID(_ value: String) {
         #if os(macOS)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-        #elseif os(iOS)
-        UIPasteboard.general.string = value
+        VStack(alignment: .leading, spacing: 12) {
+            if let error = coordinator.lastError {
+                StatusBanner(tone: .error, message: error, onDismiss: coordinator.clearError)
+            }
+            PreferenceGroup("Hosts", actionTitle: onAddHost == nil ? nil : "Add Host…", action: onAddHost) {
+                hostRows
+            }
+            PreferenceGroup("Your Devices") {
+                deviceRows
+            }
+        }
+        .task {
+            if refreshOnEntry { await refreshDevices() }
+        }
+        #else
+        WideLayoutReader { isWide in
+            if isWide {
+                NavigationSplitView {
+                    deviceList
+                } detail: {
+                    if let selection {
+                        detail(for: selection)
+                    } else {
+                        ContentUnavailableView("Select a device or host", systemImage: "laptopcomputer.and.iphone")
+                    }
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                NavigationStack {
+                    deviceList
+                        .navigationDestination(item: $selection) { detail(for: $0) }
+                }
+            }
+        }
+        .task {
+            if refreshOnEntry { await refreshDevices() }
+        }
         #endif
+    }
+
+    #if os(iOS)
+    private var deviceList: some View {
+        List(selection: $selection) {
+            if let error = coordinator.lastError {
+                StatusBanner(tone: .error, message: error, onDismiss: coordinator.clearError)
+            }
+            Section("Hosts") { hostRows }
+            Section("Your Devices") { deviceRows }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable { await refreshDevices() }
+        .navigationTitle("Devices")
+        .toolbar {
+            if let onAddHost {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: onAddHost) {
+                        Label("Add Host", systemImage: "plus")
+                    }
+                }
+            }
+        }
+    }
+
+    private func detail(for selection: PairedDeviceSelection) -> some View {
+        Form {
+            DeviceDetailsView(coordinator: coordinator, selection: selection) {
+                self.selection = nil
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(selection.isHost ? "Host Details" : "Device Details")
+        .frame(maxWidth: 620)
+        .frame(maxWidth: .infinity)
+        .id(selection)
+    }
+    #endif
+
+    @ViewBuilder
+    private var hostRows: some View {
+        if coordinator.hosts.isEmpty {
+            Text(coordinator.hasLoadedDevices ? "No paired hosts." : "Hosts are unavailable.")
+                .foregroundStyle(.secondary)
+                .preferenceRow()
+        }
+        ForEach(coordinator.hosts, id: \.id) { host in
+            if let entry = PairedDeviceEntry(coordinator: coordinator, selection: .host(host.id)) {
+                row(entry)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var deviceRows: some View {
+        if coordinator.devices.isEmpty {
+            Text(coordinator.hasLoadedDevices ? "No registered Apple devices." : "Devices are unavailable.")
+                .foregroundStyle(.secondary)
+                .preferenceRow()
+        }
+        ForEach(coordinator.devices, id: \.id) { device in
+            if let entry = PairedDeviceEntry(coordinator: coordinator, selection: .device(device.id)) {
+                row(entry)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ entry: PairedDeviceEntry) -> some View {
+        let label = HStack(spacing: 10) {
+            Image(systemName: entry.symbol)
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                    .fontWeight(.medium)
+                Text(entry.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: "info.circle")
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+        }
+        .preferenceRow()
+        #if os(macOS)
+        Button { onSelect?(entry.selection) } label: { label.contentShape(Rectangle()) }
+            .buttonStyle(.plain)
+        #else
+        // The list's selection highlights the row and drives the detail.
+        label.tag(entry.selection)
+        #endif
+    }
+
+    private func refreshDevices() async {
+        guard coordinator.isSignedIn else { return }
+        do {
+            try await coordinator.refreshDevices()
+        } catch is CancellationError {
+            return
+        } catch {
+            coordinator.lastError = error.localizedDescription
+        }
+    }
+}
+
+private struct PairedDeviceEntry {
+    let selection: PairedDeviceSelection
+    let name: String
+    let subtitle: String
+    let symbol: String
+    let isLocalHost: Bool
+    let isCurrentDevice: Bool
+
+    @MainActor
+    init?(coordinator: AppCoordinator, selection: PairedDeviceSelection) {
+        self.selection = selection
+        switch selection {
+        case .host(let id):
+            guard let host = coordinator.hosts.first(where: { $0.id == id }) else { return nil }
+            name = host.name
+            isLocalHost = coordinator.localPairedHostIDs.contains(id)
+            isCurrentDevice = false
+            symbol = isLocalHost ? "laptopcomputer" : "terminal"
+            subtitle = isLocalHost ? "This Mac" : "Paired host"
+        case .device(let id):
+            guard let device = coordinator.devices.first(where: { $0.id == id }) else { return nil }
+            name = device.name
+            isLocalHost = false
+            isCurrentDevice = id == coordinator.deviceID
+            let platform: String
+            switch device.platform {
+            case .macos: (platform, symbol) = ("macOS", "laptopcomputer")
+            case .ios: (platform, symbol) = ("iOS", "iphone")
+            case .ipados: (platform, symbol) = ("iPadOS", "ipad")
+            default: (platform, symbol) = ("Apple", "apple.logo")
+            }
+            subtitle = isCurrentDevice ? "\(platform) · This Device" : platform
+        }
+    }
+
+    var idLabel: String { selection.isHost ? "Host ID" : "Device ID" }
+    var revokeLabel: String { selection.isHost ? "Revoke Host…" : "Revoke Device…" }
+    var confirmationTitle: String { isCurrentDevice ? "Revoke this device?" : "Revoke \(name)?" }
+    var confirmationMessage: String {
+        if isCurrentDevice { return "You’ll be signed out here and any active session will stop." }
+        return "\(name) will stop receiving requests immediately."
+    }
+}
+
+public struct DeviceDetailsView: View {
+    private let coordinator: AppCoordinator
+    private let selection: PairedDeviceSelection
+    private let confirmation: Bool
+    private let onShowConfirmation: (() -> Void)?
+    private let onCancelConfirmation: (() -> Void)?
+    private let onRevoked: () -> Void
+    @State private var showConfirmation = false
+    @State private var isRevoking = false
+    @State private var copySucceeded = false
+    @State private var error: String?
+
+    public init(
+        coordinator: AppCoordinator,
+        selection: PairedDeviceSelection,
+        confirmation: Bool = false,
+        onShowConfirmation: (() -> Void)? = nil,
+        onCancelConfirmation: (() -> Void)? = nil,
+        onRevoked: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.selection = selection
+        self.confirmation = confirmation
+        self.onShowConfirmation = onShowConfirmation
+        self.onCancelConfirmation = onCancelConfirmation
+        self.onRevoked = onRevoked
+        #if DEBUG && os(iOS)
+        _showConfirmation = State(initialValue: CaptureScenario.current?.scene == "revoke")
+        #endif
+    }
+
+    public var body: some View {
+        if let entry = PairedDeviceEntry(coordinator: coordinator, selection: selection) {
+            if let error {
+                StatusBanner(tone: .error, message: error, onDismiss: { self.error = nil })
+            }
+            if confirmation || showConfirmation {
+                PreferenceGroup(entry.confirmationTitle) {
+                    Text(entry.confirmationMessage)
+                        .foregroundStyle(.secondary)
+                        .preferenceRow()
+                    Button("Cancel") {
+                        if let onCancelConfirmation { onCancelConfirmation() }
+                        else { showConfirmation = false }
+                    }
+                    .disabled(isRevoking)
+                    .preferenceRow()
+                    Button(entry.isCurrentDevice ? "Revoke & Sign Out" : "Revoke", role: .destructive) {
+                        revoke(entry)
+                    }
+                    .disabled(isRevoking)
+                    .preferenceRow()
+                }
+            } else {
+                PreferenceGroup(entry.name) {
+                    Label(entry.subtitle, systemImage: entry.symbol)
+                        .preferenceRow()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.idLabel)
+                        Text(selection.id)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .preferenceRow()
+                    Button(copySucceeded ? "Copied \(entry.idLabel)" : "Copy \(entry.idLabel)") {
+                        copySucceeded = copyPreferenceText(selection.id)
+                        if !copySucceeded { error = "Couldn’t copy the \(entry.idLabel)." }
+                    }
+                    .preferenceRow()
+                    #if os(macOS)
+                    if selection.isHost {
+                        Button(entry.isLocalHost ? "Unmark as This Mac" : "Mark as This Mac") {
+                            do {
+                                try coordinator.setLocalMacHost(selection.id, isLocal: !entry.isLocalHost)
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                        .preferenceRow()
+                    }
+                    #endif
+                }
+                PreferenceGroup {
+                    Button(entry.revokeLabel, role: .destructive) {
+                        if let onShowConfirmation { onShowConfirmation() }
+                        else { showConfirmation = true }
+                    }
+                    .preferenceRow()
+                }
+            }
+        } else {
+            Text("This \(selection.isHost ? "host" : "device") is no longer available.")
+                .foregroundStyle(.secondary)
+                .preferenceRow()
+        }
+    }
+
+    private func revoke(_ entry: PairedDeviceEntry) {
+        guard !isRevoking else { return }
+        isRevoking = true
+        error = nil
+        Task {
+            defer { isRevoking = false }
+            do {
+                try await coordinator.revokeDeviceOrHost(id: entry.selection.id)
+                onRevoked()
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }

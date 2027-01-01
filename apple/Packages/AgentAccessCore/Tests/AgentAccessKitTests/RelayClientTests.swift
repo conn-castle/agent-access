@@ -1125,3 +1125,19 @@ private func encodeServerTextWSFrame(_ text: String) -> Data {
     let elapsed = started.duration(to: .now)
     #expect(elapsed < .seconds(2), "Expected prompt cancellation on join timeout, elapsed=\(elapsed)")
 }
+
+@Test func historyUsesAuthenticatedEndpointAndRejectsInvalidRecords() async throws {
+    let host = "history.example.invalid"
+    let client = try makeMockClient(host: host)
+    defer { MockURLProtocol.unregister(host: host) }
+    MockURLProtocol.register(host: host) { request in
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/requests/history")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer dev-tok")
+        var response = Agentaccess_V1_ListRequestsResponse()
+        response.requests = [.init()]
+        return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                headerFields: ["Content-Type": "application/x-protobuf"])!, try response.serializedData())
+    }
+    await #expect(throws: RelayClientError.self) { try await client.requestHistory() }
+}

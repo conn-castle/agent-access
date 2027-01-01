@@ -151,6 +151,7 @@ public protocol RelayClientProtocol: Sendable {
     ) async throws -> Agentaccess_V1_PairingApproveResponse
 
     func listRequests() async throws -> Agentaccess_V1_ListRequestsResponse
+    func requestHistory() async throws -> Agentaccess_V1_ListRequestsResponse
 
     func getRequest(id: String) async throws -> Agentaccess_V1_AuthRequestRecord
 
@@ -193,6 +194,10 @@ public protocol RelayClientProtocol: Sendable {
 }
 
 public extension RelayClientProtocol {
+    func requestHistory() async throws -> Agentaccess_V1_ListRequestsResponse {
+        throw RelayClientError.serviceUnreachable("History is unavailable.")
+    }
+
     var currentOrigin: String {
         URLUtilities.relayOrigin(for: baseURL)
     }
@@ -1253,6 +1258,16 @@ public final class URLSessionRelayClient: RelayClientProtocol, @unchecked Sendab
         try await performProto(
             method: "GET",
             path: "/v1/requests",
+            requiresAuth: true,
+            responseType: Agentaccess_V1_ListRequestsResponse.self,
+            validate: validateListRequestsResponse
+        )
+    }
+
+    public func requestHistory() async throws -> Agentaccess_V1_ListRequestsResponse {
+        try await performProto(
+            method: "GET",
+            path: "/v1/requests/history",
             requiresAuth: true,
             responseType: Agentaccess_V1_ListRequestsResponse.self,
             validate: validateListRequestsResponse

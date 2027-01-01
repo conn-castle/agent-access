@@ -33,65 +33,103 @@ public struct SessionTroubleshootingView: View {
     }
 
     public var body: some View {
-        DisclosureGroup("Trouble signing in?", isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("If the browser shows an error after signing in, copy its address (starting with http://localhost or http://127.0.0.1) and paste it here.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        Button {
+            isExpanded = true
+        } label: {
+            Text("Trouble signing in?")
+                .multilineTextAlignment(.leading)
+                .requestTouchTarget()
+        }
+        .buttonStyle(.borderless)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.tint)
+        .accessibilityIdentifier("session.troubleshooting")
+        .popover(isPresented: $isExpanded) {
+            ScrollView {
+                recoveryControls
+                    .padding(16)
+            }
+            .frame(idealWidth: 360, maxWidth: 440)
+            #if os(macOS)
+            .frame(minWidth: 320, idealHeight: 205, maxHeight: 315)
+            #endif
+        }
+        .onChange(of: forwarderError, initial: true) { _, error in
+            if error != nil { isExpanded = true }
+        }
+    }
 
-                HStack(spacing: 8) {
-                    TextField("http://localhost:8080/callback?code=…", text: $pastedLoopbackURL)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption.monospaced())
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .disabled(isForwardingPastedURL)
-                        .onSubmit {
-                            submitFallbackLoopbackURL()
-                        }
-
-                    pasteControl
-
-                    Button("Send") {
-                        submitFallbackLoopbackURL()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(
-                        isForwardingPastedURL ||
-                            pastedLoopbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                }
-
-                if let status = pastedForwardStatus {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                }
-                if let error = pastedForwardError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                #if os(iOS)
-                Button("Clear Browser Data…") {
-                    showClearBrowserConfirmation = true
+    private var recoveryControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Trouble signing in?")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    isExpanded = false
+                } label: {
+                    Text("Done").requestTouchTarget()
                 }
                 .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-                #endif
+                .accessibilityIdentifier("session.troubleshooting.done")
             }
-            .padding(.top, 8)
+
+            Text("If the browser shows an error after signing in, copy its address (starting with http://localhost or http://127.0.0.1) and paste it here.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("http://localhost:8080/callback?code=…", text: $pastedLoopbackURL)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                #endif
+                .disabled(isForwardingPastedURL)
+                .onSubmit(submitFallbackLoopbackURL)
+                .accessibilityIdentifier("session.troubleshooting.url")
+
+            HStack(spacing: 8) {
+                pasteControl
+
+                Spacer()
+
+                Button(action: submitFallbackLoopbackURL) {
+                    Text("Send").requestTouchTarget()
+                }
+                .buttonStyle(.bordered)
+                .disabled(
+                    isForwardingPastedURL ||
+                        pastedLoopbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .accessibilityIdentifier("session.troubleshooting.send")
+            }
+
+            if let status = pastedForwardStatus {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+            if let error = pastedForwardError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            #if os(iOS)
+            Button {
+                showClearBrowserConfirmation = true
+            } label: {
+                Text("Clear Browser Data…").requestTouchTarget()
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            #endif
         }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(.secondary)
 
         #if os(iOS)
         .confirmationDialog(
@@ -109,9 +147,6 @@ public struct SessionTroubleshootingView: View {
             Text("This stops any active redirect listener and clears Safari sign-in cookies used by Agent Access so you can sign in with a different account.")
         }
         #endif
-        .onChange(of: forwarderError, initial: true) { _, error in
-            if error != nil { isExpanded = true }
-        }
     }
 
     @ViewBuilder

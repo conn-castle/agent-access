@@ -5,6 +5,15 @@ import AppKit
 import UIKit
 #endif
 
+#if os(macOS)
+public struct RequestInfoPresented: PreferenceKey {
+    public static let defaultValue = false
+    public static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+#endif
+
 public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let session: ActiveLiveSession
     public let isLocalMacHost: Bool
@@ -16,9 +25,13 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let onDismissFailed: () -> Void
     public let onRetryFailed: (() -> Void)?
     public let onDismissError: (() -> Void)?
+    private let forwarderError: String?
+    private let countdownReferenceDate: Date?
+    private let onCopyText: ((String) -> Bool)?
     private let troubleshootingContent: TroubleshootingContent
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var stdinText = ""
     @State private var isSendingStdin = false
@@ -27,6 +40,11 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     @State private var copyResetTask: Task<Void, Never>?
     @State private var autoSentEnterTextLength: Int?
     @State private var expandCommand = false
+    @State private var showsRequestInfo = false
+    @State private var restoreReplyFocus = false
+    @FocusState private var focus: Focus?
+
+    private enum Focus: Hashable { case reply, infoDone }
 
     public init(
         session: ActiveLiveSession,
@@ -39,6 +57,9 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         onDismissFailed: @escaping () -> Void = {},
         onRetryFailed: (() -> Void)? = nil,
         onDismissError: (() -> Void)? = nil,
+        forwarderError: String? = nil,
+        countdownReferenceDate: Date? = nil,
+        onCopyText: ((String) -> Bool)? = nil,
         @ViewBuilder troubleshootingContent: () -> TroubleshootingContent = { EmptyView() }
     ) {
         self.session = session
@@ -51,7 +72,13 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         self.onDismissFailed = onDismissFailed
         self.onRetryFailed = onRetryFailed
         self.onDismissError = onDismissError
+        self.forwarderError = forwarderError
+        self.countdownReferenceDate = countdownReferenceDate
+        self.onCopyText = onCopyText
         self.troubleshootingContent = troubleshootingContent()
+        #if DEBUG
+        _showsRequestInfo = State(initialValue: CaptureScenario.current?.scene == "session.info")
+        #endif
     }
 
     public static func showsAutomaticCallbackForwarding(
@@ -78,32 +105,72 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     }
 
     private var activeErrorMessage: String? {
-        localError ?? session.errorMessage
+        localError ?? forwarderError ?? session.errorMessage
     }
 
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerView
+    private var isRunning: Bool { !session.isCompleted && !session.isFailed }
 
-            if session.isCompleted {
-                completedBody
-            } else if session.isFailed {
-                failedBody
-            } else {
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if isRunning {
                 activeBody
+            } else {
+                headerView
+                if session.isCompleted {
+                    completedBody
+                } else {
+                    failedBody
+                }
             }
         }
         .padding(16)
+        #if os(iOS)
+        .frame(maxWidth: 690)
+        .frame(maxWidth: .infinity)
+        .sheet(isPresented: $showsRequestInfo, onDismiss: restoreFocusAfterInfo) {
+            NavigationStack {
+                ScrollView {
+                    requestInfo
+                        .frame(maxWidth: 600)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .navigationTitle("Request Info")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showsRequestInfo = false }
+                            .accessibilityIdentifier("session.info.done")
+                    }
+                }
+            }
+            .onKeyPress(.escape) {
+                showsRequestInfo = false
+                return .handled
+            }
+        }
+        #endif
+        .onChange(of: isRunning) { _, running in
+            if !running {
+                restoreReplyFocus = false
+                showsRequestInfo = false
+                focus = nil
+            }
+        }
         .onChange(of: session.sessionInstanceID) { _, _ in
             stdinText = ""
             localError = nil
             copiedCode = nil
             autoSentEnterTextLength = nil
             expandCommand = false
+            restoreReplyFocus = false
+            showsRequestInfo = false
+            focus = nil
         }
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
+            copiedCode = nil
         }
     }
 
@@ -112,59 +179,132 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     private var headerView: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Label(session.request.hostName, systemImage: "terminal")
+                VStack(alignment: .leading, spacing: 2) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            projectTitle
+                            if !session.request.projectDisplay.isEmpty {
+                                Text("·  \(session.request.hostName)")
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            projectTitle
+                            if !session.request.projectDisplay.isEmpty {
+                                Text(session.request.hostName)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if session.isTestSession {
+                        Text("Test session")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                if isRunning {
+                    Button {
+                        restoreReplyFocus = focus == .reply
+                        focus = nil
+                        showsRequestInfo = true
+                    } label: {
+                        Label("Request info", systemImage: "info.circle")
+                            .labelStyle(.iconOnly)
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                            .requestTouchTarget(minWidth: 44)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Request info")
+                    .accessibilityIdentifier("session.info")
+                } else if session.isFailed {
+                    let outcome = session.failedExitCode.map { "Exited (\($0))" } ?? "Disconnected"
+                    Label(outcome, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Button {
+                expandCommand.toggle()
+            } label: {
+                Text(session.request.commandDisplay)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expandCommand ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(expandCommand ? "Collapse command" : "Expand command")
+            .accessibilityIdentifier("session.command")
+            .contextMenu {
+                Button("Copy Command") {
+                    _ = writeToClipboard(session.request.commandDisplay)
+                }
+            }
+        }
+    }
+
+    private var projectTitle: some View {
+        Label(
+            session.request.projectDisplay.isEmpty ? session.request.hostName : session.request.projectDisplay,
+            systemImage: session.request.projectDisplay.isEmpty ? "desktopcomputer" : "folder"
+        )
+        .font(.headline)
+        .lineLimit(2)
+    }
+
+    private var requestInfo: some View {
+        SessionRequestInfoView(
+            request: session.request,
+            sensitiveValues: detectedDeviceCodes + session.links.map(\.url.absoluteString)
+        )
+    }
+
+    private func restoreFocusAfterInfo() {
+        if restoreReplyFocus && isRunning {
+            focus = .reply
+        }
+        restoreReplyFocus = false
+    }
+
+    #if os(macOS)
+    private var inlineRequestInfo: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Request info")
                     .font(.headline)
-                    .lineLimit(1)
-
-                if session.isTestSession {
-                    Text("Test")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.secondary.opacity(0.15), in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 8)
-
-                expiryView
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Done", action: closeRequestInfo)
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.bordered)
+                    .focusable()
+                    .focused($focus, equals: .infoDone)
+                    .accessibilityIdentifier("session.info.done")
             }
-
-            Text(session.request.commandDisplay)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(expandCommand ? nil : 2)
-                .textSelection(.enabled)
-                .onTapGesture {
-                    expandCommand.toggle()
-                }
-        }
-    }
-
-    @ViewBuilder
-    private var expiryView: some View {
-        if session.isCompleted {
-            Label("Signed in", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
-        } else if session.isFailed {
-            let label = session.failedExitCode.map { "Exited (\($0))" } ?? "Disconnected"
-            Label(label, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.red)
-        } else if let expiresAt = session.expiresAt {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let remaining = Int(expiresAt.timeIntervalSince(context.date).rounded(.down))
-                let color: Color = remaining <= 30 ? .red : (remaining <= 120 ? .orange : .secondary)
-                Label(
-                    "Expires in \(URLUtilities.formatCountdown(remainingSeconds: remaining))",
-                    systemImage: "timer"
-                )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(color)
+            ScrollView {
+                requestInfo
             }
         }
+        .onAppear { focus = .infoDone }
+        .preference(key: RequestInfoPresented.self, value: true)
     }
+
+    private func closeRequestInfo() {
+        showsRequestInfo = false
+        restoreFocusAfterInfo()
+    }
+    #endif
 
     // MARK: - Completed Body
 
@@ -242,28 +382,56 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
 
     // MARK: - Active Body
 
-    @ViewBuilder
     private var activeBody: some View {
-        if hasHeroAction {
-            heroActionSection
-        }
-
-        if let activeErrorMessage {
-            StatusBanner(
-                tone: .error,
-                message: activeErrorMessage,
-                onDismiss: {
-                    localError = nil
-                    onDismissError?()
+        VStack(alignment: .leading, spacing: 10) {
+            #if os(iOS)
+            ViewThatFits(in: .vertical) {
+                sessionOutput()
+                ScrollView { sessionOutput(terminalHeight: 144) }
+            }
+            // Keep the focused field mounted when the keyboard changes the available height.
+            stdinRow
+            #else
+            VStack(alignment: .leading, spacing: 10) {
+                sessionOutput()
+                stdinRow
+            }
+                .opacity(showsRequestInfo ? 0 : 1)
+                .accessibilityHidden(showsRequestInfo)
+                .allowsHitTesting(!showsRequestInfo)
+                .overlay {
+                    if showsRequestInfo {
+                        inlineRequestInfo
+                    }
                 }
-            )
+            #endif
+
+            footerRow
         }
+    }
 
-        terminalBox
+    private func sessionOutput(terminalHeight: CGFloat? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerView
 
-        stdinRow
+            if hasHeroAction {
+                heroActionSection
+            }
 
-        footerRow
+            if let activeErrorMessage {
+                StatusBanner(
+                    tone: .error,
+                    message: activeErrorMessage,
+                    onDismiss: {
+                        localError = nil
+                        onDismissError?()
+                    }
+                )
+            }
+
+            terminalBox
+                .frame(height: terminalHeight)
+        }
     }
 
     @ViewBuilder
@@ -289,49 +457,43 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                     Spacer(minLength: 8)
 
                     Button {
-                        if !copyToClipboard(code) {
-                            localError = "Unable to copy code to clipboard."
-                        }
+                        _ = copyDeviceCode(code)
                     } label: {
                         Label(
-                            copiedCode == code ? "Copied" : "Copy",
+                            copiedCode == code ? "Copied" : "Copy code",
                             systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
                         )
-                        .font(.caption.weight(.medium))
+                        .labelStyle(.iconOnly)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(copiedCode == code ? Color.green : Color.primary)
+                        .requestTouchTarget(labelHeight: 38, minWidth: 38)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("Copy code \(code)")
+                    .help(copiedCode == code ? "Copied" : "Copy code")
+                    .accessibilityLabel("Copy code")
+                    .accessibilityValue(copiedCode == code ? "Copied" : "")
+                    .accessibilityIdentifier("session.copy")
                 }
 
                 if links.count == 1, let primaryLink = links.first {
                     Button {
-                        guard copyToClipboard(code) else {
-                            localError = "Unable to copy code to clipboard."
-                            return
-                        }
-                        Task {
-                            await openLinkAndUnblockIfNeeded(primaryLink)
-                        }
+                        guard copyDeviceCode(code) else { return }
+                        Task { await openLinkAndUnblockIfNeeded(primaryLink) }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: copiedCode == code ? "checkmark" : "safari")
-                            Text("Copy & Open \(primaryLink.domain)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                        Label("Copy & Open \(primaryLink.domain)", systemImage: "safari")
+                            .requestTouchTarget(labelHeight: 30)
                     }
                     .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
+                    .accessibilityIdentifier("session.open")
                 } else {
                     Button {
-                        if !copyToClipboard(code) {
-                            localError = "Unable to copy code to clipboard."
-                        }
+                        _ = copyDeviceCode(code)
                     } label: {
                         Label(
                             copiedCode == code ? "Code Copied" : "Copy Code",
                             systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
                         )
+                        .requestTouchTarget(labelHeight: 30)
                     }
                     .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
 
@@ -357,14 +519,11 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                         await openLinkAndUnblockIfNeeded(primaryLink)
                     }
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "safari")
-                        Text("Open \(primaryLink.domain)")
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                    Label("Open \(primaryLink.domain)", systemImage: "safari")
+                        .requestTouchTarget(labelHeight: 30)
                 }
                 .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
+                .accessibilityIdentifier("session.open")
 
                 if Self.showsAutomaticCallbackForwarding(
                     for: session,
@@ -386,13 +545,14 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                 HStack(spacing: 8) {
                     ForEach(codes, id: \.self) { code in
                         Button {
-                            _ = copyToClipboard(code)
+                            _ = copyDeviceCode(code)
                         } label: {
                             Label(
                                 copiedCode == code ? "Copied \(code)" : "Copy \(code)",
                                 systemImage: copiedCode == code ? "checkmark" : "doc.on.doc"
                             )
                             .font(.caption.weight(.medium))
+                            .requestTouchTarget()
                         }
                         .buttonStyle(.bordered)
                     }
@@ -407,6 +567,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .requestTouchTarget()
                         }
                         .buttonStyle(.bordered)
                     }
@@ -428,9 +589,9 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .requestTouchTarget()
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
         }
@@ -450,15 +611,20 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                     .padding(12)
                     .id("terminal-bottom")
             }
-            .frame(minHeight: 48, maxHeight: .infinity)
+            // Measure the minimum usable terminal, independent of the transcript length.
+            .frame(minHeight: 48, idealHeight: 48, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(border, lineWidth: 1)
             )
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .onChange(of: session.terminalText) { _, _ in
-                proxy.scrollTo("terminal-bottom", anchor: .bottom)
+                if !showsRequestInfo {
+                    proxy.scrollTo("terminal-bottom", anchor: .bottom)
+                }
             }
+            .accessibilityIdentifier("session.terminal")
         }
     }
 
@@ -470,49 +636,100 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
-                .disabled(isSendingStdin)
-                .onSubmit {
-                    sendInput()
-                }
+                .focused($focus, equals: .reply)
+                .submitLabel(.send)
+                .onSubmit(sendInput)
+                .accessibilityIdentifier("session.reply")
 
             if hasHeroAction {
-                Button(stdinText.isEmpty ? "Send ↵" : "Send") {
-                    sendInput()
-                }
-                .buttonStyle(.bordered)
-                .disabled(isSendingStdin)
+                sendButton.buttonStyle(.bordered)
             } else {
-                Button(stdinText.isEmpty ? "Send ↵" : "Send") {
-                    sendInput()
-                }
-                .buttonStyle(PrimaryActionButtonStyle(compact: true))
-                .disabled(isSendingStdin)
+                sendButton.buttonStyle(PrimaryActionButtonStyle(compact: true))
             }
         }
     }
 
+    private var sendButton: some View {
+        Button(action: sendInput) {
+            Text(stdinText.isEmpty ? "Send ↵" : "Send")
+                .requestTouchTarget(labelHeight: hasHeroAction ? 44 : 30)
+        }
+        .disabled(isSendingStdin)
+        .accessibilityLabel("Send")
+        .accessibilityIdentifier("session.send")
+    }
+
     private var footerRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            troubleshootingContent
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
 
-            HStack {
-                if TroubleshootingContent.self == EmptyView.self, let onClearBrowserSession {
-                    Button("Clear Browser Data", action: onClearBrowserSession)
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        return VStack(alignment: .leading, spacing: 8) {
+            Divider()
 
-                Spacer()
-
-                Button("Stop", role: .destructive, action: onAbort)
-                    #if os(macOS)
-                    .buttonStyle(PrimaryActionButtonStyle(compact: true))
-                    #else
-                    .buttonStyle(.bordered)
-                    #endif
+            layout {
+                countdown
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                recoveryAction
+                stopButton
             }
         }
+    }
+
+    private var countdown: some View {
+        Group {
+            if let expiresAt = session.expiresAt {
+                if let countdownReferenceDate {
+                    remainingTime(until: expiresAt, at: countdownReferenceDate)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        remainingTime(until: expiresAt, at: context.date)
+                    }
+                }
+            } else {
+                Label("In progress", systemImage: "timer")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .accessibilityIdentifier("session.countdown")
+    }
+
+    private func remainingTime(until expiry: Date, at now: Date) -> some View {
+        let remaining = Int(expiry.timeIntervalSince(now).rounded(.up))
+        let color: Color = remaining <= 30 ? .red : (remaining <= 120 ? .orange : .secondary)
+        return Label {
+            if remaining <= 0 {
+                Text("Expired")
+            } else {
+                Text("\(URLUtilities.formatCountdown(remainingSeconds: remaining)) remaining")
+            }
+        } icon: {
+            Image(systemName: "timer")
+        }
+        .foregroundStyle(color)
+    }
+
+    @ViewBuilder
+    private var recoveryAction: some View {
+        troubleshootingContent
+
+        if TroubleshootingContent.self == EmptyView.self, let onClearBrowserSession {
+            Button(action: onClearBrowserSession) {
+                Text("Clear Browser Data").requestTouchTarget()
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var stopButton: some View {
+        Button(role: .destructive, action: onAbort) {
+            Text("Stop").requestTouchTarget(labelHeight: 30)
+        }
+        .buttonStyle(PrimaryActionButtonStyle(compact: true))
+        .accessibilityIdentifier("session.stop")
     }
 
     // MARK: - Actions
@@ -536,18 +753,27 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         }
     }
 
-    @discardableResult
-    private func copyToClipboard(_ value: String) -> Bool {
+    private func writeToClipboard(_ value: String) -> Bool {
+        if let onCopyText { return onCopyText(value) }
         #if os(macOS)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        guard pb.setString(value, forType: .string) else {
-            return false
-        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(value, forType: .string)
         #elseif os(iOS)
         UIPasteboard.general.string = value
+        return true
         #endif
+    }
+
+    private func copyDeviceCode(_ value: String) -> Bool {
+        guard writeToClipboard(value) else {
+            copiedCode = nil
+            localError = "Unable to copy code to clipboard."
+            return false
+        }
+        localError = nil
         copiedCode = value
+        AccessibilityNotification.Announcement("Code copied").post()
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(4))
@@ -560,14 +786,17 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
 
     private func sendInput() {
         guard !isSendingStdin else { return }
-        let payload = stdinText + "\r"
+        let draft = stdinText
+        let payload = draft + "\r"
         isSendingStdin = true
         localError = nil
         Task {
             defer { isSendingStdin = false }
             do {
                 try await onSendStdin(payload)
-                stdinText = ""
+                if stdinText == draft {
+                    stdinText = ""
+                }
             } catch is CancellationError {
                 return
             } catch {
