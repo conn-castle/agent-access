@@ -51,9 +51,18 @@ jobs:
           languages: swift
           build-mode: manual
 
+      # CodeQL's Swift extractor is x86_64 only, so the shell it observes runs under Rosetta and
+      # so does everything that shell starts. Launching the toolchain's own swift as arm64 keeps
+      # SwiftPM and the compiler native, which also lets them reuse the build above.
       - name: Build the Swift packages for analysis
         run: |
-          swift build --package-path "$PACKAGE" \
+          developer=$(xcode-select -p)
+          toolchain="$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+          export PATH="$toolchain:$developer/usr/bin:$PATH"
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT
+          echo "Step shell architecture: $(uname -m)"
+          arch -arm64 "$toolchain/swift" build --package-path "$PACKAGE" \
             --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql"
 
       - name: Perform CodeQL analysis
