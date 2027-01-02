@@ -778,6 +778,19 @@ exit 0
 	}
 	waitForHelperExit(t, reqID, 3*time.Second)
 
+	var history pb.ListRequestsResponse
+	if st := app.doProto(t, http.MethodGet, "/v1/requests/history", nil, &history); st != http.StatusOK || len(history.Requests) != 1 {
+		t.Fatalf("request history status=%d len=%d", st, len(history.Requests))
+	}
+	finished := history.Requests[0]
+	if err := protocol.ValidateListRequestsResponse(&history); err != nil {
+		t.Fatal(err)
+	}
+	if finished.Id != reqID || finished.State != pb.RequestState_REQUEST_STATE_COMPLETED ||
+		finished.ResolvedAt == nil || !proto.Equal(finished.Payload, rec.Payload) {
+		t.Fatalf("history lost the completed request, resolution time or original sealed payload: %v", finished)
+	}
+
 	// 6. Relay blindness assertion: ZERO plaintext secrets in relay logs or store!
 	sensitiveStrings := []string{
 		secretReason,
@@ -797,6 +810,10 @@ exit 0
 		sensitiveStrings = append(sensitiveStrings, secretOAuthURLV6)
 	}
 	relayLogs := logBuf.String()
+	historyBytes, err := proto.Marshal(&history)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reqs, pairings := store.RawSnapshotForTesting()
 	var storeDump bytes.Buffer
 	for _, r := range reqs {
@@ -814,6 +831,9 @@ exit 0
 		}
 		if bytes.Contains(storeDump.Bytes(), []byte(secret)) {
 			t.Fatalf("RELAY BLINDNESS VIOLATION: secret %q found in relay store", secret)
+		}
+		if bytes.Contains(historyBytes, []byte(secret)) {
+			t.Fatalf("RELAY BLINDNESS VIOLATION: secret %q found in history wire response", secret)
 		}
 	}
 }

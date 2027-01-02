@@ -146,10 +146,13 @@ All local and CI checks run through the canonical [Makefile](Makefile):
 
 ```bash
 make check        # Go fmt, go vet, protobuf drift check, and race-enabled Go + Swift interop tests
+make check-apple-headless  # Static checks, SwiftPM tests and compilation of apps and tests without launching them
 make check-apple  # Apple static invariants, SwiftPM tests, macOS tests, and iOS Simulator tests
 make check-infra  # AWS CDK TypeScript tests and synth verification
 make check-web    # Static website and Cloudflare Pages Function tests
 ```
+
+On a shared desktop, use `make check-apple-headless`. The full `make check-apple` suite opens Mac windows and runs iOS app tests, including Safari presentation. Pull request CI runs those tests on hosted Macs.
 
 For delivery, migration and rollback, see [Releases](RELEASE.md).
 

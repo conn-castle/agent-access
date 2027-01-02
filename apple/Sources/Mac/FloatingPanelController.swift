@@ -23,6 +23,7 @@ public final class FloatingPanelViewModel {
     public var isExpanded: Bool = false
     public var pendingCount: Int = 0
     public var hasActiveSession: Bool = false
+    var infoPresented = false
     public var scopedRequestID: String?
 
     public init() {}
@@ -46,6 +47,7 @@ public final class FloatingPanelController {
     private let onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)?
     private var previousHadActiveSession: Bool = false
     private var frontRequestID: String?
+    private var visibleRequests: [DecryptedRequest] = []
     private var draggedTopLeft: NSPoint?
     public let hostingController: NSHostingController<FloatingPanelRootView>
 
@@ -114,7 +116,7 @@ public final class FloatingPanelController {
         if pendingCount > 0 {
             return CollapsedDisplayContent(
                 title: "Authentication requested",
-                subtitle: "Agent Access · \(pendingCount) pending · Click to review"
+                subtitle: "Agent Access · \(pendingCount) pending"
             )
         }
         if hasActiveSession {
@@ -144,7 +146,7 @@ public final class FloatingPanelController {
     }
 
     public func update(requests: [DecryptedRequest], activeSession: ActiveLiveSession?) {
-        let visibleRequests = Self.visiblePanelRequests(from: requests)
+        visibleRequests = Self.visiblePanelRequests(from: requests)
         let pendingRequests = requests.filter { $0.state == .pending }
         viewModel.pendingCount = pendingRequests.count
         viewModel.hasActiveSession = (activeSession != nil)
@@ -175,18 +177,40 @@ public final class FloatingPanelController {
             panel.orderFrontRegardless()
         }
 
-        if !pendingRequests.isEmpty {
-            onDisplayedUnlockedRequests?(pendingRequests.map(\.id))
-        }
+        reportDisplayedRequests()
     }
 
     public func expand() {
+        reveal(requestID: panel.displayedRequestID)
+    }
+
+    @discardableResult
+    func expand(requestID: String) -> Bool {
+        let canShow = viewModel.hasActiveSession
+            ? frontRequestID == requestID
+            : visibleRequests.contains { $0.id == requestID }
+        guard canShow else { return false }
+        reveal(requestID: requestID)
+        return true
+    }
+
+    private func reveal(requestID: String?) {
         viewModel.isExpanded = true
-        viewModel.scopedRequestID = panel.displayedRequestID
+        viewModel.scopedRequestID = requestID
+        setDisplayedRequest(requestID)
         applyExplicitFrame(size: Self.expandedSize)
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        reportDisplayedRequests()
+    }
+
+    private func reportDisplayedRequests() {
+        guard panel.isVisible, !viewModel.hasActiveSession else { return }
+        let displayedIDs = visibleRequests.filter { request in
+            request.state == .pending && (!viewModel.isExpanded || request.id == viewModel.scopedRequestID)
+        }.map(\.id)
+        if !displayedIDs.isEmpty { onDisplayedUnlockedRequests?(displayedIDs) }
     }
 
     public func collapse() {
@@ -208,6 +232,7 @@ public final class FloatingPanelController {
         viewModel.isExpanded = false
         viewModel.scopedRequestID = nil
         frontRequestID = nil
+        visibleRequests = []
         setDisplayedRequest(nil)
         applyExplicitFrame(size: Self.collapsedSize)
         panel.orderOut(nil)
@@ -221,18 +246,21 @@ public final class FloatingPanelController {
     }
 
     private func applyExplicitFrame(size: NSSize) {
-        let target: NSRect
+        let available = visibleFrame(on: draggedTopLeft == nil ? nil : panel.screen)
+        let size = available.map {
+            NSSize(width: min(size.width, $0.width), height: min(size.height, $0.height))
+        } ?? size
+        let preferred: NSRect
         if let draggedTopLeft {
             let origin = NSPoint(x: draggedTopLeft.x, y: draggedTopLeft.y - size.height)
-            target = reachableFrame(NSRect(origin: origin, size: size), in: visibleFrame(on: panel.screen))
-        } else if let visibleFrame = visibleFrame(on: nil) {
-            target = Self.topRightFrame(for: size, in: visibleFrame)
+            preferred = NSRect(origin: origin, size: size)
+        } else if let available {
+            preferred = Self.topRightFrame(for: size, in: available)
         } else {
-            target = NSRect(origin: panel.frame.origin, size: size)
+            preferred = NSRect(origin: panel.frame.origin, size: size)
         }
-        if panel.frame == target {
-            return
-        }
+        let target = reachableFrame(preferred, in: available)
+        if panel.frame == target { return }
         panel.setContentSize(size)
         panel.setFrame(target, display: true)
     }
@@ -288,7 +316,8 @@ public struct FloatingPanelRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onPreferenceChange(RequestInfoPresented.self) { viewModel.infoPresented = $0 }
+        .background(Color.requestCanvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
@@ -302,7 +331,7 @@ public struct FloatingPanelRootView: View {
         )
         return Button(action: onExpand) {
             HStack(spacing: 12) {
-                Image(systemName: "lock.shield.fill")
+                Image(systemName: "lock.shield")
                     .font(.system(size: 20))
                     .foregroundStyle(.tint)
 
@@ -330,6 +359,7 @@ public struct FloatingPanelRootView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityHint("Click to review")
         .accessibilityIdentifier("floatingPanel.collapsed")
         // Keep the SwiftUI button for keyboard and accessibility activation.
         .overlay { PanelDragSurface(onClick: onExpand) }
@@ -339,14 +369,14 @@ public struct FloatingPanelRootView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill")
+                    Image(systemName: "lock.shield")
                         .font(.subheadline)
                         .foregroundStyle(.tint)
 
                     Text("Agent Access")
                         .font(.headline)
 
-                    if viewModel.pendingCount > 0 && !viewModel.hasActiveSession {
+                    if viewModel.pendingCount > 1 && !viewModel.hasActiveSession {
                         Text("\(viewModel.pendingCount) pending")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 8)
@@ -367,7 +397,7 @@ public struct FloatingPanelRootView: View {
                         .padding(6)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
+                .keyboardShortcut(viewModel.infoPresented ? nil : .cancelAction)
                 .help("Collapse panel")
                 .accessibilityLabel("Collapse panel")
             }
@@ -380,6 +410,7 @@ public struct FloatingPanelRootView: View {
                 includeSnoozed: false,
                 scopedRequestID: viewModel.scopedRequestID
             )
+
         }
     }
 }

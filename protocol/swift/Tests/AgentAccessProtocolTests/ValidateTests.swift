@@ -249,6 +249,20 @@ private func appendLengthDelimited(fieldNumber: Int, payload: Data, to dst: inou
     record.expiresAt = 87400
     record.payload = makeSealedEnvelope()
     try validateAuthRequestRecord(record)
+    #expect(!record.hasResolvedAt)
+    record.resolvedAt = record.createdAt
+    let raw = try record.serializedData()
+    let decoded = try StrictProtobuf.decode(Agentaccess_V1_AuthRequestRecord.self, from: raw, validate: validateAuthRequestRecord)
+    #expect(decoded.hasResolvedAt)
+    #expect(decoded.resolvedAt == record.createdAt)
+    record.state = .pending
+    #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(record) }
+    record.state = .expired
+    #expect(throws: ProtocolValidationError.self) { try validateAuthRequestRecord(record) }
+    record.resolvedAt = record.expiresAt
+    try validateAuthRequestRecord(record)
+    record.clearResolvedAt()
+    record.state = .denied
     record.denyReason = makeSealedEnvelope()
     try validateAuthRequestRecord(record)
 

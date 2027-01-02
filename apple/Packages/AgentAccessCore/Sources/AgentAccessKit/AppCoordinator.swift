@@ -553,18 +553,49 @@ public final class AppCoordinator {
         }
     }
 
+    // History never participates in request claiming, local host detection or presence.
+    func requestHistory() async throws -> [HistoryEntry] {
+        guard isSignedIn, let userID else { throw AppCoordinatorError.notSignedIn }
+        guard accountKeyReady, !accountKeySyncPending,
+              let key = try keychain.loadAccountKey(userID: userID) else {
+            throw AppCoordinatorError.accountKeyMissing
+        }
+        let origin = currentRelayOrigin
+        let response = try await relayClient.requestHistory()
+        try Task.checkCancellation()
+        guard isSignedIn, self.userID == userID, currentRelayOrigin == origin else {
+            throw CancellationError()
+        }
+        var ids = Set<String>()
+        return try response.requests.map { record in
+            guard record.userID == userID, isTerminalState(record.state), ids.insert(record.id).inserted else {
+                throw RelayClientError.invalidResponse("Invalid history record.")
+            }
+            let request: DecryptedRequest?
+            do {
+                request = try decryptRequest(record, accountKey: key)
+            } catch {
+                DiagnosticLog.warning("coordinator", "history_decrypt_failed")
+                request = nil
+            }
+            return HistoryEntry(record: record, request: request)
+        }
+    }
+
+    private func decryptRequest(_ record: Agentaccess_V1_AuthRequestRecord, accountKey: Data) throws -> DecryptedRequest {
+        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
+        let payload = try E2EE.openRequestPayload(
+            hostKey: hostKey, requestID: record.id, hostID: record.hostID, envelope: record.payload
+        )
+        return DecryptedRequest(record: record, payload: payload)
+    }
+
     /// Keep unsupported requests visible. Authentication failures still propagate.
     private func openRequest(_ record: Agentaccess_V1_AuthRequestRecord, accountKey: Data) throws -> DecryptedRequest {
-        let hostKey = try E2EE.deriveHostKey(accountKey: accountKey, hostID: record.hostID)
         do {
-            let payload = try E2EE.openRequestPayload(
-                hostKey: hostKey,
-                requestID: record.id,
-                hostID: record.hostID,
-                envelope: record.payload
-            )
-            recordLocalMacHostIfMatched(hostID: record.hostID, payload: payload)
-            return DecryptedRequest(record: record, payload: payload)
+            let request = try decryptRequest(record, accountKey: accountKey)
+            recordLocalMacHostIfMatched(hostID: record.hostID, payload: request.payload)
+            return request
         } catch is ProtocolValidationError {
             DiagnosticLog.warning("coordinator", "request_requires_app_update", fields: ["envelope_version": "\(record.payload.version)"])
             var payload = Agentaccess_V1_RequestPayload()

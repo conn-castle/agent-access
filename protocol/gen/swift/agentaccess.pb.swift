@@ -1331,6 +1331,16 @@ public nonisolated struct Agentaccess_V1_AuthRequestRecord: @unchecked Sendable 
     set {_uniqueStorage()._undeliverable = newValue}
   }
 
+  /// Unix seconds at terminal transition (expires_at for EXPIRED). May be absent on older records.
+  public var resolvedAt: Int64 {
+    get {_storage._resolvedAt ?? 0}
+    set {_uniqueStorage()._resolvedAt = newValue}
+  }
+  /// Returns true if `resolvedAt` has been explicitly set.
+  public var hasResolvedAt: Bool {_storage._resolvedAt != nil}
+  /// Clears the value of `resolvedAt`. Subsequent reads from it will return its default value.
+  public mutating func clearResolvedAt() {_uniqueStorage()._resolvedAt = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3594,7 +3604,7 @@ nonisolated extension Agentaccess_V1_RelaySocketFrame: SwiftProtobuf.Message, Sw
 
 nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AuthRequestRecord"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0\u{1}undeliverable\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}user_id\0\u{3}host_id\0\u{1}state\0\u{3}created_at\0\u{3}trigger_at\0\u{3}escalate_at\0\u{3}expires_at\0\u{3}active_device_id\0\u{1}attempt\0\u{1}payload\0\u{3}snooze_until\0\u{3}deny_reason\0\u{1}undeliverable\0\u{3}resolved_at\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -3611,6 +3621,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
     var _snoozeUntil: Int64? = nil
     var _denyReason: Agentaccess_V1_SealedEnvelope? = nil
     var _undeliverable: Bool = false
+    var _resolvedAt: Int64? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -3635,6 +3646,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
       _snoozeUntil = source._snoozeUntil
       _denyReason = source._denyReason
       _undeliverable = source._undeliverable
+      _resolvedAt = source._resolvedAt
     }
   }
 
@@ -3667,6 +3679,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
         case 12: try { try decoder.decodeSingularInt64Field(value: &_storage._snoozeUntil) }()
         case 13: try { try decoder.decodeSingularMessageField(value: &_storage._denyReason) }()
         case 14: try { try decoder.decodeSingularBoolField(value: &_storage._undeliverable) }()
+        case 15: try { try decoder.decodeSingularInt64Field(value: &_storage._resolvedAt) }()
         default: break
         }
       }
@@ -3721,6 +3734,9 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
       if _storage._undeliverable != false {
         try visitor.visitSingularBoolField(value: _storage._undeliverable, fieldNumber: 14)
       }
+      try { if let v = _storage._resolvedAt {
+        try visitor.visitSingularInt64Field(value: v, fieldNumber: 15)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -3744,6 +3760,7 @@ nonisolated extension Agentaccess_V1_AuthRequestRecord: SwiftProtobuf.Message, S
         if _storage._snoozeUntil != rhs_storage._snoozeUntil {return false}
         if _storage._denyReason != rhs_storage._denyReason {return false}
         if _storage._undeliverable != rhs_storage._undeliverable {return false}
+        if _storage._resolvedAt != rhs_storage._resolvedAt {return false}
         return true
       }
       if !storagesAreEqual {return false}

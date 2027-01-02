@@ -1,5 +1,6 @@
 import AgentAccessKit
 import AppKit
+import CryptoKit
 import UserNotifications
 
 struct DeliveredMacNotification: Sendable, Equatable {
@@ -34,7 +35,7 @@ final class MacPushNotificationCoordinator: NSObject {
     private let registerForRemoteNotifications: () -> Void
     private let coordinator: AppCoordinator
     private let awaitInitialRestore: () async -> Void
-    private let surfacePendingRequests: () -> Void
+    private let surfacePendingRequests: (String?) -> Void
     private var token: String?
     private var hasRequestedAuthorization = false
     // Reuse the current upload through completion, until the token or signed-in device changes.
@@ -45,7 +46,7 @@ final class MacPushNotificationCoordinator: NSObject {
         center: MacNotificationCenter = UNUserNotificationCenter.current(),
         registerForRemoteNotifications: @escaping () -> Void = { NSApplication.shared.registerForRemoteNotifications() },
         awaitInitialRestore: @escaping () async -> Void,
-        surfacePendingRequests: @escaping () -> Void
+        surfacePendingRequests: @escaping (String?) -> Void
     ) {
         self.coordinator = coordinator
         self.center = center
@@ -136,12 +137,21 @@ final class MacPushNotificationCoordinator: NSObject {
     func handleNotificationTap(collapseID: String? = nil) async {
         DiagnosticLog.info("mac.push", "apns_notification_tap")
         let reconciled = await refreshCoordinatorRequests()
-        if reconciled {
+        let collapseID = collapseID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if reconciled && coordinator.pendingCount == 0 {
             center.removeAllDeliveredNotifications()
-        } else if let collapseID = collapseID?.trimmingCharacters(in: .whitespacesAndNewlines), !collapseID.isEmpty {
+        } else if let collapseID, !collapseID.isEmpty {
             await removeDeliveredNotifications(matchingCollapseID: collapseID)
         }
-        surfacePendingRequests()
+        // Match the relay’s opaque collapse identifier without putting request IDs in APNs.
+        let requestID = collapseID.flatMap { collapseID in
+            coordinator.requests.first { request in
+                let input = Data("agent-access/v1/apns-collapse|\(request.id)".utf8)
+                let digest = SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
+                return digest == collapseID
+            }?.id
+        }
+        surfacePendingRequests(requestID)
     }
 
     func handleForegroundNotification() async -> UNNotificationPresentationOptions {

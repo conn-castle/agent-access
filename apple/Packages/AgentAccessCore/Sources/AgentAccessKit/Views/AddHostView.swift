@@ -7,9 +7,10 @@ import UIKit
 #endif
 
 public struct AddHostView: View {
-    @Bindable private var coordinator: AppCoordinator
+    private let coordinator: AppCoordinator
     private let onScanQR: (() -> Void)?
     private let onPaired: ((Agentaccess_V1_HostRecord) -> Void)?
+    private let onCancel: (() -> Void)?
     @Binding private var externalPairingInput: String?
 
     @State private var pairingInput = ""
@@ -21,124 +22,39 @@ public struct AddHostView: View {
         coordinator: AppCoordinator,
         onScanQR: (() -> Void)? = nil,
         onPaired: ((Agentaccess_V1_HostRecord) -> Void)? = nil,
-        externalPairingInput: Binding<String?> = .constant(nil)
+        externalPairingInput: Binding<String?> = .constant(nil),
+        onCancel: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.onScanQR = onScanQR
         self.onPaired = onPaired
         self._externalPairingInput = externalPairingInput
+        self.onCancel = onCancel
     }
 
     public var body: some View {
+        #if os(macOS)
+        VStack(alignment: .leading, spacing: 12) {
+            fields
+            HStack {
+                if let onCancel {
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(RequestPillStyle())
+                        .disabled(coordinator.isBusy)
+                }
+                Spacer()
+                pairButton
+            }
+        }
+        .onDisappear {
+            pairingInput = ""
+            isLocalMacHost = false
+            localError = nil
+        }
+        #else
         Form {
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("On the machine where your agent runs, run:")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-
-                    Text("agent-access init")
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .padding(.vertical, 2)
-
-                if let onScanQR {
-                    Button {
-                        localError = nil
-                        pairedHost = nil
-                        onScanQR()
-                    } label: {
-                        Label("Scan QR Code", systemImage: "qrcode.viewfinder")
-                    }
-                    .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
-                    .disabled(coordinator.isBusy)
-                }
-            }
-
-            Section {
-                HStack(spacing: 8) {
-                    TextField(
-                        "Pairing code",
-                        text: $pairingInput,
-                        prompt: Text("XXXX-XXXX-XXXX-XXXX-XXXX")
-                    )
-                    .labelsHidden()
-                    .font(.system(.body, design: .monospaced))
-                    .autocorrectionDisabled()
-                    #if os(macOS)
-                    .textFieldStyle(.roundedBorder)
-                    #elseif os(iOS)
-                    .textInputAutocapitalization(.characters)
-                    #endif
-                    .onSubmit {
-                        if !pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            approve()
-                        }
-                    }
-
-                    pasteControl
-                }
-
-                if coordinator.platform == .macos {
-                    Toggle("This Mac is the host", isOn: $isLocalMacHost)
-                }
-            } header: {
-                Text(onScanQR != nil ? "Or enter pairing code" : "Pairing code")
-            } footer: {
-                if coordinator.platform == .macos {
-                    Text("Turn on if you ran agent-access init on this Mac (skips loopback forwarding).")
-                }
-            }
-
-            if let localError {
-                Section {
-                    StatusBanner(
-                        tone: .error,
-                        message: localError,
-                        onDismiss: { self.localError = nil }
-                    )
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                }
-            }
-
-            if let pairedHost {
-                Section {
-                    StatusBanner(
-                        tone: .success,
-                        message: "\(pairedHost.name) is paired."
-                    )
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                }
-            }
-
-            Section {
-                Button {
-                    approve()
-                } label: {
-                    if coordinator.isBusy {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                            Text("Pairing…")
-                        }
-                    } else {
-                        Text("Pair Host")
-                    }
-                }
-                .buttonStyle(PrimaryActionButtonStyle(fullWidth: true, compact: true))
-                .disabled(
-                    coordinator.isBusy ||
-                        pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-            }
+            fields
+            Section { pairButton }
         }
         .formStyle(.grouped)
         .navigationTitle("Add Host")
@@ -147,6 +63,81 @@ public struct AddHostView: View {
             externalPairingInput = nil
             submitScannedURI(code)
         }
+        #endif
+    }
+
+    @ViewBuilder
+    private var fields: some View {
+        PreferenceGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Run this in Terminal on the host.")
+                    .foregroundStyle(.secondary)
+                Text("agent-access init")
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .preferenceRow()
+
+            if let onScanQR {
+                Button {
+                    localError = nil
+                    pairedHost = nil
+                    onScanQR()
+                } label: {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(coordinator.isBusy)
+                .preferenceRow()
+            }
+        }
+
+        PreferenceGroup(onScanQR == nil ? "Pairing code" : "Or enter pairing code") {
+            HStack(spacing: 8) {
+                TextField("Pairing code", text: $pairingInput, prompt: Text("XXXX-XXXX-XXXX-XXXX-XXXX"))
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    #if os(macOS)
+                    .textFieldStyle(.roundedBorder)
+                    #elseif os(iOS)
+                    .textInputAutocapitalization(.characters)
+                    #endif
+                    .onSubmit(approve)
+                    .accessibilityIdentifier("addHost.pairingCode")
+
+                pasteControl
+            }
+            .preferenceRow()
+
+            #if os(macOS)
+            Toggle("This Mac is the host", isOn: $isLocalMacHost)
+                .toggleStyle(.switch)
+                .preferenceRow()
+            #endif
+        }
+
+        if let localError {
+            StatusBanner(tone: .error, message: localError, onDismiss: { self.localError = nil })
+        }
+        if let pairedHost {
+            StatusBanner(tone: .success, message: "\(pairedHost.name) is paired.")
+        }
+    }
+
+    private var pairButton: some View {
+        Button(action: approve) {
+            if coordinator.isBusy {
+                ProgressView("Pairing…")
+                    .controlSize(.small)
+            } else {
+                Text("Pair Host")
+            }
+        }
+        .buttonStyle(RequestPillStyle(primary: true))
+        .disabled(coordinator.isBusy || trimmedInput.isEmpty)
     }
 
     @ViewBuilder
@@ -159,36 +150,35 @@ public struct AddHostView: View {
         }
         .labelStyle(.iconOnly)
         #elseif os(macOS)
-        Button {
+        Button("Paste") {
             if let value = NSPasteboard.general.string(forType: .string) {
                 pairingInput = value.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-        } label: {
-            Image(systemName: "doc.on.clipboard")
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .help("Paste from clipboard")
-        .accessibilityLabel("Paste from clipboard")
         #endif
     }
 
     public func submitScannedURI(_ uri: String) {
         pairingInput = uri
-        approve()
+        approve(input: uri)
+    }
+
+    private var trimmedInput: String {
+        pairingInput.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func approve() {
+        approve(input: trimmedInput)
+    }
+
+    private func approve(input: String) {
+        guard !input.isEmpty, !coordinator.isBusy else { return }
         localError = nil
         pairedHost = nil
-        let input = pairingInput
         let localMac = isLocalMacHost
         Task {
             do {
-                let host = try await coordinator.approvePairing(
-                    rawCodeOrURI: input,
-                    isLocalMacHost: localMac
-                )
+                let host = try await coordinator.approvePairing(rawCodeOrURI: input, isLocalMacHost: localMac)
                 pairedHost = host
                 pairingInput = ""
                 onPaired?(host)

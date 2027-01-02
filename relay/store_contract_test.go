@@ -292,6 +292,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("expected empty APNSToken, got %q", devs[0].APNSToken)
 		}
 
+		// Another relay worker can have a slightly slower clock across a second boundary.
+		transitionTime := now.Add(-time.Millisecond)
 		// Request active-list transitions: Create -> ListActiveRequests -> Deny/Cancel/Complete/Expire removes from active list.
 		for _, tc := range []struct {
 			id         string
@@ -304,7 +306,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 					if err != nil {
 						return err
 					}
-					_, err = store.CompleteRequest(ctx, id, locked.Attempt, now)
+					_, err = store.CompleteRequest(ctx, id, locked.Attempt, transitionTime)
 					return err
 				},
 			},
@@ -312,11 +314,11 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				id: "req_00000000000000000000000000000002",
 				transition: func(id string) error {
 					reason := dummyEnvelope(t, make([]byte, e2ee.KeySize), id, "host-c-1")
-					denied, err := store.DenyRequest(ctx, "user-req-c", id, reason, now)
+					denied, err := store.DenyRequest(ctx, "user-req-c", id, reason, transitionTime)
 					if err != nil || denied.State != pb.RequestState_REQUEST_STATE_DENIED || !proto.Equal(denied.DenyReason, reason) {
 						t.Fatalf("DenyRequest: rec=%v err=%v", denied, err)
 					}
-					if _, err := store.DenyRequest(ctx, "user-req-c", id, nil, now); !errors.Is(err, ErrInvalidState) {
+					if _, err := store.DenyRequest(ctx, "user-req-c", id, nil, now.Add(time.Second)); !errors.Is(err, ErrInvalidState) {
 						t.Fatalf("repeated denial: %v", err)
 					}
 					got, err := store.GetRequest(ctx, id, now)
@@ -329,7 +331,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			{
 				id: "req_00000000000000000000000000000003",
 				transition: func(id string) error {
-					_, err := store.CancelRequest(ctx, "user-req-c", "host-c-1", id, now)
+					_, err := store.CancelRequest(ctx, "user-req-c", "host-c-1", id, transitionTime)
 					return err
 				},
 			},
@@ -364,6 +366,17 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			activeAfter, err := store.ListActiveRequests(ctx, "user-req-c", now)
 			if err != nil || len(activeAfter) != 0 {
 				t.Fatalf("%s ListActiveRequests after transition: active=%+v err=%v", tc.id, activeAfter, err)
+			}
+			meta, err := store.GetRequestMeta(ctx, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantResolved := now.Unix()
+			if meta.Record.State == pb.RequestState_REQUEST_STATE_EXPIRED {
+				wantResolved = meta.Record.ExpiresAt
+			}
+			if got := meta.Record.GetResolvedAt(); got != wantResolved {
+				t.Fatalf("%s resolved_at=%d, want %d", tc.id, got, wantResolved)
 			}
 		}
 	})
