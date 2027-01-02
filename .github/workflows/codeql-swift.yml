@@ -33,25 +33,10 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    env:
-      PACKAGE: apple/Packages/AgentAccessCore
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: {persist-credentials: false}
-
-      # CodeQL slows every command it observes, so SwiftProtobuf is built and the toolchain is
-      # located before it starts.
-      - name: Build the third-party dependency outside the scan
-        run: |
-          developer=$(xcode-select -p)
-          {
-            echo "DEVELOPER_DIR=$developer"
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)"
-            echo "SWIFT_TOOLCHAIN=$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
-          } >> "$GITHUB_ENV"
-          swift build --package-path "$PACKAGE" \
-            --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql" --target SwiftProtobuf
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
@@ -59,13 +44,10 @@ jobs:
           languages: swift
           build-mode: manual
 
-      # CodeQL's Swift extractor is x86_64 only, so the shell it observes runs under Rosetta and
-      # so does everything that shell starts. Launching the toolchain's own swift as arm64 keeps
-      # SwiftPM and the compiler native, which also lets them reuse the build above.
+      # The scratch path sits outside the checkout so dependency sources are not reported on.
       - name: Build the Swift packages for analysis
         run: |
-          export PATH="$SWIFT_TOOLCHAIN:$DEVELOPER_DIR/usr/bin:$PATH"
-          arch -arm64 "$SWIFT_TOOLCHAIN/swift" build --package-path "$PACKAGE" \
+          swift build --package-path apple/Packages/AgentAccessCore \
             --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql"
 
       - name: Perform CodeQL analysis

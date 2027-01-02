@@ -40,7 +40,8 @@ jobs:
           macos=true
           if [[ "$EVENT" == pull_request ]] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null &&
             git diff --quiet 'HEAD^1' HEAD -- . ':!web' ':!infra' ':!delivery' ':!.agent-layer' \
-              ':(exclude,glob)*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' &&
+              ':(exclude,glob)*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' \
+              ':!.github/workflows/codeql.yml' ':!.github/workflows/codeql-swift.yml' &&
             git diff --quiet 'HEAD^1' HEAD -- delivery/compatibility.sh; then
             macos=false
           fi
@@ -153,21 +154,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Every suite but the iOS app compiles SwiftProtobuf through SwiftPM; reuse that build.
-      - name: Identify the Swift toolchain
-        if: matrix.platform != 'ios'
-        id: toolchain
-        run: echo "id=$(swift --version 2>&1 | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Swift package builds
-        if: matrix.platform != 'ios'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/Library/Caches/agent-access-swift-*
-            ~/Library/Caches/agent-access-boundary-*
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('**/Package.resolved') }}
-
       - name: Restore pinned protoc-gen-swift build
         if: matrix.target == 'check'
         id: swift
@@ -234,16 +220,17 @@ jobs:
           echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
           "${TOOLS_DIR}/bin/xcodegen" --version
 
-      - name: Run cross-stack E2E
-        if: matrix.e2e
-        timeout-minutes: 10
-        run: make check-e2e
-
       - name: Run ${{ matrix.target }}
         timeout-minutes: ${{ matrix.timeout || 20 }}
         env:
           APPLE_PLATFORM: ${{ matrix.platform }}
         run: make ${{ matrix.target }}
+
+      # Runs even when the step above fails, so one push reports both results.
+      - name: Run cross-stack E2E
+        if: ${{ !cancelled() && matrix.e2e }}
+        timeout-minutes: 10
+        run: make check-e2e
 
   macos-go-and-apple:
     name: Go Checks and Apple Suite (macOS)
