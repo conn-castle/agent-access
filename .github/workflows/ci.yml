@@ -41,7 +41,7 @@ jobs:
           if [[ "$EVENT" == pull_request ]] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null &&
             git diff --quiet 'HEAD^1' HEAD -- . ':!web' ':!infra' ':!delivery' ':!.agent-layer' \
               ':(exclude,glob)*.md' ':!.goreleaser.yaml' ':!.github/workflows/release.yml' \
-              ':!.github/workflows/codeql.yml' ':!.github/workflows/codeql-swift.yml' &&
+              ':!.github/workflows/codeql.yml' &&
             git diff --quiet 'HEAD^1' HEAD -- delivery/compatibility.sh; then
             macos=false
           fi

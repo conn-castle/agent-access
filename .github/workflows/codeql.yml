@@ -1,6 +1,6 @@
 name: CodeQL
 
-# Swift is scanned by codeql-swift.yml, which needs a macOS runner.
+# Swift is not scanned: CodeQL's Swift extractor has no Apple Silicon build.
 on:
   push:
     branches:
