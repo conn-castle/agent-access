@@ -61,8 +61,9 @@ def command(*args, timeout=60, env=None, log=None):
     return result.stdout.strip() if not log else ""
 
 
-def simctl(*args, **options):
-    return command("xcrun", "simctl", *args, **options)
+# After a cold boot on hosted Macs, even UI reads, launches and frame grabs can take over a minute.
+def simctl(*args, timeout=180, **options):
+    return command("xcrun", "simctl", *args, timeout=timeout, **options)
 
 
 def build(kind, products, output):
@@ -261,9 +262,7 @@ def capture_sim(graphics, udid, container, output, result, timeout):
 
         def capture(path):
             # Xcode 26 rejects "primary". Xcode 27 keeps "internal" as an alias.
-            # The hosted Simulator can take over a minute to deliver a frame after a cold boot.
-            simctl("io", udid, "screenshot", "--display=internal", "--type=png", "--mask=ignored",
-                   path, timeout=180)
+            simctl("io", udid, "screenshot", "--display=internal", "--type=png", "--mask=ignored", path)
 
         snapshot(graphics, output, result, measured, "", capture)
     finally:
@@ -287,16 +286,6 @@ def failure(manifest, kind, message):
     print(f"{kind}: {message}", file=sys.stderr, flush=True)
 
 
-def read_ui(udid, option):
-    # On first boot the UI service can still be starting after bootstatus completes.
-    # Retry only an unanswered read, before changing the device's settings.
-    try:
-        return simctl("ui", udid, option)
-    except TimeoutError as error:
-        print(f"{error}. Retrying the UI read once.", file=sys.stderr, flush=True)
-        return simctl("ui", udid, option, timeout=120)
-
-
 def run_simulator(graphics, kind, device, bundle, output, cases, manifest, timeout):
     udid = device["udid"]
     with ExitStack() as cleanup:
@@ -314,8 +303,8 @@ def run_simulator(graphics, kind, device, bundle, output, cases, manifest, timeo
         print(f"{kind}: waiting for Simulator startup", flush=True)
         simctl("bootstatus", udid, timeout=300)
         print(f"{kind}: checking appearance and text size", flush=True)
-        appearance = read_ui(udid, "appearance")
-        content_size = read_ui(udid, "content_size")
+        appearance = simctl("ui", udid, "appearance")
+        content_size = simctl("ui", udid, "content_size")
         if appearance not in APPEARANCES or content_size in ("", "unknown", "unsupported"):
             raise RuntimeError("Could not read restorable Simulator appearance and content size")
         cleanup.callback(restore, "ui", udid, "appearance", appearance)
@@ -330,7 +319,7 @@ def run_simulator(graphics, kind, device, bundle, output, cases, manifest, timeo
         simctl("status_bar", udid, "override", "--time", "9:41", "--dataNetwork", "wifi",
                "--wifiMode", "active", "--wifiBars", "3", "--cellularMode", "active",
                "--cellularBars", "4", "--batteryState", "discharging", "--batteryLevel", "100")
-        simctl("install", udid, bundle, timeout=120)
+        simctl("install", udid, bundle)
         cleanup.callback(restore, "uninstall", udid, BUNDLE)
         container = Path(simctl("get_app_container", udid, BUNDLE, "data"))
         if not container.is_absolute() or not container.is_dir():
@@ -478,7 +467,7 @@ def parse_args():
     parser.add_argument("--iphone-udid", default=os.getenv("IPHONE_UDID"))
     parser.add_argument("--ipad-udid", default=os.getenv("IPAD_UDID"))
     parser.add_argument("--baseline", type=Path, default=os.getenv("BASELINE") or None)
-    parser.add_argument("--timeout", type=float, default=35, help="per-launch readiness timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=90, help="per-launch readiness timeout in seconds")
     args = parser.parse_args()
     for label, value, choices in (("PLATFORM", args.platform, ("all", *PLATFORMS)),
                                    ("APPEARANCE", args.appearance, ("both", *APPEARANCES)),

@@ -7,10 +7,14 @@ final class CaptureUITests: XCTestCase {
         let history = app.descendants(matching: .any)["history.list"].firstMatch
         XCTAssertTrue(history.waitForExistence(timeout: 10))
 
-        app.buttons["tab.requests"].firstMatch.tap()
+        // iOS 26 can expose SwiftUI tabs by label without the Tab's identifier.
+        let tabs = app.tabBars.buttons
+        let requests = tabs["Requests"].firstMatch
+        XCTAssertTrue(requests.waitForExistence(timeout: 5), app.debugDescription)
+        requests.tap()
         XCTAssertTrue(app.descendants(matching: .any)["requests.queue"].firstMatch.waitForExistence(timeout: 5))
 
-        app.buttons["tab.history"].firstMatch.tap()
+        tabs["History"].firstMatch.tap()
         XCTAssertTrue(history.waitForExistence(timeout: 5))
     }
 
