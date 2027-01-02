@@ -306,9 +306,7 @@ private func findFreeLoopbackPort() throws -> UInt16 {
     let sensitiveRequest = makeSampleRequest()
     let collapsed = FloatingPanelController.collapsedDisplayContent(pendingCount: 3)
     #expect(collapsed.title == "Authentication requested")
-    #expect(collapsed.subtitle.contains("Agent Access"))
-    #expect(collapsed.subtitle.contains("3 pending"))
-    #expect(collapsed.subtitle.contains("Click to review"))
+    #expect(collapsed.subtitle == "Agent Access · 3 pending")
 
     let activeOnlyCollapsed = FloatingPanelController.collapsedDisplayContent(pendingCount: 0, hasActiveSession: true)
     #expect(activeOnlyCollapsed.title == "Authentication in progress")
@@ -449,7 +447,7 @@ private func clickPanel(_ panel: NSPanel, at point: NSPoint) async throws {
     }
     func openDenyConfirmation(sourceLocation: SourceLocation = #_sourceLocation) async throws -> NSTextField {
         // Leading Deny button below the plan banner and sample request.
-        try await clickPanel(panel, at: NSPoint(x: 50, y: panel.frame.height - 310))
+        try await clickPanel(panel, at: NSPoint(x: 50, y: panel.frame.height - 328))
         try await settle(sourceLocation: sourceLocation) { reasonField(in: content) != nil }
         let field = try #require(reasonField(in: content), sourceLocation: sourceLocation)
         #expect(field.stringValue.isEmpty, sourceLocation: sourceLocation)

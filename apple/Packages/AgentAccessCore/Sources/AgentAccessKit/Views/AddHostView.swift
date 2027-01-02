@@ -37,11 +37,12 @@ public struct AddHostView: View {
         VStack(alignment: .leading, spacing: 12) {
             fields
             HStack {
-                Spacer()
                 if let onCancel {
                     Button("Cancel", action: onCancel)
+                        .buttonStyle(RequestPillStyle())
                         .disabled(coordinator.isBusy)
                 }
+                Spacer()
                 pairButton
             }
         }
@@ -113,6 +114,7 @@ public struct AddHostView: View {
 
             #if os(macOS)
             Toggle("This Mac is the host", isOn: $isLocalMacHost)
+                .toggleStyle(.switch)
                 .preferenceRow()
             #endif
         }
@@ -134,7 +136,7 @@ public struct AddHostView: View {
                 Text("Pair Host")
             }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(RequestPillStyle(primary: true))
         .disabled(coordinator.isBusy || trimmedInput.isEmpty)
     }
 

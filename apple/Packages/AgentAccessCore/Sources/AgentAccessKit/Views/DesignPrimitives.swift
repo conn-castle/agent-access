@@ -1,5 +1,44 @@
 import SwiftUI
 
+extension Color {
+    #if os(macOS)
+    public static let requestCanvas = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(calibratedWhite: 0.115, alpha: 1)
+            : NSColor(calibratedRed: 0.953, green: 0.965, blue: 0.984, alpha: 1)
+    })
+    static let requestSurface = Color(nsColor: .controlBackgroundColor)
+    #else
+    public static let requestCanvas = Color(uiColor: .systemGroupedBackground)
+    static let requestSurface = Color(uiColor: .secondarySystemGroupedBackground)
+    #endif
+    static let requestSelection = Color.accentColor.opacity(0.13)
+}
+
+extension View {
+    func requestGroup() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return background(Color.requestSurface, in: shape)
+            .overlay(shape.strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
+    }
+}
+
+/// Stacks rows with a divider between each pair.
+struct DividedRows<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Group(subviews: content) { rows in
+                ForEach(rows) { row in
+                    if row.id != rows.first?.id { Divider() }
+                    row
+                }
+            }
+        }
+    }
+}
+
 /// High-contrast primary button style that retains its fill even inside
 /// non-activating macOS floating panels where `.borderedProminent` desaturates to gray.
 public struct PrimaryActionButtonStyle: ButtonStyle {
@@ -50,6 +89,36 @@ public struct WideLayoutReader<Content: View>: View {
         GeometryReader { geometry in
             content(sizeClass == .regular && geometry.size.width >= 700)
         }
+    }
+}
+
+/// A list beside its detail. The sidebar toggle shows only while the list is collapsed,
+/// so the list can always be reopened without a second toggle when both are visible.
+public struct ListDetailSplit<Sidebar: View, Detail: View>: View {
+    @State private var ownColumns: NavigationSplitViewVisibility = .all
+    private let sharedColumns: Binding<NavigationSplitViewVisibility>?
+    private let sidebar: Sidebar
+    private let detail: Detail
+
+    /// Pass `columns` only when the owner needs to reopen the list itself.
+    public init(
+        columns: Binding<NavigationSplitViewVisibility>? = nil,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        sharedColumns = columns
+        self.sidebar = sidebar()
+        self.detail = detail()
+    }
+
+    public var body: some View {
+        let columns = sharedColumns ?? $ownColumns
+        NavigationSplitView(columnVisibility: columns) {
+            sidebar.toolbar(removing: columns.wrappedValue == .detailOnly ? nil : .sidebarToggle)
+        } detail: {
+            detail
+        }
+        .navigationSplitViewStyle(.balanced)
     }
 }
 #endif

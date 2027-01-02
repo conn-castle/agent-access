@@ -34,23 +34,18 @@ struct PreferenceGroup<Content: View>: View {
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if let actionTitle, let action {
-                        Button(actionTitle, action: action)
-                            .buttonStyle(.borderless)
+                        Button(actionTitle, systemImage: "plus", action: action)
+                            .labelStyle(.titleAndIcon)
+                            .buttonStyle(.plain)
+                            .fontWeight(.semibold)
                             .foregroundStyle(.tint)
                     }
                 }
                 .padding(.horizontal, 4)
             }
-            VStack(spacing: 0) {
-                Group(subviews: content) { rows in
-                    ForEach(rows) { row in
-                        if row.id != rows.first?.id { Divider() }
-                        row
-                    }
-                }
-            }
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.12)))
+            DividedRows { content }
+                .requestGroup()
+                .labeledContentStyle(PreferenceValueStyle())
         }
         #else
         Section {
@@ -62,14 +57,30 @@ struct PreferenceGroup<Content: View>: View {
     }
 }
 
+#if os(macOS)
+private struct PreferenceValueStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            configuration.label.layoutPriority(1)
+            Spacer(minLength: 0)
+            configuration.content
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+#endif
+
 extension View {
     func preferenceRow() -> some View {
         #if os(macOS)
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
         #else
         frame(minHeight: 44, alignment: .leading)
+            .listRowInsets(EdgeInsets(top: 1, leading: 14, bottom: 1, trailing: 14))
         #endif
     }
 }
@@ -113,6 +124,9 @@ public struct SettingsView<LeadingSections: View>: View {
 
     /// iOS only: the wide sidebar selection, and the pushed page at compact width.
     @State private var selection: SettingsPage = .account
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
     @State private var showDeleteConfirmation = false
     @State private var copiedDiagnostics = false
     @State private var copyResetTask: Task<Void, Never>?
@@ -147,9 +161,9 @@ public struct SettingsView<LeadingSections: View>: View {
             errorBanner
             if page == .overview {
                 leadingSections
-                PreferenceGroup {
+                PreferenceGroup("Manage") {
                     if let onOpenDevices {
-                        destination("Manage Devices", systemImage: "laptopcomputer.and.iphone", action: onOpenDevices)
+                        destination("Devices", systemImage: "laptopcomputer.and.iphone", action: onOpenDevices)
                     }
                     destination("Account & Subscription", systemImage: "person.crop.circle") { navigate(.account) }
                 }
@@ -162,15 +176,26 @@ public struct SettingsView<LeadingSections: View>: View {
         #else
         WideLayoutReader { isWide in
             if isWide {
-                NavigationSplitView {
-                    List(selection: sidebarSelection) {
+                ListDetailSplit {
+                    List {
                         ForEach([SettingsPage.account, .subscription, .diagnostics, .supportAndLegal]) { page in
-                            Text(page.rawValue).tag(page)
+                            Button { selection = page } label: {
+                                Text(page.rawValue)
+                                    .fontWeight(selection == page ? .semibold : .regular)
+                                    .foregroundStyle(selection == page ? Color.accentColor : .primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityAddTraits(selection == page ? .isSelected : [])
+                            .listRowBackground(selection == page ? Color.requestSelection : Color.requestSurface)
                         }
-                        PreferenceGroup("Help") { testButton }
+                        PreferenceGroup("Help") { testButton.listRowBackground(Color.requestSurface) }
                     }
                     .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.requestCanvas)
                     .navigationTitle("Settings")
+                    .toolbarTitleDisplayMode(.inlineLarge)
                 } detail: {
                     Form {
                         errorBanner
@@ -178,19 +203,23 @@ public struct SettingsView<LeadingSections: View>: View {
                     }
                     .frame(maxWidth: 620)
                     .frame(maxWidth: .infinity)
+                    .background(Color.requestCanvas)
                     .navigationTitle(selection.rawValue)
+                    .toolbarTitleDisplayMode(.inlineLarge)
                 }
-                .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack {
-                    Form {
+                    List {
                         errorBanner
                         leadingSections
-                        accountSection
+                        accountSection(showID: false)
                         subscriptionSection
                         helpSection
                         deleteButton
                     }
+                    .listStyle(.insetGrouped)
+                    .listSectionSpacing(14)
+                    .toolbarTitleDisplayMode(.inlineLarge)
                     .navigationTitle("Settings")
                     .navigationDestination(item: pushedPage) { page in
                         Form { content(for: page) }
@@ -222,7 +251,7 @@ public struct SettingsView<LeadingSections: View>: View {
         case .overview:
             EmptyView()
         case .account:
-            accountSection
+            accountSection(showID: true)
             #if os(macOS)
             subscriptionSection
             #endif
@@ -238,7 +267,7 @@ public struct SettingsView<LeadingSections: View>: View {
         }
     }
 
-    private var accountSection: some View {
+    private func accountSection(showID: Bool) -> some View {
         PreferenceGroup("Account") {
             LabeledContent("Status", value: coordinator.isSignedIn ? "Signed in with Apple" : "Signed Out")
                 .preferenceRow()
@@ -246,19 +275,21 @@ public struct SettingsView<LeadingSections: View>: View {
                 if coordinator.accountKeySyncPending {
                     Text("Syncing via iCloud Keychain…").foregroundStyle(.orange)
                 } else if coordinator.accountKeyReady {
-                    Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle").accessibilityHidden(true)
+                        Text("Ready")
+                    }
+                    .foregroundStyle(.green)
                 } else {
                     Text("Unavailable").foregroundStyle(.secondary)
                 }
             }
             .preferenceRow()
 
-            #if os(macOS)
-            if let userID = coordinator.userID {
+            if showID, let userID = coordinator.userID {
                 LabeledContent("Account ID", value: "•••• \(userID.suffix(4))")
                     .preferenceRow()
             }
-            #endif
 
             if coordinator.accountKeySyncPending {
                 Button("Retry iCloud Keychain Sync") {
@@ -272,22 +303,28 @@ public struct SettingsView<LeadingSections: View>: View {
 
     private var subscriptionSection: some View {
         PreferenceGroup("Subscription") {
-            LabeledContent("Plan") {
-                if let entitlement = coordinator.entitlement, entitlement.active {
-                    if let until = entitlement.entitledUntil {
-                        Text("Active until \(until.formatted(date: .abbreviated, time: .omitted))")
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("Active").foregroundStyle(.green)
+            #if os(macOS)
+            LabeledContent("Plan") { planStatus }
+                .preferenceRow()
+            destination(planTitle, action: onShowPaywall)
+            #else
+            Button(action: onShowPaywall) {
+                HStack {
+                    let planLayout = typeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading))
+                        : AnyLayout(HStackLayout())
+                    planLayout {
+                        Text(planTitle)
+                            .foregroundStyle(Color.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        planStatus
                     }
-                } else {
-                    Text(coordinator.entitlement == nil ? "Unavailable" : "Inactive")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.secondary)
                 }
+                .contentShape(Rectangle())
             }
             .preferenceRow()
-
-            destination(planTitle, systemImage: "checkmark.seal", action: onShowPaywall)
+            #endif
 
             Button {
                 Task {
@@ -300,9 +337,30 @@ public struct SettingsView<LeadingSections: View>: View {
                     }
                 }
             } label: {
-                Label("Manage Subscription…", systemImage: "arrow.up.right")
+                HStack {
+                    Text("Manage Subscription…")
+                    Image(systemName: "arrow.up.right").font(.caption)
+                }
+                .foregroundStyle(.tint)
             }
+            #if os(macOS)
+            .buttonStyle(.plain)
+            #endif
             .preferenceRow()
+        }
+    }
+
+    @ViewBuilder
+    private var planStatus: some View {
+        if let entitlement = coordinator.entitlement, entitlement.active {
+            if let until = entitlement.entitledUntil {
+                Text("Active until \(until.formatted(date: .abbreviated, time: .omitted))")
+                    .foregroundStyle(.green)
+            } else {
+                Text("Active").foregroundStyle(.green)
+            }
+        } else {
+            Text(coordinator.entitlement == nil ? "Unavailable" : "Inactive").foregroundStyle(Color.secondary)
         }
     }
 
@@ -315,8 +373,8 @@ public struct SettingsView<LeadingSections: View>: View {
     private var helpSection: some View {
         PreferenceGroup("Help") {
             testButton
-            destination("Diagnostics", systemImage: "stethoscope") { navigate(.diagnostics) }
-            destination("Support & Legal", systemImage: "questionmark.circle") { navigate(.supportAndLegal) }
+            destination("Diagnostics") { navigate(.diagnostics) }
+            destination("Support & Legal") { navigate(.supportAndLegal) }
         }
     }
 
@@ -329,10 +387,10 @@ public struct SettingsView<LeadingSections: View>: View {
                 coordinator.lastError = error.localizedDescription
             }
         } label: {
-            Label("Try a Test Session", systemImage: "play.circle")
+            Text("Try a Test Session")
         }
         #if os(macOS)
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         #endif
         .disabled(coordinator.activeSession != nil || coordinator.isStartingSession)
         .preferenceRow()
@@ -385,6 +443,10 @@ public struct SettingsView<LeadingSections: View>: View {
                         showDeleteConfirmation = true
                     }
                 }
+                #if os(macOS)
+                .buttonStyle(.plain)
+                #endif
+                .foregroundStyle(.red)
                 .preferenceRow()
             }
         }
@@ -411,10 +473,14 @@ public struct SettingsView<LeadingSections: View>: View {
         }
     }
 
-    private func destination(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+    private func destination(_ title: String, systemImage: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Label(title, systemImage: systemImage)
+                if let systemImage {
+                    Label { Text(title) } icon: { Image(systemName: systemImage).foregroundStyle(.tint) }
+                } else {
+                    Text(title)
+                }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -443,10 +509,6 @@ public struct SettingsView<LeadingSections: View>: View {
     }
 
     #if os(iOS)
-    private var sidebarSelection: Binding<SettingsPage?> {
-        Binding(get: { selection }, set: { if let page = $0 { selection = page } })
-    }
-
     /// Compact width shows Account and Subscription inline, so only the other pages push.
     private var pushedPage: Binding<SettingsPage?> {
         Binding(

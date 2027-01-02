@@ -13,6 +13,8 @@ enum MacPopoverPage: Equatable, Hashable {
     case revoke(PairedDeviceSelection)
     case plan
 
+    var showsFooter: Bool { self == .requests || self == .history }
+
     var title: String {
         switch self {
         case .requests: "Requests"
@@ -299,7 +301,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         let availableWidth = visibleFrame.map { max(1, $0.width - 24) } ?? fullSize.width
         let availableHeight = visibleFrame.map { max(1, $0.height - 28) } ?? fullSize.height
         let maximumHeight = min(fullSize.height, availableHeight)
-        let chromeHeight = headerHeight + footerHeight + 2
+        let chromeHeight = headerHeight + 1 + (navigation.page.showsFooter ? footerHeight + 1 : 0)
         let preferredHeight: CGFloat
         switch navigation.page {
         case .history:
@@ -439,12 +441,14 @@ private struct MenuBarPopoverView: View {
                     .id(navigation.presentationID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            Divider()
-            footer
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onFooterHeight($0) }
+            if navigation.page.showsFooter {
+                Divider()
+                footer
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onFooterHeight($0) }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color.requestCanvas)
         .environment(\.scenePhase, scenePhase)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             scenePhase = .active
@@ -568,23 +572,27 @@ private struct MenuBarPopoverView: View {
                 .disabled(navigation.page == .addHost && coordinator.isBusy)
                 if previous == .requests && !inHistoryDetail { pendingCount }
                 Spacer()
-                Text(inHistoryDetail ? "Request Details" : navigation.page.title)
-                    .font(.headline)
+                Text(inHistoryDetail ? "Request details" : navigation.page.title)
                     .accessibilityAddTraits(.isHeader)
                     .lineLimit(1)
             } else {
-                Label("Agent Access", systemImage: "lock.shield.fill")
-                    .font(.headline)
+                Label {
+                    Text("Agent Access")
+                } icon: {
+                    Image(systemName: "lock.shield").foregroundStyle(.tint)
+                }
                 pendingCount
                 Spacer()
-                Button("History") { onNavigate(.history) }
+                Button("History", systemImage: "clock.arrow.circlepath") { onNavigate(.history) }
+                    .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderless)
                     .foregroundStyle(.tint)
                     .accessibilityIdentifier("menu.history")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .font(.system(size: 15, weight: .semibold))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
     }
 
     @ViewBuilder
@@ -602,26 +610,25 @@ private struct MenuBarPopoverView: View {
 
     private var footer: some View {
         HStack {
-            Button("Settings…", action: onSettings)
-                .disabled(navigation.page == .addHost && coordinator.isBusy)
-                .buttonStyle(.borderless)
-                .foregroundStyle(.tint)
+            Button("Settings…", systemImage: "gearshape", action: onSettings)
+                .labelStyle(.titleAndIcon)
+                .buttonStyle(.plain)
                 .keyboardShortcut(",", modifiers: .command)
                 .accessibilityIdentifier("menu.settings")
-            Text("⌘,")
+            Text("⌘,").font(.caption)
                 .accessibilityHidden(true)
                 .foregroundStyle(.secondary)
             Spacer()
             Button("Quit", action: onQuit)
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .keyboardShortcut("q", modifiers: .command)
                 .accessibilityIdentifier("menu.quit")
-            Text("⌘Q")
+            Text("⌘Q").font(.caption)
                 .accessibilityHidden(true)
                 .foregroundStyle(.secondary)
         }
-        .font(.callout)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .font(.system(size: 14))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }

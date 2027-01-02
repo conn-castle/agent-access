@@ -135,6 +135,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                         .padding(16)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .background(Color.requestCanvas)
                 .navigationTitle("Request Info")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -287,7 +288,9 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
                 Spacer()
                 Button("Done", action: closeRequestInfo)
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
+                    .fontWeight(.semibold)
                     .focusable()
                     .focused($focus, equals: .infoDone)
                     .accessibilityIdentifier("session.info.done")
@@ -604,7 +607,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 Text(session.terminalText.isEmpty ? "Starting command…" : session.terminalText)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(.callout, design: .monospaced))
                     .foregroundStyle(session.terminalText.isEmpty ? .secondary : .primary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

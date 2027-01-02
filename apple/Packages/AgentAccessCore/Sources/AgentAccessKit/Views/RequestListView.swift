@@ -103,7 +103,8 @@ public struct RequestListView: View {
                     .padding(16)
                     .frame(maxWidth: .infinity)
                 }
-                .navigationTitle("Review Request")
+                .background(Color.requestCanvas)
+                .navigationTitle("Review request")
             } else {
                 ContentUnavailableView("Select a request", systemImage: "checkmark.shield")
                     .accessibilityIdentifier("requests.detail.empty")
@@ -210,6 +211,7 @@ public struct RequestListView: View {
             }
             .padding(16)
         }
+        .background(Color.requestCanvas)
         .accessibilityIdentifier("requests.queue")
     }
 
@@ -473,13 +475,14 @@ private struct RequestQueueRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: request.state == .snoozed ? "clock" : "desktopcomputer")
+            Image(systemName: request.state == .snoozed ? "clock" : "terminal")
                 .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(request.hostName)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
                 if request.requiresAppUpdate {
                     Text("Update required")
                         .font(.caption)
@@ -505,7 +508,7 @@ private struct RequestQueueRow: View {
         .requestTouchTarget()
         .background {
             RoundedRectangle(cornerRadius: 10)
-                .fill(isSelected ? AnyShapeStyle(Color.accentColor.opacity(0.13)) : AnyShapeStyle(.background.secondary))
+                .fill(isSelected ? Color.requestSelection : Color.requestSurface)
         }
         .contentShape(.rect(cornerRadius: 10))
     }

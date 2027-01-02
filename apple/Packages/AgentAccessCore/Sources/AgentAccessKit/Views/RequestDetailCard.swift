@@ -38,10 +38,14 @@ public struct RequestDetailCard: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Label(request.hostName, systemImage: "desktopcomputer")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Label {
+                    Text(request.hostName)
+                } icon: {
+                    Image(systemName: "terminal").foregroundStyle(.tint)
+                }
+                .font(.body.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 RequestQueueTime(request: request)
             }
 
@@ -61,12 +65,7 @@ public struct RequestDetailCard: View {
             actions
         }
         .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(.primary.opacity(0.09), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .requestGroup()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("requests.detail.\(request.id)")
         .onChange(of: request.id) { _, _ in cancelDeny() }
@@ -87,6 +86,11 @@ public struct RequestDetailCard: View {
     private var requestDetail: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(request.reason)
+                #if os(macOS)
+                .font(.system(size: 18, weight: .semibold))
+                #else
+                .font(.title3.weight(.semibold))
+                #endif
                 .fixedSize(horizontal: false, vertical: true)
 
             Text(request.commandDisplay)
@@ -113,7 +117,11 @@ public struct RequestDetailCard: View {
                     }
                 }
             }
-            .font(.caption)
+            #if os(macOS)
+            .font(.body)
+            #else
+            .font(.subheadline)
+            #endif
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -205,9 +213,9 @@ public struct RequestDetailCard: View {
         Button(role: .destructive) {
             confirmingDeny = true
         } label: {
-            Text("Deny").requestTouchTarget()
+            Text("Deny")
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(RequestPillStyle())
         .disabled(isStartingThisRequest)
         .accessibilityIdentifier("requests.deny")
     }
@@ -219,18 +227,25 @@ public struct RequestDetailCard: View {
                 Button("15 minutes") { onSnooze(AgentAccessConstants.snooze15MinutesSeconds) }
                 Button("1 hour") { onSnooze(AgentAccessConstants.snooze1HourSeconds) }
             } label: {
-                Label("Snooze", systemImage: "clock").requestTouchTarget(labelHeight: 30)
+                HStack(spacing: 6) {
+                    Text("Snooze")
+                    Image(systemName: "chevron.down").font(.caption.bold())
+                }
             }
-            .buttonStyle(.bordered)
+            #if os(macOS)
+            .menuStyle(.button)
+            #endif
+            .buttonStyle(RequestPillStyle())
+            .menuIndicator(.hidden)
             .disabled(isStartingThisRequest)
             .accessibilityIdentifier("requests.snooze")
         }
 
         if request.requiresAppUpdate {
             Link(destination: AgentAccessConstants.appStoreURL) {
-                Text("Update").requestTouchTarget(labelHeight: 30)
+                Text("Update")
             }
-            .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            .buttonStyle(RequestPillStyle(primary: true))
         } else if request.state != .inProgress {
             Button(action: onReady) {
                 HStack(spacing: 6) {
@@ -241,9 +256,8 @@ public struct RequestDetailCard: View {
                     }
                     Text(isStartingThisRequest ? "Starting…" : "Start")
                 }
-                .requestTouchTarget(labelHeight: 30)
             }
-            .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            .buttonStyle(RequestPillStyle(primary: true))
             .disabled(hasActiveSession || isStartingThisRequest)
             .accessibilityIdentifier("requests.start")
         }
@@ -274,6 +288,24 @@ struct RequestQueueTime: View {
         .font(.caption.monospacedDigit())
         .multilineTextAlignment(.trailing)
         .foregroundStyle(.secondary)
+    }
+}
+
+struct RequestPillStyle: ButtonStyle {
+    var primary = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .frame(minWidth: primary ? 84 : nil)
+            .requestTouchTarget()
+            .foregroundStyle(primary ? Color.white : configuration.role == .destructive ? .red : .primary)
+            .background(primary ? Color.accentColor : Color.primary.opacity(0.065), in: Capsule())
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+            .contentShape(Capsule())
     }
 }
 

@@ -312,6 +312,7 @@ public struct iOSRootView: View {
             .accessibilityIdentifier("tab.settings")
         }
         .tabViewStyle(.sidebarAdaptable)
+        .defaultAdaptableTabBarPlacement(.tabBar)
         .sheet(isPresented: $showAddHost) {
             addHostSheet
         }
@@ -328,13 +329,12 @@ public struct iOSRootView: View {
         WideLayoutReader { isWide in
             // An empty queue has nothing to select, so its status uses the full width.
             if isWide && (!coordinator.requests.isEmpty || coordinator.activeSession != nil) {
-                NavigationSplitView(columnVisibility: $requestColumns) {
+                ListDetailSplit(columns: $requestColumns) {
                     requestView(.splitQueue(selectedID: selectedRequestID, onSelect: selectRequest))
                         .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 330)
                 } detail: {
                     requestView(.detail(selectedRequestID))
                 }
-                .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack {
                     requestView(.compactQueue(onSelect: selectRequest))

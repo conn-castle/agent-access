@@ -29,16 +29,17 @@ public struct HistoryView: View {
             #if os(iOS)
             WideLayoutReader { isWide in
                 if isWide {
-                    NavigationSplitView {
+                    ListDetailSplit {
                         history.navigationTitle("History")
+                            .toolbarTitleDisplayMode(.inlineLarge)
                     } detail: {
                         if let selected { details(selected) }
                         else { ContentUnavailableView("Select a request", systemImage: "clock") }
                     }
-                    .navigationSplitViewStyle(.balanced)
                 } else {
                     NavigationStack {
                         history.navigationTitle("History")
+                            .toolbarTitleDisplayMode(.inlineLarge)
                             .navigationDestination(item: $selectedID) { _ in
                                 if let selected { details(selected) }
                             }
@@ -102,13 +103,21 @@ public struct HistoryView: View {
     private var history: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Last 7 days").font(.headline)
+                Text("Last 7 days").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
+                #if os(macOS)
                 Button { reloadID = UUID() } label: {
                     Label("Refresh History", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                         .requestTouchTarget(minWidth: 44)
-                }.buttonStyle(.borderless)
-            }.padding()
+                }
+                .buttonStyle(.plain)
+                .help("Refresh History")
+                #endif
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+            .background(Color.requestCanvas)
             if let failure {
                 ContentUnavailableView {
                     Label("History unavailable", systemImage: "exclamationmark.triangle")
@@ -126,34 +135,58 @@ public struct HistoryView: View {
                 }
             } else if let entries {
                 if entries.isEmpty {
-                    ContentUnavailableView("No recent requests", systemImage: "clock",
-                                           description: Text("Finished requests appear here for 7 days."))
+                    ContentUnavailableView {
+                        Label("No recent requests", systemImage: "checkmark.shield")
+                    } description: {
+                        Text("Finished requests appear here for 7 days.")
+                    } actions: {
+                        #if os(iOS)
+                        Button("Refresh") { reloadID = UUID() }
+                        #endif
+                    }
                 } else {
                     let days = Dictionary(grouping: entries) { Calendar.current.startOfDay(for: $0.requested) }
-                    List {
-                        ForEach(days.keys.sorted(by: >), id: \.self) { day in
-                            Section(day.formatted(.dateTime.month().day())) {
-                                ForEach(days[day] ?? []) { entry in
-                                    Button { selectedID = entry.id } label: {
-                                        historyRow(entry)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 16) {
+                            ForEach(days.keys.sorted(by: >), id: \.self) { day in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(dayTitle(day))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.leading, 6)
+                                        .accessibilityAddTraits(.isHeader)
+                                    DividedRows {
+                                        ForEach(days[day] ?? []) { entry in
+                                            Button { selectedID = entry.id } label: {
+                                                historyRow(entry)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityAddTraits(selectedID == entry.id ? .isSelected : [])
+                                            .background(selectedID == entry.id ? Color.requestSelection : .clear)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
-                                    .listRowBackground(selectedID == entry.id ? Color.accentColor.opacity(0.14) : nil)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                                    .requestGroup()
                                 }
                             }
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 16)
                     }
                     .accessibilityIdentifier("history.list")
-                    .refreshable {
-                        let id = reloadID
-                        await load(id)
-                    }
+                    .refreshable { await load(reloadID) }
                 }
             } else {
                 ProgressView("Loading history…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(Color.requestCanvas)
+    }
 
+    private func dayTitle(_ day: Date) -> String {
+        if Calendar.current.isDateInToday(day) { return String(localized: "Today") }
+        if Calendar.current.isDateInYesterday(day) { return String(localized: "Yesterday") }
+        return day.formatted(.dateTime.month().day())
     }
 
     private func historyRow(_ entry: HistoryEntry) -> some View {
@@ -161,7 +194,7 @@ public struct HistoryView: View {
             Image(systemName: entry.symbol).foregroundStyle(entry.tint).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(entry.details?.command ?? "Can’t decrypt").privacySensitive()
-                    .font(.system(.body, design: .monospaced).weight(.medium)).lineLimit(2)
+                    .font(.system(.callout, design: .monospaced).weight(.semibold)).lineLimit(2)
                 HStack {
                     if let details = entry.details {
                         Text(details.project).foregroundStyle(Color.accentColor).lineLimit(1)
@@ -173,43 +206,49 @@ public struct HistoryView: View {
             Text(entry.requested, style: .time).font(.caption).foregroundStyle(.secondary)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 
     private func details(_ entry: HistoryEntry) -> some View {
-        Form {
-            Section {
-                Label(entry.outcome, systemImage: entry.symbol).foregroundStyle(entry.tint)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(entry.outcome, systemImage: entry.symbol)
+                    .font(.headline)
+                    .foregroundStyle(entry.tint)
                 if let details = entry.details {
-                    Label(details.project, systemImage: "folder").font(.headline)
-                    Text(details.command).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                    Text(details.reason)
+                    RequestSummary(project: details.project, command: details.command, reason: details.reason)
                 } else {
-                    Text("Can’t decrypt").font(.headline)
-                    Text("This device can’t read the encrypted details for this request.").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Can’t decrypt").font(.headline)
+                        Text("This device can’t read the encrypted details for this request.")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .requestGroup()
+                }
+                DividedRows {
+                    RequestField("Requested", entry.requested.formatted(date: .abbreviated, time: .shortened))
+                    RequestField(entry.state == .expired ? "Expired" : "Resolved",
+                                 entry.resolved?.formatted(date: .abbreviated, time: .shortened) ?? "Unavailable")
+                }.requestGroup()
+                if let details = entry.details {
+                    RequestMetadataRows(host: details.host, account: details.account,
+                                        harness: details.harness, model: details.model, reasoning: details.reasoning)
                 }
             }
-            Section {
-                LabeledContent("Requested", value: entry.requested.formatted())
-                LabeledContent(entry.state == .expired ? "Expired" : "Resolved",
-                               value: entry.resolved?.formatted() ?? "Unavailable")
-            }
-            if let details = entry.details {
-                Section {
-                    LabeledContent("Host", value: details.host)
-                    if let account = details.account { LabeledContent("Account", value: account) }
-                    if let harness = details.harness { LabeledContent("Agent", value: harness) }
-                    if let model = details.model { LabeledContent("Model", value: model) }
-                    if let reasoning = details.reasoning { LabeledContent("Reasoning", value: reasoning) }
-                }
-            }
+            .padding(14)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
         }
-        .formStyle(.grouped)
+        .background(Color.requestCanvas)
         .accessibilityIdentifier("history.detail")
         #if os(iOS)
         .navigationTitle("Request details")
+        .navigationBarTitleDisplayMode(.inline)
         #endif
     }
 }

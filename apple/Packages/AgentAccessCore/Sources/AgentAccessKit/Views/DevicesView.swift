@@ -67,7 +67,7 @@ public struct DevicesView: View {
         #else
         WideLayoutReader { isWide in
             if isWide {
-                NavigationSplitView {
+                ListDetailSplit {
                     deviceList
                 } detail: {
                     if let selection {
@@ -76,7 +76,6 @@ public struct DevicesView: View {
                         ContentUnavailableView("Select a device or host", systemImage: "laptopcomputer.and.iphone")
                     }
                 }
-                .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack {
                     deviceList
@@ -92,7 +91,7 @@ public struct DevicesView: View {
 
     #if os(iOS)
     private var deviceList: some View {
-        List(selection: $selection) {
+        List {
             if let error = coordinator.lastError {
                 StatusBanner(tone: .error, message: error, onDismiss: coordinator.clearError)
             }
@@ -100,13 +99,22 @@ public struct DevicesView: View {
             Section("Your Devices") { deviceRows }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(16)
         .refreshable { await refreshDevices() }
         .navigationTitle("Devices")
+        .toolbarTitleDisplayMode(.inlineLarge)
+        .scrollContentBackground(.hidden)
+        .background(Color.requestCanvas)
         .toolbar {
             if let onAddHost {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: onAddHost) {
-                        Label("Add Host", systemImage: "plus")
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                            Text("Add Host")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.tint)
                     }
                 }
             }
@@ -123,6 +131,7 @@ public struct DevicesView: View {
         .navigationTitle(selection.isHost ? "Host Details" : "Device Details")
         .frame(maxWidth: 620)
         .frame(maxWidth: .infinity)
+        .background(Color.requestCanvas)
         .id(selection)
     }
     #endif
@@ -157,16 +166,22 @@ public struct DevicesView: View {
 
     @ViewBuilder
     private func row(_ entry: PairedDeviceEntry) -> some View {
+        #if os(iOS)
+        let selected = selection == entry.selection
+        #endif
         let label = HStack(spacing: 10) {
             Image(systemName: entry.symbol)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.secondary)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name)
                     .fontWeight(.medium)
+                    #if os(iOS)
+                    .foregroundStyle(selected ? Color.accentColor : .primary)
+                    #endif
                 Text(entry.subtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             Spacer()
             Image(systemName: "info.circle")
@@ -178,8 +193,11 @@ public struct DevicesView: View {
         Button { onSelect?(entry.selection) } label: { label.contentShape(Rectangle()) }
             .buttonStyle(.plain)
         #else
-        // The list's selection highlights the row and drives the detail.
-        label.tag(entry.selection)
+        Button { selection = entry.selection } label: {
+            label.contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .listRowBackground(selected ? Color.requestSelection : Color.requestSurface)
         #endif
     }
 

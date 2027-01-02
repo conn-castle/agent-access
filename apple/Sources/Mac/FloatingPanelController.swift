@@ -118,7 +118,7 @@ public final class FloatingPanelController {
         if pendingCount > 0 {
             return CollapsedDisplayContent(
                 title: "Authentication requested",
-                subtitle: "Agent Access · \(pendingCount) pending · Click to review"
+                subtitle: "Agent Access · \(pendingCount) pending"
             )
         }
         if hasActiveSession {
@@ -322,7 +322,7 @@ public struct FloatingPanelRootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onPreferenceChange(RequestInfoPresented.self) { viewModel.infoPresented = $0 }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.requestCanvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
@@ -336,7 +336,7 @@ public struct FloatingPanelRootView: View {
         )
         return Button(action: onExpand) {
             HStack(spacing: 12) {
-                Image(systemName: "lock.shield.fill")
+                Image(systemName: "lock.shield")
                     .font(.system(size: 20))
                     .foregroundStyle(.tint)
 
@@ -364,6 +364,7 @@ public struct FloatingPanelRootView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityHint("Click to review")
         .accessibilityIdentifier("floatingPanel.collapsed")
         // Keep the SwiftUI button for keyboard and accessibility activation.
         .overlay { PanelDragSurface(onClick: onExpand) }
@@ -373,14 +374,14 @@ public struct FloatingPanelRootView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill")
+                    Image(systemName: "lock.shield")
                         .font(.subheadline)
                         .foregroundStyle(.tint)
 
                     Text("Agent Access")
                         .font(.headline)
 
-                    if viewModel.pendingCount > 0 && !viewModel.hasActiveSession {
+                    if viewModel.pendingCount > 1 && !viewModel.hasActiveSession {
                         Text("\(viewModel.pendingCount) pending")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 8)
