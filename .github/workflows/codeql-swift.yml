@@ -1,0 +1,62 @@
+name: CodeQL Swift
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    # macOS runners cost more, so pull requests are scanned only when they can change the result.
+    paths:
+      - apple/**
+      - protocol/**
+      - .github/workflows/codeql-swift.yml
+  schedule:
+    - cron: '23 16 * * 3'
+
+permissions:
+  contents: read
+
+# A newer push to a pull request supersedes its older scan. Scans of main are never cancelled.
+concurrency:
+  group: codeql-swift-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (swift)
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    env:
+      PACKAGE: apple/Packages/AgentAccessCore
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+
+      # CodeQL slows every compile it observes, so SwiftProtobuf is built before it starts.
+      - name: Build the third-party dependency outside the scan
+        run: |
+          swift build --package-path "$PACKAGE" \
+            --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql" --target SwiftProtobuf
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: swift
+          build-mode: manual
+
+      - name: Build the Swift packages for analysis
+        run: |
+          swift build --package-path "$PACKAGE" \
+            --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql"
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:swift

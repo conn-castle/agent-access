@@ -20,6 +20,7 @@ jobs:
   changes:
     name: Detect Affected Suites
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       macos: ${{ steps.detect.outputs.macos }}
     steps:
@@ -48,6 +49,7 @@ jobs:
   go-linux:
     name: Go, Infra, and GoReleaser (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -102,21 +104,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
     runs-on: macos-26
+    # Backstop for setup steps; the check steps below carry tighter limits.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Go Checks and Swift Interop (macOS)
             target: check
-          - name: Cross-Stack E2E (macOS)
-            target: check-e2e
-            timeout: 10
           - name: Released Compatibility (macOS)
             target: check-compatibility
             timeout: 15
+          # The cross-stack tests belong to the Swift package this job already builds.
           - name: Apple Packages and Mac App (macOS)
             target: check-apple
             platform: mac
+            e2e: true
           - name: Apple iOS App (macOS)
             target: check-apple
             platform: ios
@@ -145,7 +148,7 @@ jobs:
         with: {python-version: "3.12"}
 
       - name: Set up Go
-        if: matrix.target != 'check-apple'
+        if: matrix.target != 'check-apple' || matrix.e2e
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -216,8 +219,13 @@ jobs:
           echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
           "${TOOLS_DIR}/bin/xcodegen" --version
 
+      - name: Run cross-stack E2E
+        if: matrix.e2e
+        timeout-minutes: 10
+        run: make check-e2e
+
       - name: Run ${{ matrix.target }}
-        timeout-minutes: ${{ matrix.timeout || 360 }}
+        timeout-minutes: ${{ matrix.timeout || 20 }}
         env:
           APPLE_PLATFORM: ${{ matrix.platform }}
         run: make ${{ matrix.target }}
@@ -227,6 +235,7 @@ jobs:
     needs: [changes, macos]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require the full matrix unless the PR cannot affect macOS
         env:
