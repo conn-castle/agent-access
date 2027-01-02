@@ -87,6 +87,9 @@ extension View {
 
 @MainActor
 func copyPreferenceText(_ value: String) -> Bool {
+    #if DEBUG
+    if CaptureScenario.current != nil { return true }
+    #endif
     #if os(macOS)
     NSPasteboard.general.clearContents()
     return NSPasteboard.general.setString(value, forType: .string)

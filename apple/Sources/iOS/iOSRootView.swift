@@ -54,6 +54,7 @@ public struct iOSRootView: View {
     @State private var selectedRequestID: String?
     @State private var requestColumns: NavigationSplitViewVisibility = .all
 
+    private var runsLifecycleSideEffects = true
     @State private var showAddHost = false
     @State private var showQRScanner = false
     @State private var scannedPairingCode: String?
@@ -75,6 +76,32 @@ public struct iOSRootView: View {
         self.pushCoordinator = pushCoordinator
     }
 
+    #if DEBUG
+    public struct CaptureConfiguration {
+        public let tab: iOSTab
+        public let requestID: String?
+
+        public init(tab: iOSTab = .requests, requestID: String? = nil) {
+            self.tab = tab
+            self.requestID = requestID
+        }
+    }
+
+    public init(
+        coordinator: AppCoordinator,
+        safariAuthController: SafariAuthController,
+        pushCoordinator: PushNotificationCoordinator,
+        capture: CaptureConfiguration
+    ) {
+        self.init(coordinator: coordinator, safariAuthController: safariAuthController, pushCoordinator: pushCoordinator)
+        runsLifecycleSideEffects = false
+        _showAddHost = State(initialValue: CaptureScenario.current?.scene == "pairing")
+        _showPaywall = State(initialValue: CaptureScenario.current?.scene == "plan")
+        _selectedTab = State(initialValue: capture.tab)
+        _selectedRequestID = State(initialValue: capture.requestID)
+    }
+    #endif
+
     public var body: some View {
         Group {
             if coordinator.isSignedIn {
@@ -84,9 +111,11 @@ public struct iOSRootView: View {
             }
         }
         .onAppear {
+            guard runsLifecycleSideEffects else { return }
             pushCoordinator.attach(coordinator: coordinator, onOpenPendingList: returnToRequests)
         }
         .onChange(of: scenePhase) { _, newPhase in
+            guard runsLifecycleSideEffects else { return }
             foregroundRefreshTask?.cancel()
             foregroundRefreshTask = nil
             if newPhase == .active {
@@ -118,16 +147,21 @@ public struct iOSRootView: View {
         }
         .onChange(of: coordinator.isSignedIn) { _, signedIn in
             if signedIn {
-                Task { await pushCoordinator.syncTokenIfPossible() }
+                if runsLifecycleSideEffects {
+                    Task { await pushCoordinator.syncTokenIfPossible() }
+                }
             } else {
-                pushCoordinator.resetSyncedToken()
-                syncActiveSessionSideEffects(sessionInstanceID: nil)
+                if runsLifecycleSideEffects {
+                    pushCoordinator.resetSyncedToken()
+                    syncActiveSessionSideEffects(sessionInstanceID: nil)
+                }
                 returnToRequests()
             }
         }
     }
 
     private func syncActiveSessionSideEffects(sessionInstanceID: UUID?) {
+        guard runsLifecycleSideEffects else { return }
         let isCompleted = coordinator.activeSession?.isCompleted ?? false
         let isFailed = coordinator.activeSession?.isFailed ?? false
         safariAuthController.syncActiveSession(
@@ -142,6 +176,7 @@ public struct iOSRootView: View {
     // MARK: - Scene & Foreground Lifecycle
 
     func handleScenePhaseChange(_ newPhase: ScenePhase) async {
+        guard runsLifecycleSideEffects else { return }
         DiagnosticLog.info("ios.lifecycle", "scene_phase_change", fields: [
             "phase": "\(newPhase)",
             "signed_in": coordinator.isSignedIn ? "true" : "false",
@@ -169,7 +204,7 @@ public struct iOSRootView: View {
     }
 
     func refreshForegroundAccountAndRequests() async {
-        guard !Task.isCancelled, coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
+        guard runsLifecycleSideEffects, !Task.isCancelled, coordinator.isSignedIn, !coordinator.isRestoringSession else { return }
         if !coordinator.accountKeyReady || coordinator.accountKeySyncPending {
             await coordinator.retryAccountKeySync()
         } else {
@@ -232,7 +267,7 @@ public struct iOSRootView: View {
             .id(colorScheme)
             .frame(height: 50)
             .frame(maxWidth: 320)
-            .disabled(coordinator.isBusy)
+            .disabled(coordinator.isBusy || !runsLifecycleSideEffects)
 
             if coordinator.isBusy {
                 ProgressView("Signing in…")
@@ -347,7 +382,7 @@ public struct iOSRootView: View {
             AddHostView(
                 coordinator: coordinator,
                 onScanQR: {
-                    showQRScanner = true
+                    if runsLifecycleSideEffects { showQRScanner = true }
                 },
                 onPaired: { _ in
                     showAddHost = false
@@ -427,6 +462,7 @@ public struct iOSRootView: View {
     }
 
     private func performDeleteAccountReauth() {
+        guard runsLifecycleSideEffects else { return }
         deleteAccountError = nil
         Task {
             do {

@@ -166,6 +166,9 @@ public struct RequestListView: View {
         queueScrollView
             .refreshable { await refreshRequests() }
             .task {
+                #if DEBUG
+                if CaptureScenario.current != nil { return }
+                #endif
                 if coordinator.isSignedIn && coordinator.products.isEmpty && !coordinator.isLoadingProducts {
                     await coordinator.loadSubscriptionProducts()
                 }
@@ -332,6 +335,9 @@ public struct RequestListView: View {
     }
 
     private func refreshRequests() async {
+        #if DEBUG
+        if CaptureScenario.current != nil { return }
+        #endif
         do {
             if !coordinator.hasLoadedDevices {
                 try await coordinator.refreshDevices()

@@ -38,6 +38,11 @@ public struct DevicesView: View {
         self.coordinator = coordinator
         self.onAddHost = onAddHost
         self.onSelect = onSelect
+        #if DEBUG && os(iOS)
+        if CaptureScenario.current?.scene == "revoke" {
+            _selection = State(initialValue: .host("build-host"))
+        }
+        #endif
     }
 
     public var body: some View {
@@ -194,6 +199,9 @@ public struct DevicesView: View {
     }
 
     private func refreshDevices() async {
+        #if DEBUG
+        if CaptureScenario.current != nil { return }
+        #endif
         guard coordinator.isSignedIn else { return }
         do {
             try await coordinator.refreshDevices()
@@ -275,6 +283,9 @@ public struct DeviceDetailsView: View {
         self.onShowConfirmation = onShowConfirmation
         self.onCancelConfirmation = onCancelConfirmation
         self.onRevoked = onRevoked
+        #if DEBUG && os(iOS)
+        _showConfirmation = State(initialValue: CaptureScenario.current?.scene == "revoke")
+        #endif
     }
 
     public var body: some View {
