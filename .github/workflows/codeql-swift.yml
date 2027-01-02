@@ -1,20 +1,22 @@
 name: CodeQL Swift
 
-# This scan takes about fifteen macOS minutes, so it runs when Swift reaches main, and on pull
-# requests only to test this workflow.
+# This scan takes about fifteen macOS minutes, so it runs only when what it builds changes:
+# the AgentAccessCore and protocol Swift packages. It is not a required check.
 on:
   push:
     branches:
       - main
-    paths:
-      - apple/**
-      - protocol/**
+    paths: &scan_inputs
+      - apple/Packages/AgentAccessCore/**
+      - protocol/Package.swift
+      - protocol/Package.resolved
+      - protocol/swift/**
+      - protocol/gen/swift/**
       - .github/workflows/codeql-swift.yml
   pull_request:
     branches:
       - main
-    paths:
-      - .github/workflows/codeql-swift.yml
+    paths: *scan_inputs
 
 permissions:
   contents: read
