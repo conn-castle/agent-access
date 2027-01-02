@@ -2,19 +2,20 @@
 # Keep all toolchain caches in their shared per-user locations (never inside
 # this checkout).
 
-GOBIN := $(shell go env GOPATH)/bin
-PROTO_PATH := $(GOBIN):$(PATH)
+GOBIN = $(shell go env GOPATH)/bin
+PROTO_PATH = $(GOBIN):$(PATH)
 PROTO_FILES := protocol/agentaccess.proto
 GO_DIRS := cli e2e internal protocol relay
 GO_PKGS := ./cli/... ./e2e/... ./internal/... ./protocol/... ./relay/...
 
-.PHONY: help check check-apple check-apple-headless check-e2e check-infra check-web fmt lint proto proto-check test build-cli build-relay build-lambda package-lambda run-relay clean
+.PHONY: help check check-apple check-apple-headless screenshots check-e2e check-infra check-web fmt lint proto proto-check test build-cli build-relay build-lambda package-lambda run-relay clean
 
 help:
 	@echo "Targets:"
 	@echo "  make check        Run formatting, linting, proto drift check, and tests"
 	@echo "  make check-apple-headless  Run static and package checks, compile app tests without launching them"
 	@echo "  make check-apple  Run the Apple checks including app tests (opens windows and runs Simulator)"
+	@echo "  make screenshots  Capture visible Debug fixtures (PLATFORM, SCENE, APPEARANCE)"
 	@echo "  make check-e2e    Run cross-stack E2E tests (Swift client <-> real Go relay <-> real CLI)"
 	@echo "  make check-infra  Run CDK TypeScript tests and synth verification"
 	@echo "  make check-release         Check delivery workflow, scripts and policy"
@@ -39,6 +40,9 @@ check-apple-headless:
 
 check-apple:
 	./apple/scripts/check_apple.sh
+
+screenshots:
+	python3 -B apple/scripts/screenshots.py
 
 check-e2e:
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

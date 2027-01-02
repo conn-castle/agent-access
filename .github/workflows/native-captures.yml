@@ -1,0 +1,50 @@
+name: Native Apple captures
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/native-captures.yml
+      - apple/scripts/screenshots.py
+      - apple/scripts/capture_graphics.py
+      - apple/Packages/AgentAccessCore/Sources/AgentAccessKit/CaptureScenario.swift
+      - apple/Sources/Mac/NativeCapture.swift
+      - apple/Tests/CaptureUITests/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-captures-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Native captures (${{ matrix.platform }})
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [mac, iphone, ipad]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12"
+      - name: Generate the project
+        run: |
+          bash delivery/xcodegen.sh
+          "$RUNNER_TEMP/tools/bin/xcodegen" generate --spec apple/project.yml --project apple
+      - name: Verify light and dark captures
+        run: make screenshots PLATFORM=${{ matrix.platform }}
+      - name: Check iPhone navigation and reply editing
+        if: matrix.platform == 'iphone'
+        run: |
+          xcodebuild test -project apple/AgentAccess.xcodeproj -scheme AgentAccessCaptureUITests \
+            -destination 'platform=iOS Simulator,name=Agent Access Capture iPhone' \
+            -parallel-testing-enabled NO AGENT_ACCESS_BUNDLE_ID=com.conncastle.agentaccess.capture \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_ENTITLEMENTS=

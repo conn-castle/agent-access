@@ -30,6 +30,9 @@ public struct RequestDetailCard: View {
         self.onReady = onReady
         self.onSnooze = onSnooze
         self.onDeny = onDeny
+        #if DEBUG
+        _confirmingDeny = State(initialValue: CaptureScenario.current?.scene == "requests.deny")
+        #endif
     }
 
     public var body: some View {

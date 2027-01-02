@@ -12,6 +12,9 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        #if DEBUG
+        if CaptureScenario.current != nil { return true }
+        #endif
         UNUserNotificationCenter.current().delegate = pushCoordinator
         return true
     }
@@ -40,6 +43,14 @@ public struct AgentAccessiOSApp: App {
     @State private var hasStartedInitialSetup = false
 
     public init() {
+        #if DEBUG
+        if let fixture = CaptureScenario.current {
+            let platform: Agentaccess_V1_DevicePlatform = UIDevice.current.userInterfaceIdiom == .pad ? .ipados : .ios
+            _coordinator = State(initialValue: AppCoordinator.capture(fixture, platform: platform))
+            _safariAuthController = State(initialValue: SafariAuthController())
+            return
+        }
+        #endif
         let relayURL = Self.resolvedRelayURL()
         let wsOverride = Self.resolvedWSBaseURL()
 
@@ -100,19 +111,78 @@ public struct AgentAccessiOSApp: App {
 
     public var body: some Scene {
         WindowGroup {
-            iOSRootView(
-                coordinator: coordinator,
-                safariAuthController: safariAuthController,
-                pushCoordinator: appDelegate.pushCoordinator
-            )
-            .task {
-                guard !hasStartedInitialSetup else { return }
-                hasStartedInitialSetup = true
-                coordinator.startTransactionListener()
-                await coordinator.restoreExistingSession()
-                await appDelegate.pushCoordinator.requestAuthorizationAndRegister()
-                await appDelegate.pushCoordinator.syncTokenIfPossible()
+            #if DEBUG
+            if let fixture = CaptureScenario.current {
+                iOSRootView(
+                    coordinator: coordinator,
+                    safariAuthController: safariAuthController,
+                    pushCoordinator: appDelegate.pushCoordinator,
+                    capture: fixture.configuration(coordinator)
+                )
+                .preferredColorScheme(fixture.appearance == "dark" ? .dark : .light)
+                .task { try? await fixture.waitForDisplay() }
+            } else { liveRoot }
+            #else
+            liveRoot
+            #endif
+        }
+    }
+
+    private var liveRoot: some View {
+        iOSRootView(
+            coordinator: coordinator,
+            safariAuthController: safariAuthController,
+            pushCoordinator: appDelegate.pushCoordinator
+        )
+        .task {
+            guard !hasStartedInitialSetup else { return }
+            hasStartedInitialSetup = true
+            coordinator.startTransactionListener()
+            await coordinator.restoreExistingSession()
+            await appDelegate.pushCoordinator.requestAuthorizationAndRegister()
+            await appDelegate.pushCoordinator.syncTokenIfPossible()
+        }
+    }
+}
+
+#if DEBUG
+@MainActor
+private extension CaptureScenario {
+    func configuration(_ coordinator: AppCoordinator) -> iOSRootView.CaptureConfiguration {
+        switch scene {
+        case "devices", "pairing", "revoke": return .init(tab: .devices)
+        case "account", "plan", "settings": return .init(tab: .settings)
+        case "requests.pending", "requests.long", "requests.deny", "requests.remote":
+            // iPhone reviews these inline in the queue. Only the iPad split needs a selection.
+            return .init(requestID: UIDevice.current.userInterfaceIdiom == .pad ? coordinator.requests.first?.id : nil)
+        default: return .init(tab: scene.hasPrefix("history.") ? .history : .requests)
+        }
+    }
+
+    func waitForDisplay() async throws {
+        let style: UIUserInterfaceStyle = appearance == "dark" ? .dark : .light
+        var previous: CGRect?
+        var stable = 0
+        while stable < 5 {
+            try await Task.sleep(for: .milliseconds(100))
+            guard contentReady,
+                  let display = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }),
+                  let window = display.keyWindow, window.traitCollection.userInterfaceStyle == style,
+                  let root = window.rootViewController, root.viewIfLoaded?.window != nil,
+                  root.presentedViewController?.isBeingPresented != true,
+                  root.transitionCoordinator == nil, !window.bounds.isEmpty else {
+                stable = 0
+                continue
+            }
+            window.layoutIfNeeded()
+            stable = previous == window.bounds ? stable + 1 : 0
+            previous = window.bounds
+            if stable == 5 {
+                ready(["width": window.bounds.width, "height": window.bounds.height,
+                       "scale": display.screen.scale, "foreground": true])
             }
         }
     }
 }
+#endif

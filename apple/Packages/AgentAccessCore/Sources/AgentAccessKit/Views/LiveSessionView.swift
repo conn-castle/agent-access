@@ -70,6 +70,9 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         self.onDismissError = onDismissError
         self.forwarderError = forwarderError
         self.troubleshootingContent = troubleshootingContent()
+        #if DEBUG
+        _showsRequestInfo = State(initialValue: CaptureScenario.current?.scene == "session.info")
+        #endif
     }
 
     public static func showsAutomaticCallbackForwarding(
@@ -674,7 +677,12 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         Group {
             if let expiresAt = session.expiresAt {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
+                    #if DEBUG
+                    // Fixtures freeze the countdown at the session start.
+                    remainingTime(until: expiresAt, at: CaptureScenario.current == nil ? context.date : session.startedAt)
+                    #else
                     remainingTime(until: expiresAt, at: context.date)
+                    #endif
                 }
             } else {
                 Label("In progress", systemImage: "timer")
@@ -744,6 +752,9 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     }
 
     private func writeToClipboard(_ value: String) -> Bool {
+        #if DEBUG
+        if CaptureScenario.current != nil { return true }
+        #endif
         #if os(macOS)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
