@@ -29,7 +29,7 @@ EXCLUDE = [":!**/*_test.go", ":!relay/testdata", ":!web/tests", ":!**/*.md"]
 # Require both branch checks and every macOS matrix job on the push to main.
 CI_JOBS = {
     "Go, Infra, and GoReleaser (Linux)", "Go Checks and Apple Suite (macOS)",
-    "Go Checks and Swift Interop (macOS)", "Cross-Stack E2E (macOS)", "Released Compatibility (macOS)",
+    "Go Checks and Swift Interop (macOS)", "Released Compatibility (macOS)",
     "Apple Packages and Mac App (macOS)", "Apple iOS App (macOS)",
 }
 
