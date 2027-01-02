@@ -1,16 +1,19 @@
 name: CodeQL Swift
 
+# This scan takes about fifteen macOS minutes, so it follows GitHub's guidance for slow analyses:
+# it runs when Swift reaches main and weekly, and on pull requests only to test this workflow.
 on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
-    # macOS runners cost more, so pull requests are scanned only when they can change the result.
     paths:
       - apple/**
       - protocol/**
+      - .github/workflows/codeql-swift.yml
+  pull_request:
+    branches:
+      - main
+    paths:
       - .github/workflows/codeql-swift.yml
   schedule:
     - cron: '23 16 * * 3'
@@ -39,9 +42,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: {persist-credentials: false}
 
-      # CodeQL slows every compile it observes, so SwiftProtobuf is built before it starts.
+      # CodeQL slows every command it observes, so SwiftProtobuf is built and the toolchain is
+      # located before it starts.
       - name: Build the third-party dependency outside the scan
         run: |
+          developer=$(xcode-select -p)
+          {
+            echo "DEVELOPER_DIR=$developer"
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)"
+            echo "SWIFT_TOOLCHAIN=$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+          } >> "$GITHUB_ENV"
           swift build --package-path "$PACKAGE" \
             --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql" --target SwiftProtobuf
 
@@ -56,13 +66,8 @@ jobs:
       # SwiftPM and the compiler native, which also lets them reuse the build above.
       - name: Build the Swift packages for analysis
         run: |
-          developer=$(xcode-select -p)
-          toolchain="$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
-          export PATH="$toolchain:$developer/usr/bin:$PATH"
-          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-          export SDKROOT
-          echo "Step shell architecture: $(uname -m)"
-          arch -arm64 "$toolchain/swift" build --package-path "$PACKAGE" \
+          export PATH="$SWIFT_TOOLCHAIN:$DEVELOPER_DIR/usr/bin:$PATH"
+          arch -arm64 "$SWIFT_TOOLCHAIN/swift" build --package-path "$PACKAGE" \
             --scratch-path "$HOME/Library/Caches/agent-access-swift-codeql"
 
       - name: Perform CodeQL analysis

@@ -153,6 +153,21 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Every suite but the iOS app compiles SwiftProtobuf through SwiftPM; reuse that build.
+      - name: Identify the Swift toolchain
+        if: matrix.platform != 'ios'
+        id: toolchain
+        run: echo "id=$(swift --version 2>&1 | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Swift package builds
+        if: matrix.platform != 'ios'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/agent-access-swift-*
+            ~/Library/Caches/agent-access-boundary-*
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('**/Package.resolved') }}
+
       - name: Restore pinned protoc-gen-swift build
         if: matrix.target == 'check'
         id: swift
