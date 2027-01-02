@@ -31,3 +31,6 @@ Read `NORTH_STAR.md` before changing product behavior or wire contracts.
   per-user locations, never inside the repository checkout.
 - **Canonical checks:** Keep local and CI verification aligned through
   `Makefile` (`make check`).
+- **Shared desktops:** Use `make check-apple-headless` locally. Run app tests,
+  Simulator automation and native screenshots on an isolated Mac or hosted
+  runner. They open windows and can interrupt a desktop session.

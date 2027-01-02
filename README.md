@@ -146,14 +146,17 @@ All local and CI checks run through the canonical [Makefile](Makefile):
 
 ```bash
 make check        # Go fmt, go vet, protobuf drift check, and race-enabled Go + Swift interop tests
+make check-apple-headless  # Static checks, SwiftPM tests and compilation of apps and tests without launching them
 make check-apple  # Apple static invariants, SwiftPM tests, macOS tests, and iOS Simulator tests
 make check-infra  # AWS CDK TypeScript tests and synth verification
 make check-web    # Static website and Cloudflare Pages Function tests
 ```
 
+On a shared desktop, use `make check-apple-headless`. The full `make check-apple` suite opens Mac windows and runs iOS app tests, including Safari presentation. Pull request CI runs those tests on hosted Macs.
+
 ### Native Apple screenshots
 
-On a Mac with Xcode, XcodeGen and an unlocked desktop, run the following from the repository root. Choose iOS runtimes with both iPhone and iPad support.
+Use a dedicated Mac or macOS VM with Xcode, XcodeGen and an unlocked desktop. Captures present real windows and can take focus. Run the following from the repository root. Choose iOS runtimes with both iPhone and iPad support.
 
 ```bash
 xcodegen generate --spec apple/project.yml --project apple
@@ -163,7 +166,7 @@ make screenshots PLATFORM=iphone SCENE=history.detail
 make screenshots PLATFORM=ipad BASELINE=".agent-layer/cache/screenshots/<previous-run>"
 ```
 
-The runner builds unsigned Debug apps with a separate bundle ID and synthetic data. Mac captures use ScreenCaptureKit for the fixture’s own windows. Leave menu bar space for the shield. Simulator runs create or reuse dedicated devices named `Agent Access Capture iPhone` and `Agent Access Capture iPad`. They install and remove the test app and temporarily change appearance, text size and status bar. Keep these devices free of personal data. Use `IPHONE_UDID` or `IPAD_UDID` to select among matching devices.
+The runner builds unsigned Debug apps with a separate bundle ID and synthetic data. Mac captures use ScreenCaptureKit for the fixture’s own windows. Leave menu bar space for the shield. Simulator runs create or reuse dedicated devices named `Agent Access Capture iPhone` and `Agent Access Capture iPad`. They install and remove the test app and temporarily change appearance, text size and status bar. When the capture harness changes, pull request CI checks light and dark captures on hosted Macs without uploading the images. Keep these devices free of personal data. Use `IPHONE_UDID` or `IPAD_UDID` to select among matching devices.
 
 Open `index.html` under the printed run directory to compare PNGs. Check `manifest.json` for failures and unchecked interactions. Run `python3 -B apple/scripts/screenshots.py --help` for scene names. The optional `AgentAccessCaptureUITests` scheme exercises the History and live session controls on Simulator with `AGENT_ACCESS_BUNDLE_ID=com.conncastle.agentaccess.capture` and signing and entitlements disabled.
 

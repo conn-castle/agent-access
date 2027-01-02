@@ -124,7 +124,7 @@ done
 # CI runs the packages and Mac app together, with the iOS simulator on a second runner.
 platform=${APPLE_PLATFORM:-all}
 case "$platform" in
-  mac | ios | all) ;;
+  headless | mac | ios | all) ;;
   *) echo "Unknown APPLE_PLATFORM: $platform" >&2; exit 2 ;;
 esac
 
@@ -133,6 +133,15 @@ xcodegen generate --spec apple/project.yml --project apple
 
 DERIVED_DATA="${HOME}/Library/Caches/agent-access-derived-data"
 
+xcode_check() {
+  xcodebuild "$1" \
+    -project apple/AgentAccess.xcodeproj \
+    -scheme "$2" \
+    -destination "$3" \
+    -derivedDataPath "$DERIVED_DATA" \
+    CODE_SIGNING_ALLOWED=NO
+}
+
 if [[ "$platform" != ios ]]; then
   echo "==> Running Swift package tests: protocol"
   swift test --package-path protocol --scratch-path "${HOME}/Library/Caches/agent-access-swift-protocol"
@@ -140,13 +149,17 @@ if [[ "$platform" != ios ]]; then
   echo "==> Running Swift package tests: AgentAccessCore"
   swift test --package-path apple/Packages/AgentAccessCore --scratch-path "${HOME}/Library/Caches/agent-access-swift-core" --skip AgentAccessCrossStackTests
 
+  if [[ "$platform" == headless ]]; then
+    echo "==> Compiling apps and tests without running them (unsigned)"
+    xcode_check build-for-testing AgentAccessMac 'platform=macOS'
+    xcode_check build-for-testing AgentAccessiOS 'generic/platform=iOS Simulator'
+    xcode_check build-for-testing AgentAccessCaptureUITests 'generic/platform=iOS Simulator'
+    echo "==> Headless checks passed. Run app tests on an isolated Mac."
+    exit 0
+  fi
+
   echo "==> Running macOS app tests (unsigned)"
-  xcodebuild test \
-    -project apple/AgentAccess.xcodeproj \
-    -scheme AgentAccessMac \
-    -destination 'platform=macOS' \
-    -derivedDataPath "$DERIVED_DATA" \
-    CODE_SIGNING_ALLOWED=NO
+  xcode_check test AgentAccessMac 'platform=macOS'
   if [[ "$platform" == mac ]]; then exit 0; fi
 fi
 
@@ -179,20 +192,10 @@ PY
 
 if [[ -n "$SIM_ID" ]]; then
   echo "==> Running iOS app tests on simulator $SIM_ID (unsigned)"
-  xcodebuild test \
-    -project apple/AgentAccess.xcodeproj \
-    -scheme AgentAccessiOS \
-    -destination "platform=iOS Simulator,id=${SIM_ID}" \
-    -derivedDataPath "$DERIVED_DATA" \
-    CODE_SIGNING_ALLOWED=NO
+  xcode_check test AgentAccessiOS "platform=iOS Simulator,id=${SIM_ID}"
 else
   echo "==> No available iPhone Simulator found; running generic iOS Simulator build (unsigned)"
-  xcodebuild build \
-    -project apple/AgentAccess.xcodeproj \
-    -scheme AgentAccessiOS \
-    -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath "$DERIVED_DATA" \
-    CODE_SIGNING_ALLOWED=NO
+  xcode_check build AgentAccessiOS 'generic/platform=iOS Simulator'
 fi
 
 echo "==> Apple checks passed"
