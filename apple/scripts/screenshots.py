@@ -262,7 +262,8 @@ def capture_sim(graphics, udid, container, output, result, timeout):
         def capture(path):
             if simctl("ui", udid, "appearance") != appearance:
                 raise RuntimeError(f"Simulator appearance changed during {scene}")
-            simctl("io", udid, "screenshot", "--display=primary", "--type=png", "--mask=ignored", path)
+            # Xcode 26 rejects "primary". Xcode 27 keeps "internal" as an alias.
+            simctl("io", udid, "screenshot", "--display=internal", "--type=png", "--mask=ignored", path)
 
         snapshot(graphics, output, result, measured, "", capture)
     finally:
