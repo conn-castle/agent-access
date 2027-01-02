@@ -261,7 +261,9 @@ def capture_sim(graphics, udid, container, output, result, timeout):
 
         def capture(path):
             # Xcode 26 rejects "primary". Xcode 27 keeps "internal" as an alias.
-            simctl("io", udid, "screenshot", "--display=internal", "--type=png", "--mask=ignored", path)
+            # The hosted Simulator can take over a minute to deliver a frame after a cold boot.
+            simctl("io", udid, "screenshot", "--display=internal", "--type=png", "--mask=ignored",
+                   path, timeout=180)
 
         snapshot(graphics, output, result, measured, "", capture)
     finally:
