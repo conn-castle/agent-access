@@ -153,7 +153,6 @@ if [[ "$platform" != ios ]]; then
     echo "==> Compiling apps and tests without running them (unsigned)"
     xcode_check build-for-testing AgentAccessMac 'platform=macOS'
     xcode_check build-for-testing AgentAccessiOS 'generic/platform=iOS Simulator'
-    xcode_check build-for-testing AgentAccessCaptureUITests 'generic/platform=iOS Simulator'
     echo "==> Headless checks passed. Run app tests on an isolated Mac."
     exit 0
   fi

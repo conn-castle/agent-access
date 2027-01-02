@@ -2265,30 +2265,3 @@ public final class AppCoordinator {
         return data
     }
 }
-
-#if DEBUG
-extension AppCoordinator {
-    public static func capture(_ fixture: CaptureScenario, platform: Agentaccess_V1_DevicePlatform) -> AppCoordinator {
-        let keys = InMemoryKeychainStore()
-        let coordinator = AppCoordinator(
-            keychain: keys, relayClient: fixture, subscriptionController: fixture,
-            platform: platform, deviceName: "Studio", localMachineFingerprint: "fixture", clock: { fixture.now }
-        )
-        guard fixture.scene != "signed-out" else { return coordinator }
-        try! keys.saveAccountKey(fixture.key, userID: "sample")
-        coordinator.isSignedIn = true
-        coordinator.userID = "sample"
-        coordinator.deviceID = platform == .macos ? "studio" : (platform == .ipados ? "pad" : "phone")
-        coordinator.accountKeySyncPending = fixture.scene == "key-sync"
-        coordinator.accountKeyReady = !coordinator.accountKeySyncPending
-        coordinator.entitlement = EntitlementSummary(active: fixture.scene != "plan", entitledUntil: nil)
-        coordinator.devices = fixture.inventory.devices
-        coordinator.hosts = fixture.inventory.hosts
-        coordinator.hasLoadedDevices = true
-        coordinator.localPairedHostIDs = platform == .macos ? ["studio-host"] : []
-        coordinator.requests = fixture.queue
-        coordinator.activeSession = fixture.session
-        return coordinator
-    }
-}
-#endif

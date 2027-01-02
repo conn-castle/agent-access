@@ -26,7 +26,6 @@ public struct DevicesView: View {
     private let coordinator: AppCoordinator
     private let onAddHost: (() -> Void)?
     private let onSelect: ((PairedDeviceSelection) -> Void)?
-    private let refreshOnEntry: Bool
     #if os(iOS)
     @State private var selection: PairedDeviceSelection?
     #endif
@@ -34,18 +33,11 @@ public struct DevicesView: View {
     public init(
         coordinator: AppCoordinator,
         onAddHost: (() -> Void)? = nil,
-        onSelect: ((PairedDeviceSelection) -> Void)? = nil,
-        refreshOnEntry: Bool = true
+        onSelect: ((PairedDeviceSelection) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.onAddHost = onAddHost
         self.onSelect = onSelect
-        self.refreshOnEntry = refreshOnEntry
-        #if DEBUG && os(iOS)
-        if CaptureScenario.current?.scene == "revoke" {
-            _selection = State(initialValue: .host("build-host"))
-        }
-        #endif
     }
 
     public var body: some View {
@@ -62,7 +54,7 @@ public struct DevicesView: View {
             }
         }
         .task {
-            if refreshOnEntry { await refreshDevices() }
+            await refreshDevices()
         }
         #else
         WideLayoutReader { isWide in
@@ -84,7 +76,7 @@ public struct DevicesView: View {
             }
         }
         .task {
-            if refreshOnEntry { await refreshDevices() }
+            await refreshDevices()
         }
         #endif
     }
@@ -283,9 +275,6 @@ public struct DeviceDetailsView: View {
         self.onShowConfirmation = onShowConfirmation
         self.onCancelConfirmation = onCancelConfirmation
         self.onRevoked = onRevoked
-        #if DEBUG && os(iOS)
-        _showConfirmation = State(initialValue: CaptureScenario.current?.scene == "revoke")
-        #endif
     }
 
     public var body: some View {

@@ -26,8 +26,6 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     public let onRetryFailed: (() -> Void)?
     public let onDismissError: (() -> Void)?
     private let forwarderError: String?
-    private let countdownReferenceDate: Date?
-    private let onCopyText: ((String) -> Bool)?
     private let troubleshootingContent: TroubleshootingContent
 
     @Environment(\.colorScheme) private var colorScheme
@@ -58,8 +56,6 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         onRetryFailed: (() -> Void)? = nil,
         onDismissError: (() -> Void)? = nil,
         forwarderError: String? = nil,
-        countdownReferenceDate: Date? = nil,
-        onCopyText: ((String) -> Bool)? = nil,
         @ViewBuilder troubleshootingContent: () -> TroubleshootingContent = { EmptyView() }
     ) {
         self.session = session
@@ -73,12 +69,7 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
         self.onRetryFailed = onRetryFailed
         self.onDismissError = onDismissError
         self.forwarderError = forwarderError
-        self.countdownReferenceDate = countdownReferenceDate
-        self.onCopyText = onCopyText
         self.troubleshootingContent = troubleshootingContent()
-        #if DEBUG
-        _showsRequestInfo = State(initialValue: CaptureScenario.current?.scene == "session.info")
-        #endif
     }
 
     public static func showsAutomaticCallbackForwarding(
@@ -682,12 +673,8 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     private var countdown: some View {
         Group {
             if let expiresAt = session.expiresAt {
-                if let countdownReferenceDate {
-                    remainingTime(until: expiresAt, at: countdownReferenceDate)
-                } else {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        remainingTime(until: expiresAt, at: context.date)
-                    }
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    remainingTime(until: expiresAt, at: context.date)
                 }
             } else {
                 Label("In progress", systemImage: "timer")
@@ -757,7 +744,6 @@ public struct LiveSessionView<TroubleshootingContent: View>: View {
     }
 
     private func writeToClipboard(_ value: String) -> Bool {
-        if let onCopyText { return onCopyText(value) }
         #if os(macOS)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()

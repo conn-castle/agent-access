@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       macos: ${{ steps.detect.outputs.macos }}
-      captures: ${{ steps.detect.outputs.captures }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -45,14 +44,6 @@ jobs:
             macos=false
           fi
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
-
-          # Exercise the native matrix on hosted desktops when the capture harness changes.
-          if [[ "$EVENT" == pull_request ]] && ! git diff --quiet 'HEAD^1' HEAD -- \
-            apple/scripts/{screenshots,capture_graphics}.py apple/Sources/Mac/NativeCapture.swift \
-            apple/Sources/iOS/AgentAccessiOSApp.swift \
-            apple/Packages/AgentAccessCore/Sources/AgentAccessKit/CaptureScenario.swift; then
-            echo "captures=true" >> "$GITHUB_OUTPUT"
-          fi
 
   go-linux:
     name: Go, Infra, and GoReleaser (Linux)
@@ -230,19 +221,6 @@ jobs:
         env:
           APPLE_PLATFORM: ${{ matrix.platform }}
         run: make ${{ matrix.target }}
-
-      - name: Verify native screenshots on the runner
-        if: needs.changes.outputs.captures == 'true' && matrix.target == 'check-apple'
-        timeout-minutes: 30
-        env:
-          APPLE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          if [[ "$APPLE_PLATFORM" == mac ]]; then
-            make screenshots PLATFORM=mac
-          else
-            make screenshots PLATFORM=iphone
-            make screenshots PLATFORM=ipad
-          fi
 
   macos-go-and-apple:
     name: Go Checks and Apple Suite (macOS)

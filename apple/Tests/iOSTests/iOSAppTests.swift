@@ -765,19 +765,6 @@ struct iOSAppTests {
         let staleForwarder = try #require(safariController.activeForwarder)
         #expect(staleForwarder.isListening)
 
-        #if DEBUG
-        let captureRoot = iOSRootView(
-            coordinator: pendingCoordinator,
-            safariAuthController: safariController,
-            pushCoordinator: push,
-            capture: .init(tab: .history)
-        )
-        await captureRoot.handleScenePhaseChange(.active)
-        #expect(staleForwarder.isListening)
-        #expect(!pendingCoordinator.accountKeyReady)
-        #expect(registerCounter.get() == 1)
-        #endif
-
         let rootView = iOSRootView(
             coordinator: pendingCoordinator,
             safariAuthController: safariController,

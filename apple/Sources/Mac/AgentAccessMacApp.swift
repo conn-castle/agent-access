@@ -2,9 +2,6 @@ import AgentAccessKit
 import AgentAccessProtocol
 import AppKit
 import AuthenticationServices
-#if DEBUG
-import ServiceManagement
-#endif
 import Observation
 import SwiftUI
 
@@ -98,12 +95,10 @@ public struct MacSignInView: View {
     @Bindable private var coordinator: AppCoordinator
     @Bindable private var authCoordinator: AppleAuthCoordinator
     @Environment(\.colorScheme) private var colorScheme
-    private let fixture: Bool
 
-    public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator, fixture: Bool = false) {
+    public init(coordinator: AppCoordinator, authCoordinator: AppleAuthCoordinator) {
         self.coordinator = coordinator
         self.authCoordinator = authCoordinator
-        self.fixture = fixture
     }
 
     public var body: some View {
@@ -124,7 +119,6 @@ public struct MacSignInView: View {
                 .frame(maxWidth: 320)
 
             AppleSignInButton {
-                guard !fixture else { return }
                 Task {
                     await authCoordinator.signIn(using: coordinator)
                 }
@@ -182,9 +176,6 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     public private(set) var menuBarController: MenuBarController?
     private var welcomeWindow: NSWindow?
     private var reauthWindow: NSPanel?
-    #if DEBUG
-    private var isRenderingDebugScene = false
-    #endif
 
     private var pushCoordinator: MacPushNotificationCoordinator?
     private var initialRestoreTask: Task<Void, Never>?
@@ -200,15 +191,6 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
     private var wasSocketConnected = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        #if DEBUG
-        if let fixture = CaptureScenario.current {
-            Task {
-                do { try await capture(fixture) }
-                catch { fatalError("Cannot capture \(fixture.scene): \(error)") }
-            }
-            return
-        }
-        #endif
         let baseURL = Self.configuredRelayURL()
         let wsOverride = Self.configuredWSBaseURL()
         let relayClient: URLSessionRelayClient
@@ -360,11 +342,7 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         }
         presenceMonitor?.handleWillTerminate()
         presenceMonitor?.stopMonitoring()
-        #if DEBUG
-        if !isRenderingDebugScene { coordinator?.stopTransactionListener() }
-        #else
         coordinator?.stopTransactionListener()
-        #endif
         menuBarController?.removeStatusItem()
     }
 
@@ -405,13 +383,12 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         menu?.returnToRequests(show: true)
     }
 
-    @discardableResult
-    private func showWelcome(fixture: Bool = false) -> NSWindow? {
-        guard let coordinator, let authCoordinator, fixture || !coordinator.isSignedIn else { return nil }
+    private func showWelcome() {
+        guard let coordinator, let authCoordinator, !coordinator.isSignedIn else { return }
         if let welcomeWindow {
             welcomeWindow.makeKeyAndOrderFront(nil)
             NSApp.activate()
-            return welcomeWindow
+            return
         }
 
         let window = NSWindow(
@@ -421,14 +398,13 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         window.title = "Agent Access"
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: MacSignInView(
-            coordinator: coordinator, authCoordinator: authCoordinator, fixture: fixture
+            coordinator: coordinator, authCoordinator: authCoordinator
         ))
         window.center()
         welcomeWindow = window
         authCoordinator.setAnchorWindow(window)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        return window
     }
 
     private func reauthenticateForAccountDeletion() {
@@ -649,99 +625,6 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 }
-
-#if DEBUG
-public enum MacDebugScene {
-    case welcome, requests, history, settings, devices, addHost
-    case host(id: String), device(id: String), revokeHost(id: String), revokeDevice(id: String)
-    case account, plan, diagnostics, supportAndLegal, deleteAccount
-    case incoming, requestPanel
-
-    fileprivate var path: [MacPopoverPage] {
-        let requests: [MacPopoverPage] = [.requests]
-        let settings = requests + [.settings(.overview)]
-        let devices = settings + [.devices]
-        let account = settings + [.settings(.account)]
-        switch self {
-        case .welcome, .requests, .incoming, .requestPanel: return requests
-        case .history: return requests + [.history]
-        case .settings: return settings
-        case .devices: return devices
-        case .addHost: return devices + [.addHost]
-        case .host(let id): return devices + [.device(.host(id))]
-        case .device(let id): return devices + [.device(.device(id))]
-        case .revokeHost(let id): return devices + [.device(.host(id)), .revoke(.host(id))]
-        case .revokeDevice(let id): return devices + [.device(.device(id)), .revoke(.device(id))]
-        case .account: return account
-        case .plan: return account + [.plan]
-        case .diagnostics: return settings + [.settings(.diagnostics)]
-        case .supportAndLegal: return settings + [.settings(.supportAndLegal)]
-        case .deleteAccount: return account + [.settings(.deleteAccount)]
-        }
-    }
-}
-
-private struct CaptureLaunchAtLoginController: LaunchAtLoginControlling {
-    var status: SMAppService.Status { .enabled }
-    func register() throws {}
-    func unregister() throws {}
-}
-
-extension MacAppDelegate {
-    /// Presents production views using a caller-owned fixture before normal application setup.
-    @discardableResult
-    func showDebugScene(_ scene: MacDebugScene, coordinator: AppCoordinator) async throws -> NSWindow? {
-        precondition(self.coordinator == nil || isRenderingDebugScene, "Load the fixture before normal startup.")
-        isRenderingDebugScene = true
-        welcomeWindow?.close()
-        welcomeWindow = nil
-        menuBarController?.removeStatusItem()
-        menuBarController = nil
-        floatingPanelController?.hide()
-        floatingPanelController = nil
-        self.coordinator = coordinator
-        let auth = AppleAuthCoordinator()
-        let login = LaunchAtLoginManager(controller: CaptureLaunchAtLoginController())
-        authCoordinator = auth
-        launchAtLoginManager = login
-        let menu = MenuBarController(
-            coordinator: coordinator, launchAtLoginManager: login, authCoordinator: auth,
-            onOpenWelcome: { [weak self] in self?.showWelcome(fixture: true) }, fixture: true
-        )
-        menuBarController = menu
-
-        switch scene {
-        case .welcome:
-            return showWelcome(fixture: true)
-        case .incoming, .requestPanel:
-            let panel = FloatingPanelController(coordinator: coordinator, fixture: true)
-            floatingPanelController = panel
-            panel.update(requests: coordinator.requests, activeSession: coordinator.activeSession)
-            if case .requestPanel = scene, panel.isVisible { panel.expand() }
-            return panel.isVisible ? panel.panel : nil
-        default:
-            guard coordinator.isSignedIn else { return nil }
-            // AppKit gives the button real bounds while its status window is still zero-height.
-            for _ in 0..<100 {
-                if let anchor = menu.statusItem.button?.window, anchor.isVisible,
-                   anchor.screen != nil, !anchor.frame.isEmpty { break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            guard let anchor = menu.statusItem.button?.window, anchor.isVisible,
-                  anchor.screen != nil, !anchor.frame.isEmpty else {
-                fatalError("No menu bar anchor. Check available menu bar space and the active display.")
-            }
-            menu.popover.appearance = NSApp.appearance
-            menu.showPath(scene.path)
-            for _ in 0..<100 {
-                if menu.popover.isShown, let window = menu.popover.contentViewController?.view.window { return window }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            return nil
-        }
-    }
-}
-#endif
 
 @main
 @MainActor

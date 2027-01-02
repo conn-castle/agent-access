@@ -1572,7 +1572,7 @@ private final class MockMacNotificationCenter: MacNotificationCenter {
 @Test func escapeClosesRequestInfoBeforeCollapsingPanel() async throws {
     let coordinator = makeTestCoordinator()
     try coordinator.startTestRequest()
-    let controller = FloatingPanelController(coordinator: coordinator, fixture: true)
+    let controller = FloatingPanelController(coordinator: coordinator)
     let panel = controller.panel
     defer { controller.hide() }
     controller.update(requests: [], activeSession: coordinator.activeSession)

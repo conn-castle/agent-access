@@ -15,9 +15,7 @@ public struct RequestListView: View {
     private let onShowPaywall: (() -> Void)?
     private let forwarderError: String?
     private let onDismissForwarderError: (() -> Void)?
-    private let onCopyText: ((String) -> Bool)?
     private let presentation: Presentation
-    private let loadsAutomatically: Bool
 
     @State private var expandedSnoozedID: String?
 
@@ -29,9 +27,7 @@ public struct RequestListView: View {
         onShowPaywall: (() -> Void)? = nil,
         forwarderError: String? = nil,
         onDismissForwarderError: (() -> Void)? = nil,
-        onCopyText: ((String) -> Bool)? = nil,
-        presentation: Presentation = .automatic,
-        loadsAutomatically: Bool = true
+        presentation: Presentation = .automatic
     ) {
         self.coordinator = coordinator
         self.includeSnoozed = includeSnoozed
@@ -40,9 +36,7 @@ public struct RequestListView: View {
         self.onShowPaywall = onShowPaywall
         self.forwarderError = forwarderError
         self.onDismissForwarderError = onDismissForwarderError
-        self.onCopyText = onCopyText
         self.presentation = presentation
-        self.loadsAutomatically = loadsAutomatically
     }
 
     private var visibleRequests: [DecryptedRequest] {
@@ -156,8 +150,6 @@ public struct RequestListView: View {
                 coordinator.clearError()
             },
             forwarderError: forwarderError,
-            countdownReferenceDate: loadsAutomatically ? nil : session.startedAt,
-            onCopyText: onCopyText,
             troubleshootingContent: {
                 if SessionTroubleshootingView.shouldShow(
                     for: session, isLocalMacHost: isLocalMacHost, hasForwarderError: error != nil
@@ -170,19 +162,14 @@ public struct RequestListView: View {
         .id(session.sessionInstanceID)
     }
 
-    @ViewBuilder
     private var requestQueue: some View {
-        if loadsAutomatically {
-            queueScrollView
-                .refreshable { await refreshRequests() }
-                .task {
-                    if coordinator.isSignedIn && coordinator.products.isEmpty && !coordinator.isLoadingProducts {
-                        await coordinator.loadSubscriptionProducts()
-                    }
+        queueScrollView
+            .refreshable { await refreshRequests() }
+            .task {
+                if coordinator.isSignedIn && coordinator.products.isEmpty && !coordinator.isLoadingProducts {
+                    await coordinator.loadSubscriptionProducts()
                 }
-        } else {
-            queueScrollView
-        }
+            }
     }
 
     private var queueScrollView: some View {

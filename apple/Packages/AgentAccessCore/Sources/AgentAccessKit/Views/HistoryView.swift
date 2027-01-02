@@ -78,22 +78,12 @@ public struct HistoryView: View {
             guard id == reloadID else { return }
             entries = results
             if selected == nil { selectedID = nil }
-            #if DEBUG
-            if let scene = CaptureScenario.current?.scene {
-                CaptureScenario.historyLoaded = scene != "history.error" && (scene == "history.empty" ? results.isEmpty : results.first?.details != nil)
-                if scene == "history.detail" { selectedID = results.first?.id }
-                if scene == "history.unreadable" { selectedID = results.last?.id }
-            }
-            #endif
         } catch is CancellationError {
             return
         } catch {
             guard id == reloadID, !Task.isCancelled else { return }
             selectedID = nil
             entries = nil
-            #if DEBUG
-            CaptureScenario.historyLoaded = CaptureScenario.current?.scene == "history.error"
-            #endif
             failure = coordinator.accountKeySyncPending || !coordinator.accountKeyReady
                 ? "Waiting for your encryption key to sync via iCloud Keychain."
                 : "Couldn’t load history. Check your connection and try again."

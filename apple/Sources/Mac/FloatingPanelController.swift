@@ -54,8 +54,7 @@ public final class FloatingPanelController {
     public init(
         coordinator: AppCoordinator,
         visibleFrameProvider: (@MainActor () -> NSRect?)? = nil,
-        onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil,
-        fixture: Bool = false
+        onDisplayedUnlockedRequests: (@MainActor ([String]) -> Void)? = nil
     ) {
         self.visibleFrameProvider = visibleFrameProvider
         self.onDisplayedUnlockedRequests = onDisplayedUnlockedRequests
@@ -87,8 +86,7 @@ public final class FloatingPanelController {
             },
             onCollapse: {
                 weakSelf?.collapse()
-            },
-            fixture: fixture
+            }
         )
         let hostingController = NSHostingController(rootView: rootView)
         // AppKit owns explicit collapsed/expanded sizing; never let SwiftUI intrinsic sizing drive NSPanel layout.
@@ -296,20 +294,17 @@ public struct FloatingPanelRootView: View {
     @Bindable private var viewModel: FloatingPanelViewModel
     private let onExpand: () -> Void
     private let onCollapse: () -> Void
-    private let fixture: Bool
 
     public init(
         coordinator: AppCoordinator,
         viewModel: FloatingPanelViewModel,
         onExpand: @escaping () -> Void,
-        onCollapse: @escaping () -> Void,
-        fixture: Bool = false
+        onCollapse: @escaping () -> Void
     ) {
         self.coordinator = coordinator
         self.viewModel = viewModel
         self.onExpand = onExpand
         self.onCollapse = onCollapse
-        self.fixture = fixture
     }
 
     public var body: some View {
@@ -413,9 +408,7 @@ public struct FloatingPanelRootView: View {
             RequestListView(
                 coordinator: coordinator,
                 includeSnoozed: false,
-                scopedRequestID: viewModel.scopedRequestID,
-                onCopyText: fixture ? { _ in true } : nil,
-                loadsAutomatically: !fixture
+                scopedRequestID: viewModel.scopedRequestID
             )
 
         }

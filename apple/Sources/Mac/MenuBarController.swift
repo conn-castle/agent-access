@@ -128,8 +128,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         onReauthenticate: @escaping @MainActor () -> Void = {},
         onShowRequests: @escaping @MainActor () -> Void = {},
         onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
-        statusBar: NSStatusBar = .system,
-        fixture: Bool = false
+        statusBar: NSStatusBar = .system
     ) {
         self.coordinator = coordinator
         self.statusBar = statusBar
@@ -140,7 +139,6 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
 
         configureStatusItem()
         popover.behavior = .transient
-        popover.animates = !fixture
         popover.delegate = self
 
         let root = MenuBarPopoverView(
@@ -148,7 +146,6 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
             navigation: navigation,
             launchAtLoginManager: launchAtLoginManager,
             authCoordinator: authCoordinator,
-            fixture: fixture,
             onNavigate: { [weak self] page in self?.navigate(to: page) },
             onBack: { [weak self] in self?.goBack() },
             onSettings: { [weak self] in self?.openSettings() },
@@ -418,7 +415,6 @@ private struct MenuBarPopoverView: View {
     let navigation: MacPopoverNavigation
     let launchAtLoginManager: LaunchAtLoginManager
     let authCoordinator: AppleAuthCoordinator
-    let fixture: Bool
     let onNavigate: (MacPopoverPage) -> Void
     let onBack: () -> Void
     let onSettings: () -> Void
@@ -465,9 +461,7 @@ private struct MenuBarPopoverView: View {
             RequestListView(
                 coordinator: coordinator,
                 onAddHost: { onNavigate(.addHost) },
-                onShowPaywall: { onNavigate(.plan) },
-                onCopyText: fixture ? { _ in true } : nil,
-                loadsAutomatically: !fixture
+                onShowPaywall: { onNavigate(.plan) }
             )
             .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
                 onBodyHeight(page, presentationID, height)
@@ -539,7 +533,7 @@ private struct MenuBarPopoverView: View {
             }
         case .devices:
             DevicesView(coordinator: coordinator, onAddHost: { onNavigate(.addHost) },
-                        onSelect: { onNavigate(.device($0)) }, refreshOnEntry: !fixture)
+                        onSelect: { onNavigate(.device($0)) })
         case .addHost:
             AddHostView(coordinator: coordinator, onPaired: { _ in onPairingFinished() }, onCancel: onBack)
         case .device(let selection), .revoke(let selection):
